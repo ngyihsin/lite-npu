@@ -1,0 +1,218 @@
+#include <cmath>
+#include <vector>
+
+#include "core/quant.hpp"
+#include "litenpu/sdk.hpp"
+#include "test_harness.hpp"
+
+using namespace litenpu;
+
+namespace {
+
+xpcom::ByteSlice AsBytes(const std::vector<float>& v) {
+  return xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(v.data()), v.size() * sizeof(float));
+}
+
+xpcom::MutableByteSlice AsMutBytes(std::vector<float>& v) {
+  return xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(v.data()), v.size() * sizeof(float));
+}
+
+void RunMulMatQuantTest(DataType weight_type, float tolerance) {
+  auto rt = sdk::AcquireRuntime();
+  ASSERT_TRUE(rt != nullptr);
+  EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+
+  DeviceConfig cfg{};
+  cfg.transport = HexagonTransportMode::Simulator;
+  auto dev = sdk::CreateBestDevice(rt.Get(), cfg);
+  ASSERT_TRUE(dev != nullptr);
+
+  constexpr uint64_t K = 64;
+  constexpr uint64_t N = 8;
+  constexpr uint64_t M = 3;
+
+  std::vector<float> w_f32(K * N);
+  std::vector<float> x_f32(K * M);
+  for (size_t i = 0; i < w_f32.size(); ++i) {
+    w_f32[i] = std::sin(static_cast<float>(i) * 0.17f);
+  }
+  for (size_t i = 0; i < x_f32.size(); ++i) {
+    x_f32[i] = std::cos(static_cast<float>(i) * 0.23f);
+  }
+
+  // Reference F32 MulMat
+  std::vector<float> ref(N * M, 0.0f);
+  for (uint64_t m = 0; m < M; ++m) {
+    for (uint64_t n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (uint64_t k = 0; k < K; ++k) {
+        acc += static_cast<double>(w_f32[n * K + k]) * static_cast<double>(x_f32[m * K + k]);
+      }
+      ref[m * N + n] = static_cast<float>(acc);
+    }
+  }
+
+  // Encode weights into target dtype
+  const uint64_t row_bytes = ComputeRowBytes(weight_type, K);
+  std::vector<uint8_t> w_encoded(static_cast<size_t>(row_bytes * N));
+  for (uint64_t n = 0; n < N; ++n) {
+    EXPECT_TRUE(core::QuantizeRowFromF32(
+        weight_type, w_f32.data() + n * K, w_encoded.data() + n * row_bytes, K));
+  }
+
+  xpcom::ComPtr<IComputeGraph> g;
+  ASSERT_TRUE(xpcom::Succeeded(dev->CreateGraph(g.Put())));
+  xpcom::ComPtr<ITensor> tw, tx, ty;
+  ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make2D(weight_type, K, N), tw.Put())));
+  ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, K, M), tx.Put())));
+  ASSERT_TRUE(xpcom::Succeeded(
+      tw->WriteData(xpcom::ByteSlice(w_encoded.data(), w_encoded.size()))));
+  ASSERT_TRUE(xpcom::Succeeded(tx->WriteData(AsBytes(x_f32))));
+  ASSERT_TRUE(xpcom::Succeeded(g->MulMat(tw.Get(), tx.Get(), ty.Put())));
+  ASSERT_TRUE(xpcom::Succeeded(g->Compute()));
+
+  std::vector<float> out(N * M, 0.0f);
+  ASSERT_TRUE(xpcom::Succeeded(ty->ReadData(AsMutBytes(out))));
+
+  for (size_t i = 0; i < ref.size(); ++i) {
+    EXPECT_NEAR(out[i], ref[i], tolerance);
+  }
+}
+
+}  // namespace
+
+TEST_CASE(MulMatF32F16Q8Q4) {
+  RunMulMatQuantTest(DataType::F32, 1e-4f);
+  RunMulMatQuantTest(DataType::F16, 1e-2f);
+  RunMulMatQuantTest(DataType::Q8_0, 0.1f);
+  RunMulMatQuantTest(DataType::Q4_0, 0.65f);
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(FusedVsUnfusedParityAndAttention) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+
+    DeviceConfig fused_cfg{};
+    fused_cfg.transport = HexagonTransportMode::Simulator;
+    fused_cfg.enable_fusion = true;
+    auto dev_fused = sdk::CreateBestDevice(rt.Get(), fused_cfg);
+
+    DeviceConfig unfused_cfg{};
+    unfused_cfg.transport = HexagonTransportMode::Simulator;
+    unfused_cfg.enable_fusion = false;
+    auto dev_unfused = sdk::CreateBestDevice(rt.Get(), unfused_cfg);
+
+    const std::vector<float> x = {0.5f, -1.2f, 2.3f, -0.4f, 1.1f, 0.2f, -0.8f, 1.9f};
+    const std::vector<float> gamma = {1.2f, 0.8f, 1.5f, 0.7f};
+    const std::vector<float> up = {-0.5f, 0.3f, 1.4f, -1.1f, 0.9f, 0.2f, -0.6f, 0.4f};
+
+    auto run_chain = [&](INpuDevice* dev, GraphProfileStats& out_stats) {
+      std::vector<float> res(x.size(), 0.0f);
+      xpcom::ComPtr<IComputeGraph> g;
+      (void)dev->CreateGraph(g.Put());
+      xpcom::ComPtr<ITensor> tx, tg, tu, t1, t2, t3, t4;
+      (void)g->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, 4, 2), tx.Put());
+      (void)g->CreateNodeTensor(TensorDesc::Make1D(DataType::F32, 4), tg.Put());
+      (void)g->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, 4, 2), tu.Put());
+      (void)tx->WriteData(AsBytes(x));
+      (void)tg->WriteData(AsBytes(gamma));
+      (void)tu->WriteData(AsBytes(up));
+      (void)g->RmsNorm(tx.Get(), 1e-5f, t1.Put());
+      (void)g->Mul(t1.Get(), tg.Get(), t2.Put());
+      (void)g->SiLU(t2.Get(), t3.Put());
+      (void)g->Mul(t3.Get(), tu.Get(), t4.Put());
+      (void)g->Compile();
+      (void)g->GetProfileStats(&out_stats);
+      (void)g->Compute();
+      (void)t4->ReadData(AsMutBytes(res));
+      return res;
+    };
+
+    GraphProfileStats s_fused{}, s_unfused{};
+    auto y_fused = run_chain(dev_fused.Get(), s_fused);
+    auto y_unfused = run_chain(dev_unfused.Get(), s_unfused);
+
+    EXPECT_EQ(s_fused.fused_node_count, 2u);
+    EXPECT_EQ(s_unfused.fused_node_count, 0u);
+    for (size_t i = 0; i < y_fused.size(); ++i) {
+      EXPECT_NEAR(y_fused[i], y_unfused[i], 1e-5);
+    }
+
+    // FlashAttention causal + GQA test (n_heads=4, n_kv_heads=2, head_dim=4, seq=3).
+    constexpr uint64_t D = 4, H = 4, KVH = 2, T = 3;
+    std::vector<float> q_data(D * H * T), k_data(D * KVH * T), v_data(D * KVH * T);
+    for (size_t i = 0; i < q_data.size(); ++i) q_data[i] = std::sin(static_cast<float>(i) * 0.3f);
+    for (size_t i = 0; i < k_data.size(); ++i) k_data[i] = std::cos(static_cast<float>(i) * 0.25f);
+    for (size_t i = 0; i < v_data.size(); ++i) v_data[i] = std::sin(static_cast<float>(i) * 0.4f + 0.5f);
+
+    xpcom::ComPtr<IComputeGraph> g;
+    ASSERT_TRUE(xpcom::Succeeded(dev_fused->CreateGraph(g.Put())));
+    xpcom::ComPtr<ITensor> tq, tk_in, tv_in, tk_cache, tv_cache, tout;
+    ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, H, T), tq.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, KVH, T), tk_in.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, KVH, T), tv_in.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, KVH, 8), tk_cache.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, KVH, 8), tv_cache.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(tq->WriteData(AsBytes(q_data))));
+    ASSERT_TRUE(xpcom::Succeeded(tk_in->WriteData(AsBytes(k_data))));
+    ASSERT_TRUE(xpcom::Succeeded(tv_in->WriteData(AsBytes(v_data))));
+
+    ASSERT_TRUE(xpcom::Succeeded(g->SetRows(tk_cache.Get(), tk_in.Get(), 0)));
+    ASSERT_TRUE(xpcom::Succeeded(g->SetRows(tv_cache.Get(), tv_in.Get(), 0)));
+    FlashAttnParams fa{0, static_cast<int32_t>(T), 0.0f, 1u};
+    ASSERT_TRUE(xpcom::Succeeded(g->FlashAttention(tq.Get(), tk_cache.Get(), tv_cache.Get(), fa, tout.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(g->Compute()));
+
+    std::vector<float> fa_out(D * H * T, 0.0f);
+    ASSERT_TRUE(xpcom::Succeeded(tout->ReadData(AsMutBytes(fa_out))));
+
+    // Token 0 must attend only to KV position 0 => output equals V[0] for each GQA group.
+    for (uint64_t h = 0; h < H; ++h) {
+      const uint64_t kv_h = h / (H / KVH);
+      for (uint64_t d = 0; d < D; ++d) {
+        EXPECT_NEAR(fa_out[h * D + d], v_data[kv_h * D + d], 1e-5);
+      }
+    }
+
+    // RoPE norm preservation check: ||RoPE(x)|| == ||x|| for every head vector.
+    xpcom::ComPtr<IComputeGraph> rg;
+    ASSERT_TRUE(xpcom::Succeeded(dev_fused->CreateGraph(rg.Put())));
+    xpcom::ComPtr<ITensor> rx, ry;
+    ASSERT_TRUE(xpcom::Succeeded(rg->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, H, T), rx.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(rx->WriteData(AsBytes(q_data))));
+    RoPEParams rp{5, 10000.0f, 1.0f, static_cast<uint32_t>(D)};
+    ASSERT_TRUE(xpcom::Succeeded(rg->RoPE(rx.Get(), rp, ry.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(rg->Compute()));
+    std::vector<float> rope_out(q_data.size(), 0.0f);
+    ASSERT_TRUE(xpcom::Succeeded(ry->ReadData(AsMutBytes(rope_out))));
+    for (size_t vec = 0; vec < H * T; ++vec) {
+      double n0 = 0.0, n1 = 0.0;
+      for (size_t d = 0; d < D; ++d) {
+        const double a = q_data[vec * D + d];
+        const double b = rope_out[vec * D + d];
+        n0 += a * a;
+        n1 += b * b;
+      }
+      EXPECT_NEAR(n0, n1, 1e-5);
+    }
+
+    // Softmax rows sum to 1.
+    xpcom::ComPtr<IComputeGraph> sg;
+    ASSERT_TRUE(xpcom::Succeeded(dev_fused->CreateGraph(sg.Put())));
+    xpcom::ComPtr<ITensor> sx, sy;
+    ASSERT_TRUE(xpcom::Succeeded(sg->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, 4, 2), sx.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(sx->WriteData(AsBytes(x))));
+    ASSERT_TRUE(xpcom::Succeeded(sg->Softmax(sx.Get(), sy.Put())));
+    ASSERT_TRUE(xpcom::Succeeded(sg->Compute()));
+    std::vector<float> sm(x.size(), 0.0f);
+    ASSERT_TRUE(xpcom::Succeeded(sy->ReadData(AsMutBytes(sm))));
+    EXPECT_NEAR(sm[0] + sm[1] + sm[2] + sm[3], 1.0, 1e-5);
+    EXPECT_NEAR(sm[4] + sm[5] + sm[6] + sm[7], 1.0, 1e-5);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+int main() { return litenpu_test::RunAll("test_npu_ops"); }

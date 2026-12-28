@@ -1,0 +1,518 @@
+#include "core/internal_factories.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <new>
+#include <vector>
+
+#include "core/cpu_kernels.hpp"
+#include "xpcom/implements.hpp"
+
+namespace litenpu::core {
+
+namespace {
+
+void CopyCString(char* dst, size_t dst_size, const char* src) noexcept {
+  if (dst_size == 0) return;
+  const size_t len = (src != nullptr) ? std::strlen(src) : 0;
+  const size_t n = (len < dst_size - 1) ? len : (dst_size - 1);
+  if (n > 0) {
+    std::memcpy(dst, src, n);
+  }
+  dst[n] = '\0';
+}
+
+class CpuBuffer final : public xpcom::Implements<CpuBuffer, IDeviceBuffer> {
+ public:
+  CpuBuffer(size_t byte_size, uint32_t flags)
+      : data_(byte_size, 0), flags_(flags | kBufferHostVisible) {}
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetByteSize(size_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = data_.size();
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetFlags(uint32_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = flags_;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetDmaFd(int32_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = -1;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Write(size_t offset, xpcom::ByteSlice data) override {
+    if (offset > data_.size() || data.length > data_.size() - offset) {
+      return xpcom::Result::ErrOutOfRange;
+    }
+    if (data.length > 0 && data.data == nullptr) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    if (data.length > 0) {
+      std::memcpy(data_.data() + offset, data.data, data.length);
+    }
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Read(size_t offset,
+                                        xpcom::MutableByteSlice out_data) const override {
+    if (offset > data_.size() || out_data.length > data_.size() - offset) {
+      return xpcom::Result::ErrOutOfRange;
+    }
+    if (out_data.length > 0 && out_data.data == nullptr) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    if (out_data.length > 0) {
+      std::memcpy(out_data.data, data_.data() + offset, out_data.length);
+    }
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) MapReadOnly(void** out_ptr) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_ptr);
+    *out_ptr = data_.empty() ? nullptr : const_cast<uint8_t*>(data_.data());
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) MapMutable(void** out_ptr) override {
+    XPCOM_ENSURE_ARG_POINTER(out_ptr);
+    *out_ptr = data_.empty() ? nullptr : data_.data();
+    return xpcom::Result::Ok;
+  }
+
+  uint8_t* RawPtr() noexcept { return data_.empty() ? nullptr : data_.data(); }
+
+ private:
+  std::vector<uint8_t> data_;
+  uint32_t flags_;
+};
+
+class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
+ public:
+  CpuTensor(TensorDesc desc, xpcom::ComPtr<IDeviceBuffer> buf)
+      : desc_(desc), buffer_(std::move(buf)) {}
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetDesc(TensorDesc* out_desc) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_desc);
+    *out_desc = desc_;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetBuffer(IDeviceBuffer** out_buffer) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_buffer);
+    xpcom::ComPtr<IDeviceBuffer> copy = buffer_;
+    *out_buffer = copy.Detach();
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) WriteData(xpcom::ByteSlice data) override {
+    if (data.length != desc_.ByteSize()) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    return buffer_->Write(static_cast<size_t>(desc_.byte_offset), data);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) ReadData(xpcom::MutableByteSlice out_data) const override {
+    if (out_data.length != desc_.ByteSize()) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    return buffer_->Read(static_cast<size_t>(desc_.byte_offset), out_data);
+  }
+
+  const TensorDesc& Desc() const noexcept { return desc_; }
+  IDeviceBuffer* Buffer() const noexcept { return buffer_.Get(); }
+
+ private:
+  TensorDesc desc_;
+  xpcom::ComPtr<IDeviceBuffer> buffer_;
+};
+
+class CpuComputeGraph final : public xpcom::Implements<CpuComputeGraph, IComputeGraph> {
+ public:
+  explicit CpuComputeGraph(xpcom::ComPtr<INpuDevice> device) : device_(std::move(device)) {}
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateNodeTensor(TensorDesc desc,
+                                                    ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    *out_tensor = nullptr;
+    xpcom::ComPtr<IDeviceBuffer> buf;
+    XPCOM_TRY(device_->AllocateBuffer(static_cast<size_t>(desc.ByteSize()), kBufferNone, buf.Put()));
+    return device_->CreateTensor(desc, buf.Get(), out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetRows(ITensor* weights,
+                                           ITensor* indices,
+                                           ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(weights);
+    XPCOM_ENSURE_ARG_POINTER(indices);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc wd{}, id{};
+    XPCOM_TRY(weights->GetDesc(&wd));
+    XPCOM_TRY(indices->GetDesc(&id));
+    TensorDesc od = TensorDesc::Make2D(DataType::F32, wd.ne[0], id.ne[0]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_GET_ROWS, {weights, indices}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SetRows(ITensor* dst_cache,
+                                           ITensor* src_rows,
+                                           int32_t start_row) override {
+    XPCOM_ENSURE_ARG_POINTER(dst_cache);
+    XPCOM_ENSURE_ARG_POINTER(src_rows);
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_SET_ROWS;
+    desc.params[0] = start_row;
+    RecordOpWithDesc(desc, {dst_cache, src_rows}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Add(ITensor* a, ITensor* b, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(a);
+    XPCOM_ENSURE_ARG_POINTER(b);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc ad{};
+    XPCOM_TRY(a->GetDesc(&ad));
+    TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_ADD, {a, b}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Mul(ITensor* a, ITensor* b, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(a);
+    XPCOM_ENSURE_ARG_POINTER(b);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc ad{};
+    XPCOM_TRY(a->GetDesc(&ad));
+    TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_MUL, {a, b}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Scale(ITensor* a, float factor, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(a);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc ad{};
+    XPCOM_TRY(a->GetDesc(&ad));
+    TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_SCALE;
+    desc.params[0] = PackFloatParam(factor);
+    RecordOpWithDesc(desc, {a}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) RmsNorm(ITensor* x, float eps, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_RMS_NORM;
+    desc.params[0] = PackFloatParam(eps);
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SiLU(ITensor* x, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_UNARY_SILU, {x}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SwiGlu(ITensor* gate,
+                                          ITensor* up,
+                                          ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(gate);
+    XPCOM_ENSURE_ARG_POINTER(up);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc gd{};
+    XPCOM_TRY(gate->GetDesc(&gd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, gd.rank, gd.ne[0], gd.ne[1], gd.ne[2], gd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_GLU_SWIGLU, {gate, up}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) MulMat(ITensor* weights,
+                                          ITensor* activations,
+                                          ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(weights);
+    XPCOM_ENSURE_ARG_POINTER(activations);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc wd{}, ad{};
+    XPCOM_TRY(weights->GetDesc(&wd));
+    XPCOM_TRY(activations->GetDesc(&ad));
+    if (wd.ne[0] != ad.ne[0]) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    TensorDesc od = TensorDesc::Make2D(DataType::F32, wd.ne[1], ad.ne[1] * ad.ne[2] * ad.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_MUL_MAT, {weights, activations}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) RoPE(ITensor* x,
+                                        RoPEParams params,
+                                        ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_ROPE;
+    desc.params[0] = params.start_pos;
+    desc.params[1] = PackFloatParam(params.freq_base);
+    desc.params[2] = PackFloatParam(params.freq_scale);
+    desc.params[3] = static_cast<int32_t>(params.n_dims);
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Softmax(ITensor* x, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOp(HTP_OP_SOFTMAX, {x}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FlashAttention(ITensor* q,
+                                                  ITensor* k_cache,
+                                                  ITensor* v_cache,
+                                                  FlashAttnParams params,
+                                                  ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(q);
+    XPCOM_ENSURE_ARG_POINTER(k_cache);
+    XPCOM_ENSURE_ARG_POINTER(v_cache);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc qd{};
+    XPCOM_TRY(q->GetDesc(&qd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, qd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_FLASH_ATTN;
+    desc.params[0] = params.start_pos;
+    desc.params[1] = params.kv_len;
+    desc.params[2] = PackFloatParam(params.scale);
+    desc.params[3] = static_cast<int32_t>(params.causal);
+    RecordOpWithDesc(desc, {q, k_cache, v_cache}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Compile() override {
+    stats_.raw_node_count = static_cast<uint32_t>(nodes_.size());
+    stats_.compiled_op_count = static_cast<uint32_t>(nodes_.size());
+    stats_.fused_node_count = 0;
+    compiled_ = true;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Compute() override {
+    if (!compiled_) {
+      XPCOM_TRY(Compile());
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+
+    for (const auto& node : nodes_) {
+      KernelTensorView src_views[HTP_MAX_OP_INPUTS]{};
+      KernelTensorView dst_views[HTP_MAX_OP_OUTPUTS]{};
+
+      for (size_t i = 0; i < node.srcs.size(); ++i) {
+        XPCOM_TRY(MakeView(node.srcs[i].Get(), src_views[i]));
+      }
+      for (size_t i = 0; i < node.dsts.size(); ++i) {
+        XPCOM_TRY(MakeView(node.dsts[i].Get(), dst_views[i]));
+      }
+
+      const HtpStatus st = ExecuteHtpOp(node.desc,
+                                        src_views,
+                                        static_cast<uint32_t>(node.srcs.size()),
+                                        dst_views,
+                                        static_cast<uint32_t>(node.dsts.size()));
+      if (st != HTP_STATUS_OK) {
+        return xpcom::Result::ErrFailure;
+      }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    stats_.last_exec_usec = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    stats_.last_dsp_cycles = 0;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetProfileStats(GraphProfileStats* out_stats) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_stats);
+    *out_stats = stats_;
+    return xpcom::Result::Ok;
+  }
+
+ private:
+  struct Node {
+    HtpOpDesc desc{};
+    std::vector<xpcom::ComPtr<ITensor>> srcs;
+    std::vector<xpcom::ComPtr<ITensor>> dsts;
+  };
+
+  void RecordOp(HtpOpCode code,
+                std::initializer_list<ITensor*> srcs,
+                std::initializer_list<ITensor*> dsts,
+                std::initializer_list<int32_t> params) {
+    HtpOpDesc d{};
+    d.opcode = static_cast<uint32_t>(code);
+    size_t idx = 0;
+    for (int32_t p : params) {
+      if (idx < HTP_MAX_OP_PARAMS) d.params[idx++] = p;
+    }
+    RecordOpWithDesc(d, srcs, dsts);
+  }
+
+  void RecordOpWithDesc(const HtpOpDesc& d,
+                        std::initializer_list<ITensor*> srcs,
+                        std::initializer_list<ITensor*> dsts) {
+    Node n;
+    n.desc = d;
+    for (ITensor* t : srcs) n.srcs.emplace_back(t);
+    for (ITensor* t : dsts) n.dsts.emplace_back(t);
+    nodes_.push_back(std::move(n));
+    compiled_ = false;
+  }
+
+  static xpcom::Result MakeView(ITensor* t, KernelTensorView& out) {
+    TensorDesc desc{};
+    XPCOM_TRY(t->GetDesc(&desc));
+    xpcom::ComPtr<IDeviceBuffer> buf;
+    XPCOM_TRY(t->GetBuffer(buf.Put()));
+    void* ptr = nullptr;
+    XPCOM_TRY(buf->MapMutable(&ptr));
+    auto* base = static_cast<uint8_t*>(ptr);
+    out = KernelTensorView::FromDesc(base != nullptr ? (base + desc.byte_offset) : nullptr, desc);
+    return xpcom::Result::Ok;
+  }
+
+  xpcom::ComPtr<INpuDevice> device_;
+  std::vector<Node> nodes_;
+  bool compiled_ = false;
+  GraphProfileStats stats_{};
+};
+
+class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
+ public:
+  XPCOM_METHOD_IMPL(xpcom::Result) GetDeviceInfo(DeviceInfo* out_info) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_info);
+    DeviceInfo info{};
+    info.kind = BackendKind::Cpu;
+    info.arch_version = 0;
+    info.hvx_count = 0;
+    info.hmx_count = 0;
+    info.vtcm_size_bytes = 0;
+    info.using_hardware_fastrpc = false;
+    info.zero_copy_rpcmem = false;
+    CopyCString(info.name, sizeof(info.name), "CPU Reference Fallback");
+    CopyCString(info.dsp_domain, sizeof(info.dsp_domain), "host");
+    *out_info = info;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) AllocateBuffer(size_t byte_size,
+                                                  uint32_t flags,
+                                                  IDeviceBuffer** out_buffer) override {
+    XPCOM_ENSURE_ARG_POINTER(out_buffer);
+    *out_buffer = nullptr;
+    try {
+      auto buf = xpcom::MakeComAs<IDeviceBuffer, CpuBuffer>(byte_size, flags);
+      *out_buffer = buf.Detach();
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateTensor(TensorDesc desc,
+                                                IDeviceBuffer* backing_buffer,
+                                                ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(backing_buffer);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    *out_tensor = nullptr;
+    size_t buf_size = 0;
+    XPCOM_TRY(backing_buffer->GetByteSize(&buf_size));
+    const uint64_t need = desc.ByteSize();
+    if (desc.byte_offset > buf_size || need > buf_size - desc.byte_offset) {
+      return xpcom::Result::ErrOutOfRange;
+    }
+    auto t = xpcom::MakeComAs<ITensor, CpuTensor>(desc, xpcom::ComPtr<IDeviceBuffer>(backing_buffer));
+    *out_tensor = t.Detach();
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateGraph(IComputeGraph** out_graph) override {
+    XPCOM_ENSURE_ARG_POINTER(out_graph);
+    *out_graph = nullptr;
+    auto g = xpcom::MakeComAs<IComputeGraph, CpuComputeGraph>(
+        xpcom::ComPtr<INpuDevice>(this));
+    *out_graph = g.Detach();
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Synchronize() override { return xpcom::Result::Ok; }
+};
+
+class CpuBackend final : public xpcom::Implements<CpuBackend, INpuBackend> {
+ public:
+  XPCOM_METHOD_IMPL(xpcom::Result) GetBackendInfo(BackendInfo* out_info) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_info);
+    BackendInfo info{};
+    info.kind = BackendKind::Cpu;
+    info.abi_version = kAbiVersion;
+    info.hardware_available = true;
+    info.simulator_available = true;
+    CopyCString(info.name, sizeof(info.name), "litenpu-cpu");
+    *out_info = info;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateDevice(DeviceConfig /*config*/,
+                                                INpuDevice** out_device) override {
+    XPCOM_ENSURE_ARG_POINTER(out_device);
+    *out_device = nullptr;
+    auto dev = xpcom::MakeComAs<INpuDevice, CpuDevice>();
+    *out_device = dev.Detach();
+    return xpcom::Result::Ok;
+  }
+};
+
+}  // namespace
+
+xpcom::Result CreateCpuBackend(INpuBackend** out) noexcept {
+  XPCOM_ENSURE_ARG_POINTER(out);
+  *out = nullptr;
+  try {
+    auto b = xpcom::MakeComAs<INpuBackend, CpuBackend>();
+    *out = b.Detach();
+    return xpcom::Result::Ok;
+  } catch (const std::bad_alloc&) {
+    return xpcom::Result::ErrOutOfMemory;
+  }
+}
+
+}  // namespace litenpu::core

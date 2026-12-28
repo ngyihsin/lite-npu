@@ -1,0 +1,249 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(LiteNPU
+  VERSION 0.1.0
+  DESCRIPTION "C++ ABI-compatible NPU and LLM inference framework built on lite-com for Qualcomm Hexagon HTP"
+  LANGUAGES C CXX
+)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+include(FetchContent)
+
+option(LITENPU_BUILD_SHARED "Build litenpu as a shared library" ON)
+option(LITENPU_BUILD_TESTS "Build lite-npu unit and integration tests" ${PROJECT_IS_TOP_LEVEL})
+option(LITENPU_BUILD_EXAMPLES "Build lite-npu CLI example" ${PROJECT_IS_TOP_LEVEL})
+option(LITENPU_BUILD_HEXAGON_SKEL "Build Hexagon DSP skeleton (requires HEXAGON_SDK_ROOT)" OFF)
+
+# Ensure lite-com builds as a shared library so liblitenpu.so and dynamic plugins
+# share one unified COM runtime.
+set(XPCOM_BUILD_SHARED ON CACHE BOOL "Build lite-com shared library" FORCE)
+set(XPCOM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(XPCOM_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../lite-com/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_LITE_COM)
+  message(STATUS "lite-npu: using sibling lite-com at ${CMAKE_CURRENT_SOURCE_DIR}/../lite-com")
+  set(FETCHCONTENT_SOURCE_DIR_LITE_COM "${CMAKE_CURRENT_SOURCE_DIR}/../lite-com" CACHE PATH "" FORCE)
+endif()
+
+FetchContent_Declare(
+  lite_com
+  GIT_REPOSITORY https://github.com/ngyihsin/lite-com.git
+  GIT_TAG main
+)
+FetchContent_MakeAvailable(lite_com)
+
+# Find Python3 in this scope (FetchContent_MakeAvailable runs lite-com in a child scope).
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+# Generate ABI-stable C++17 COM interfaces from idl/litenpu.xpidl.
+xpcom_generate_idl(
+  TARGET litenpu_idl
+  IDLS "${CMAKE_CURRENT_SOURCE_DIR}/idl/litenpu.xpidl"
+)
+set_target_properties(litenpu_idl PROPERTIES
+  INTERFACE_INCLUDE_DIRECTORIES
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/xpcom_idl_litenpu_idl>;$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>;$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+
+if(LITENPU_BUILD_SHARED)
+  set(_litenpu_lib_type SHARED)
+else()
+  set(_litenpu_lib_type STATIC)
+endif()
+
+add_library(litenpu ${_litenpu_lib_type}
+  src/core/quant.cpp
+  src/core/cpu_kernels.cpp
+  src/core/cpu_backend.cpp
+  src/core/runtime.cpp
+  src/llm/gguf.cpp
+  src/llm/llama_engine.cpp
+)
+add_library(litenpu::litenpu ALIAS litenpu)
+
+target_compile_features(litenpu PUBLIC cxx_std_17)
+set_target_properties(litenpu PROPERTIES
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+  POSITION_INDEPENDENT_CODE ON
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+)
+
+if(LITENPU_BUILD_SHARED)
+  target_compile_definitions(litenpu
+    PUBLIC LITENPU_SHARED_BUILD
+    PRIVATE LITENPU_BUILDING_LIB
+  )
+endif()
+
+target_include_directories(litenpu
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(litenpu
+  PUBLIC
+    xpcom::xpcom
+    litenpu_idl
+)
+
+if(MSVC)
+  target_compile_options(litenpu PRIVATE /W4)
+else()
+  target_compile_options(litenpu PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# ---------------------------------------------------------------------------
+# Dynamic Qualcomm Hexagon HTP backend plugin (loaded via dlopen at runtime)
+# Deliberately compiles quant/cpu_kernels directly so zero non-COM C++ symbols
+# cross the plugin .so boundary.
+# ---------------------------------------------------------------------------
+add_library(litenpu_hexagon_plugin MODULE
+  src/hexagon/fastrpc_driver.cpp
+  src/hexagon/htp_simulator.cpp
+  src/hexagon/hexagon_plugin.cpp
+  src/core/quant.cpp
+  src/core/cpu_kernels.cpp
+)
+
+target_compile_features(litenpu_hexagon_plugin PRIVATE cxx_std_17)
+set_target_properties(litenpu_hexagon_plugin PROPERTIES
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+  POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(litenpu_hexagon_plugin PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(litenpu_hexagon_plugin PRIVATE
+  xpcom::xpcom
+  litenpu_idl
+  $<$<BOOL:${CMAKE_DL_LIBS}>:${CMAKE_DL_LIBS}>
+)
+if(MSVC)
+  target_compile_options(litenpu_hexagon_plugin PRIVATE /W4)
+else()
+  target_compile_options(litenpu_hexagon_plugin PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Optional Hexagon SDK DSP skeleton build.
+if(LITENPU_BUILD_HEXAGON_SKEL)
+  add_subdirectory(dsp)
+endif()
+
+# ---------------------------------------------------------------------------
+# Install & find_package(LiteNPU) support
+# ---------------------------------------------------------------------------
+set(LITENPU_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/LiteNPU")
+
+install(TARGETS litenpu litenpu_idl litenpu_hexagon_plugin
+  EXPORT LiteNPUTargets
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+
+install(DIRECTORY include/litenpu
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/xpcom_idl_litenpu_idl/litenpu.hpp"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+
+install(EXPORT LiteNPUTargets
+  FILE LiteNPUTargets.cmake
+  NAMESPACE litenpu::
+  DESTINATION "${LITENPU_INSTALL_CMAKEDIR}"
+)
+
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LiteNPUConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/LiteNPUConfig.cmake"
+  INSTALL_DESTINATION "${LITENPU_INSTALL_CMAKEDIR}"
+)
+
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/LiteNPUConfigVersion.cmake"
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/LiteNPUConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/LiteNPUConfigVersion.cmake"
+  DESTINATION "${LITENPU_INSTALL_CMAKEDIR}"
+)
+
+# ---------------------------------------------------------------------------
+# CLI Demo (llama.cpp-style frontend using ONLY the lite-com C++ ABI)
+# ---------------------------------------------------------------------------
+if(LITENPU_BUILD_EXAMPLES)
+  add_executable(litenpu_cli
+    examples/llama_npu_cli.cpp
+  )
+  target_include_directories(litenpu_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(litenpu_cli PRIVATE litenpu::litenpu)
+  target_compile_definitions(litenpu_cli PRIVATE
+    LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+  )
+  add_dependencies(litenpu_cli litenpu_hexagon_plugin)
+  if(MSVC)
+    target_compile_options(litenpu_cli PRIVATE /W4)
+  else()
+    target_compile_options(litenpu_cli PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# CTest Unit & Integration Tests
+# ---------------------------------------------------------------------------
+if(LITENPU_BUILD_TESTS)
+  enable_testing()
+
+  # Mock Qualcomm libcdsprpc.so to verify real dlopen FastRPC transport path.
+  add_library(mock_cdsprpc SHARED
+    tests/mock_cdsprpc.cpp
+    src/hexagon/htp_simulator.cpp
+    src/core/quant.cpp
+    src/core/cpu_kernels.cpp
+  )
+  target_compile_features(mock_cdsprpc PRIVATE cxx_std_17)
+  target_include_directories(mock_cdsprpc PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_link_libraries(mock_cdsprpc PRIVATE xpcom::xpcom)
+  if(MSVC)
+    target_compile_options(mock_cdsprpc PRIVATE /W4)
+  else()
+    target_compile_options(mock_cdsprpc PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+
+  function(litenpu_add_test name src)
+    add_executable(${name} ${src})
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(${name} PRIVATE litenpu::litenpu)
+    target_compile_definitions(${name} PRIVATE
+      LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+      LITENPU_MOCK_CDSPRPC_PATH="$<TARGET_FILE:mock_cdsprpc>"
+    )
+    add_dependencies(${name} litenpu_hexagon_plugin mock_cdsprpc)
+    if(MSVC)
+      target_compile_options(${name} PRIVATE /W4)
+    else()
+      target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+  endfunction()
+
+  litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
+  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp)
+  litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
+endif()

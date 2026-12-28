@@ -1,0 +1,133 @@
+// ABI-stable COM interface specification for lite-npu (compiled by lite-com xpidl_gen.py).
+module litenpu;
+
+import "litenpu/abi_types.hpp";
+
+interface IDeviceBuffer;
+interface ITensor;
+interface IComputeGraph;
+interface INpuDevice;
+interface IHexagonDevice;
+interface INpuBackend;
+interface ITokenStreamCallback;
+interface IInferenceContext;
+interface IModel;
+interface IModelLoader;
+interface IRuntime;
+
+/// Device-allocated or rpcmem zero-copy DMA buffer.
+[uuid("8f10a100-1111-4000-8000-000000000001")]
+interface IDeviceBuffer : ISupports {
+  readonly attribute size ByteSize;
+  readonly attribute uint32 Flags;
+  /// Positive DMA-BUF fd for rpcmem zero-copy buffers, or -1 for host buffers.
+  readonly attribute int32 DmaFd;
+
+  Result Write(in size offset, in ByteSlice data);
+  Result Read(in size offset, in MutableByteSlice out_data) const;
+  Result MapReadOnly(out void* out_ptr) const;
+  Result MapMutable(out void* out_ptr);
+};
+
+/// Typed multidimensional view backed by an IDeviceBuffer.
+[uuid("8f10a100-1111-4000-8000-000000000002")]
+interface ITensor : ISupports {
+  Result GetDesc(out TensorDesc out_desc) const;
+  Result GetBuffer(out IDeviceBuffer* out_buffer) const;
+  Result WriteData(in ByteSlice data);
+  Result ReadData(in MutableByteSlice out_data) const;
+};
+
+/// Deferred NPU/CPU compute graph supporting fusion, compilation, and execution.
+[uuid("8f10a100-1111-4000-8000-000000000003")]
+interface IComputeGraph : ISupports {
+  Result CreateNodeTensor(in TensorDesc desc, out ITensor* out_tensor);
+  Result GetRows(in ITensor* weights, in ITensor* indices, out ITensor* out_tensor);
+  Result SetRows(in ITensor* dst_cache, in ITensor* src_rows, in int32 start_row);
+  Result Add(in ITensor* a, in ITensor* b, out ITensor* out_tensor);
+  Result Mul(in ITensor* a, in ITensor* b, out ITensor* out_tensor);
+  Result Scale(in ITensor* a, in float factor, out ITensor* out_tensor);
+  Result RmsNorm(in ITensor* x, in float eps, out ITensor* out_tensor);
+  Result SiLU(in ITensor* x, out ITensor* out_tensor);
+  Result SwiGlu(in ITensor* gate, in ITensor* up, out ITensor* out_tensor);
+  Result MulMat(in ITensor* weights, in ITensor* activations, out ITensor* out_tensor);
+  Result RoPE(in ITensor* x, in RoPEParams params, out ITensor* out_tensor);
+  Result Softmax(in ITensor* x, out ITensor* out_tensor);
+  Result FlashAttention(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in FlashAttnParams params, out ITensor* out_tensor);
+  Result Compile();
+  Result Compute();
+  Result GetProfileStats(out GraphProfileStats out_stats) const;
+};
+
+/// Accelerator device handle (CPU fallback or Qualcomm Hexagon HTP NPU).
+[uuid("8f10a100-1111-4000-8000-000000000004")]
+interface INpuDevice : ISupports {
+  Result GetDeviceInfo(out DeviceInfo out_info) const;
+  Result AllocateBuffer(in size byte_size, in uint32 flags, out IDeviceBuffer* out_buffer);
+  Result CreateTensor(in TensorDesc desc, in IDeviceBuffer* backing_buffer, out ITensor* out_tensor);
+  Result CreateGraph(out IComputeGraph* out_graph);
+  Result Synchronize();
+};
+
+/// Extension interface queried via QueryInterface on Qualcomm Hexagon HTP devices.
+[uuid("8f10a100-1111-4000-8000-000000000005")]
+interface IHexagonDevice : ISupports {
+  Result SetPowerMode(in HexagonPowerMode mode);
+  Result GetPowerMode(out HexagonPowerMode out_mode) const;
+  Result SetExecutionOptions(in bool enable_fusion, in bool enable_weight_tiling, in bool enable_hmx);
+  Result GetTelemetry(out HexagonTelemetry out_telemetry) const;
+};
+
+/// Factory interface exposed by hardware/simulator backend plugins.
+[uuid("8f10a100-1111-4000-8000-000000000006")]
+interface INpuBackend : ISupports {
+  Result GetBackendInfo(out BackendInfo out_info) const;
+  Result CreateDevice(in DeviceConfig config, out INpuDevice* out_device);
+};
+
+/// Streaming token callback implemented by host applications.
+[uuid("8f10a100-1111-4000-8000-000000000007")]
+interface ITokenStreamCallback : ISupports {
+  /// Return false to stop generation early.
+  bool OnToken(in int32 token_id, in StringView piece);
+};
+
+/// Stateful KV-cache inference context bound to a loaded IModel and INpuDevice.
+[uuid("8f10a100-1111-4000-8000-000000000008")]
+interface IInferenceContext : ISupports {
+  Result ResetKvCache();
+  readonly attribute uint32 CurrentPosition;
+  Result EvalTokens(in Int32Slice tokens);
+  Result GetLogits(in MutableFloatSlice out_logits) const;
+  Result SampleNextToken(in SamplingParams params, out int32 out_token_id);
+  Result Generate(in Int32Slice prompt_tokens, in GenerationParams params, in ITokenStreamCallback* callback, out IBuffer* out_text, out GenerationStats out_stats);
+};
+
+/// Loaded GGUF model holding quantized weights on the target INpuDevice.
+[uuid("8f10a100-1111-4000-8000-000000000009")]
+interface IModel : ISupports {
+  Result GetModelInfo(out ModelInfo out_info) const;
+  Result Tokenize(in StringView text, in bool add_bos, in MutableInt32Slice out_tokens, out size out_count) const;
+  Result Detokenize(in Int32Slice tokens, out IBuffer* out_text) const;
+  Result TokenToPiece(in int32 token_id, out IBuffer* out_piece) const;
+  Result CreateContext(in ContextParams params, out IInferenceContext* out_context);
+};
+
+/// GGUF v3 model loader service.
+[uuid("8f10a100-1111-4000-8000-00000000000a")]
+interface IModelLoader : ISupports {
+  Result LoadFromFile(in INpuDevice* device, in StringView gguf_path, in ModelLoadParams params, out IModel* out_model);
+  Result LoadFromMemory(in INpuDevice* device, in ByteSlice gguf_bytes, in ModelLoadParams params, out IModel* out_model);
+};
+
+/// Top-level lite-npu runtime registry and plugin loader.
+[uuid("8f10a100-1111-4000-8000-00000000000b")]
+interface IRuntime : ISupports {
+  Result LoadBackendPlugin(in StringView library_path);
+  Result RegisterBackend(in INpuBackend* backend);
+  readonly attribute uint32 BackendCount;
+  Result GetBackendAt(in uint32 index, out INpuBackend* out_backend) const;
+  Result FindBackend(in BackendKind kind, out INpuBackend* out_backend) const;
+  Result CreateBestDevice(in DeviceConfig config, out INpuDevice* out_device);
+  Result GetModelLoader(out IModelLoader* out_loader);
+};
