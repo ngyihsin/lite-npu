@@ -57,6 +57,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/core/cpu_kernels.cpp
   src/core/cpu_backend.cpp
   src/core/runtime.cpp
+  src/qnn/qnn_engine.cpp
   src/llm/gguf.cpp
   src/llm/llama_engine.cpp
 )
@@ -90,6 +91,8 @@ target_link_libraries(litenpu
   PUBLIC
     xpcom::xpcom
     litenpu_idl
+  PRIVATE
+    $<$<BOOL:${CMAKE_DL_LIBS}>:${CMAKE_DL_LIBS}>
 )
 
 if(MSVC)
@@ -100,13 +103,14 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Dynamic Qualcomm Hexagon HTP backend plugin (loaded via dlopen at runtime)
-# Deliberately compiles quant/cpu_kernels directly so zero non-COM C++ symbols
-# cross the plugin .so boundary.
+# Deliberately compiles quant/cpu_kernels/qnn_engine directly so zero non-COM
+# C++ symbols cross the plugin .so boundary.
 # ---------------------------------------------------------------------------
 add_library(litenpu_hexagon_plugin MODULE
   src/hexagon/fastrpc_driver.cpp
   src/hexagon/htp_simulator.cpp
   src/hexagon/hexagon_plugin.cpp
+  src/qnn/qnn_engine.cpp
   src/core/quant.cpp
   src/core/cpu_kernels.cpp
 )
@@ -132,6 +136,33 @@ else()
   target_compile_options(litenpu_hexagon_plugin PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# ---------------------------------------------------------------------------
+# Sample dynamically loadable QHPI Custom OpPackage plugin
+# ---------------------------------------------------------------------------
+add_library(litenpu_sample_qhpi_pkg MODULE
+  examples/qhpi_custom_op/sample_qhpi_package.cpp
+  src/core/quant.cpp
+)
+target_compile_features(litenpu_sample_qhpi_pkg PRIVATE cxx_std_17)
+set_target_properties(litenpu_sample_qhpi_pkg PROPERTIES
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+  POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(litenpu_sample_qhpi_pkg PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_link_libraries(litenpu_sample_qhpi_pkg PRIVATE
+  xpcom::xpcom
+  litenpu_idl
+)
+if(MSVC)
+  target_compile_options(litenpu_sample_qhpi_pkg PRIVATE /W4)
+else()
+  target_compile_options(litenpu_sample_qhpi_pkg PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # Optional Hexagon SDK DSP skeleton build.
 if(LITENPU_BUILD_HEXAGON_SKEL)
   add_subdirectory(dsp)
@@ -142,7 +173,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(LITENPU_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/LiteNPU")
 
-install(TARGETS litenpu litenpu_idl litenpu_hexagon_plugin
+install(TARGETS litenpu litenpu_idl litenpu_hexagon_plugin litenpu_sample_qhpi_pkg
   EXPORT LiteNPUTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -187,13 +218,15 @@ install(FILES
 if(LITENPU_BUILD_EXAMPLES)
   add_executable(litenpu_cli
     examples/llama_npu_cli.cpp
+    src/core/quant.cpp
   )
   target_include_directories(litenpu_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(litenpu_cli PRIVATE litenpu::litenpu)
   target_compile_definitions(litenpu_cli PRIVATE
     LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+    LITENPU_SAMPLE_QHPI_PKG_PATH="$<TARGET_FILE:litenpu_sample_qhpi_pkg>"
   )
-  add_dependencies(litenpu_cli litenpu_hexagon_plugin)
+  add_dependencies(litenpu_cli litenpu_hexagon_plugin litenpu_sample_qhpi_pkg)
   if(MSVC)
     target_compile_options(litenpu_cli PRIVATE /W4)
   else()
@@ -227,14 +260,15 @@ if(LITENPU_BUILD_TESTS)
   endif()
 
   function(litenpu_add_test name src)
-    add_executable(${name} ${src})
+    add_executable(${name} ${src} ${ARGN})
     target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(${name} PRIVATE litenpu::litenpu)
     target_compile_definitions(${name} PRIVATE
       LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
       LITENPU_MOCK_CDSPRPC_PATH="$<TARGET_FILE:mock_cdsprpc>"
+      LITENPU_SAMPLE_QHPI_PKG_PATH="$<TARGET_FILE:litenpu_sample_qhpi_pkg>"
     )
-    add_dependencies(${name} litenpu_hexagon_plugin mock_cdsprpc)
+    add_dependencies(${name} litenpu_hexagon_plugin mock_cdsprpc litenpu_sample_qhpi_pkg)
     if(MSVC)
       target_compile_options(${name} PRIVATE /W4)
     else()
@@ -246,4 +280,5 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp)
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
+  litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp src/core/quant.cpp)
 endif()

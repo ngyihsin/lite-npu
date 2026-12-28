@@ -41,12 +41,30 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build --output-on-failure
 
-# Run llama.cpp-style CLI demo on Hexagon HTP (simulator) with synthetic Q4_0 TinyLlama GGUF
-./build/litenpu_cli --demo --quant q4_0 --tokens 16 --power burst
+# Run llama.cpp-style CLI demo on Hexagon HTP (simulator) or CPU fallback
+./build/litenpu_cli --demo --backend hexagon --quant q4_0 --tokens 16 --power burst
+./build/litenpu_cli --demo --backend cpu --quant q4_0 --tokens 16
+
+# Run QNN + QHPI hybrid graph & Context Binary demo
+./build/litenpu_cli --qnn-demo
 
 # Load a real GGUF v3 Llama model file
 ./build/litenpu_cli --model /path/to/model.gguf --prompt "Hello Qualcomm Hexagon" --tokens 32
 ```
+
+## QNN-Like C++ ABI & QHPI Custom Kernels
+
+Both the **Hexagon HTP** and **CPU** backends expose `IQnnBackend` via `QueryInterface` (preserving full binary compatibility with existing `lite-npu` interfaces):
+
+- **Core QNN-style COM interfaces** (`idl/litenpu.xpidl`):
+  - `IQnnBackend`: register/dynamically load `IOpPackage` plugins (`LoadOpPackagePlugin`), create `IQnnProfile`, `IQnnContext`, and `CreateContextFromBinary`.
+  - `IQnnContext`: `RegisterMemory` (external DMA-BUF fd zero-copy), `CreateGraph`, `RetrieveGraph`, and `GetBinary` (Context Binary serialization including `Static` weights, `source_destructive` buffer aliases, and QHPI `Precompute()` blobs).
+  - `IQnnGraph`: `CreateTensor` (`AppWrite`, `AppRead`, `AppReadWrite`, `Native`, `Static`), `AddNode` (built-in fused ops + custom QHPI ops in the same graph), `Finalize`, and `Execute`.
+  - `IQnnProfile`: `Off` / `Basic` / `Detailed` profiling with per-event timings, cycles, slice counts, and in-place buffer reuse stats.
+- **QHPI-style Custom Kernel Plugins** (`include/litenpu/qhpi.hpp`):
+  - Author custom kernels using `QhpiKernelBase<Derived>`, `QhpiOpPackageBase<Derived>`, `ComputeSliceRange`, and `LITENPU_EXPORT_OP_PACKAGE(...)`.
+  - Supports tensor signature matching + `Matches()` predicates, `LegalizeTileShape()`, `Precompute()` (cached into Context Binaries), `source_destructive` in-place buffer reuse, per-slice VTCM scratch allocation (`AllocateScratch()`), multi-slice HVX execution, and SRM-enforced `ExclusiveHtp` HMX locking (`AcquireExclusiveHmx()` / `ReleaseExclusiveHmx()`).
+  - See [`examples/qhpi_custom_op/sample_qhpi_package.cpp`](examples/qhpi_custom_op/sample_qhpi_package.cpp) for a complete dynamically loaded `.so` plugin (`FusedRmsNormSiLU`, `InPlaceResidualScale`, `ExclusiveQuantLinear`).
 
 ## Using the ABI-Safe C++ SDK in Your App
 
@@ -56,25 +74,30 @@ ctest --test-dir build --output-on-failure
 auto rt = litenpu::sdk::AcquireRuntime();
 rt->LoadBackendPlugin("liblitenpu_hexagon_plugin.so");
 
-litenpu::DeviceConfig cfg{};
-cfg.power_mode = litenpu::HexagonPowerMode::Burst;
-auto dev = litenpu::sdk::CreateBestDevice(rt.Get(), cfg);
+// Query QNN-like ABI on Hexagon HTP (or BackendKind::Cpu)
+auto qnn = litenpu::sdk::AcquireQnnBackend(rt.Get(), litenpu::BackendKind::HexagonHtp);
+qnn->LoadOpPackagePlugin("liblitenpu_sample_qhpi_pkg.so", {});
 
-// Query Qualcomm Hexagon extension interface via COM QueryInterface
-if (auto hex = litenpu::sdk::AsHexagonDevice(dev.Get())) {
-  hex->SetPowerMode(litenpu::HexagonPowerMode::SustainedHighPerformance);
-}
+auto dev = litenpu::sdk::CreateDevice(rt.Get(), litenpu::BackendKind::HexagonHtp);
+xpcom::ComPtr<litenpu::IQnnContext> ctx;
+qnn->CreateContext(dev.Get(), {}, ctx.Put());
 
+xpcom::ComPtr<litenpu::IQnnGraph> graph;
+ctx->CreateGraph("my_graph", graph.Put());
+// ... graph->CreateTensor(...), sdk::AddNode(...), graph->Finalize(...), ctx->GetBinary(...)
+// ... sdk::ExecuteGraph(graph.Get(), bindings, profile.Get());
+
+// Or use the high-level llama.cpp-style GGUF API:
 auto model = litenpu::sdk::LoadModelFromFile(rt.Get(), dev.Get(), "model.gguf");
-xpcom::ComPtr<litenpu::IInferenceContext> ctx;
-model->CreateContext({}, ctx.Put());
+xpcom::ComPtr<litenpu::IInferenceContext> llm_ctx;
+model->CreateContext({}, llm_ctx.Put());
 
 std::vector<int32_t> prompt;
 litenpu::sdk::TokenizeToVector(model.Get(), "Hello Hexagon NPU", true, prompt);
 
 std::string output;
 litenpu::sdk::GenerateWithCallback(
-    ctx.Get(), prompt, {},
+    llm_ctx.Get(), prompt, {},
     [](int32_t /*id*/, xpcom::StringView piece) {
       std::cout << piece.ToStd() << std::flush;
       return true;

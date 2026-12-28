@@ -105,3 +105,13 @@ inline int RunAll(const char* suite_name) {
       return;                                                                      \
     }                                                                              \
   } while (0)
+
+#define ASSERT_EQ(a, b)                                                            \
+  do {                                                                             \
+    if (!((a) == (b))) {                                                           \
+      ++::litenpu_test::FailureCount();                                            \
+      std::fprintf(stderr, "  %s:%d: ASSERT_EQ failed: %s == %s\n", __FILE__,      \
+                   __LINE__, #a, #b);                                              \
+      return;                                                                      \
+    }                                                                              \
+  } while (0)

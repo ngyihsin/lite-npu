@@ -1,5 +1,6 @@
 #pragma once
 
+#include <initializer_list>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -72,8 +73,74 @@ inline xpcom::ComPtr<INpuDevice> CreateBestDevice(IRuntime* rt,
   return dev;
 }
 
+inline xpcom::ComPtr<INpuDevice> CreateDevice(IRuntime* rt,
+                                              BackendKind kind,
+                                              const DeviceConfig& cfg = {},
+                                              xpcom::Result* out_result = nullptr) noexcept {
+  xpcom::ComPtr<INpuDevice> dev;
+  if (rt == nullptr) {
+    if (out_result != nullptr) *out_result = xpcom::Result::ErrInvalidPointer;
+    return dev;
+  }
+  xpcom::ComPtr<INpuBackend> backend;
+  xpcom::Result hr = rt->FindBackend(kind, backend.Put());
+  if (xpcom::Succeeded(hr) && backend) {
+    hr = backend->CreateDevice(cfg, dev.Put());
+  }
+  if (out_result != nullptr) {
+    *out_result = hr;
+  }
+  return dev;
+}
+
 inline xpcom::ComPtr<IHexagonDevice> AsHexagonDevice(INpuDevice* dev) noexcept {
   return xpcom::QueryInterface<IHexagonDevice>(dev);
+}
+
+inline xpcom::ComPtr<IQnnBackend> AsQnnBackend(INpuBackend* backend) noexcept {
+  return xpcom::QueryInterface<IQnnBackend>(backend);
+}
+
+inline xpcom::ComPtr<IQnnBackend> AcquireQnnBackend(IRuntime* rt,
+                                                    BackendKind kind,
+                                                    xpcom::Result* out_result = nullptr) noexcept {
+  xpcom::ComPtr<IQnnBackend> qnn;
+  if (rt == nullptr) {
+    if (out_result != nullptr) *out_result = xpcom::Result::ErrInvalidPointer;
+    return qnn;
+  }
+  xpcom::ComPtr<INpuBackend> backend;
+  xpcom::Result hr = rt->FindBackend(kind, backend.Put());
+  if (xpcom::Succeeded(hr) && backend) {
+    qnn = xpcom::QueryInterface<IQnnBackend>(backend, &hr);
+  }
+  if (out_result != nullptr) {
+    *out_result = hr;
+  }
+  return qnn;
+}
+
+inline xpcom::Result AddNode(IQnnGraph* graph,
+                             xpcom::StringView node_name,
+                             xpcom::StringView package_name,
+                             xpcom::StringView op_type,
+                             std::initializer_list<QnnParam> params,
+                             std::initializer_list<ITensor*> inputs,
+                             std::initializer_list<ITensor*> outputs) noexcept {
+  XPCOM_ENSURE_ARG_POINTER(graph);
+  return graph->AddNode(node_name,
+                        package_name,
+                        op_type,
+                        QnnParamSlice(params.begin(), params.size()),
+                        TensorArraySlice(inputs.begin(), inputs.size()),
+                        TensorArraySlice(outputs.begin(), outputs.size()));
+}
+
+inline xpcom::Result ExecuteGraph(IQnnGraph* graph,
+                                  std::initializer_list<QnnTensorBinding> bindings = {},
+                                  IQnnProfile* profile = nullptr) noexcept {
+  XPCOM_ENSURE_ARG_POINTER(graph);
+  return graph->Execute(QnnBindingSlice(bindings.begin(), bindings.size()), profile);
 }
 
 inline xpcom::ComPtr<IModel> LoadModelFromFile(IRuntime* rt,

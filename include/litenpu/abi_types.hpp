@@ -22,6 +22,8 @@
 
 namespace litenpu {
 
+struct ITensor;
+
 inline constexpr uint32_t kAbiVersion = 1u;
 
 inline constexpr const char* kRuntimeContractId = "@litenpu/runtime;1";
@@ -370,6 +372,224 @@ struct GenerationStats {
   uint64_t npu_dsp_cycles = 0;
 };
 
+// ---------------------------------------------------------------------------
+// QNN-like Graph / Context / Profile & QHPI-like Custom Kernel ABI Types
+// ---------------------------------------------------------------------------
+
+inline constexpr uint32_t kQhpiMaxPorts = 8u;
+inline constexpr uint32_t kQhpiAnyDataType = 0xFFFFFFFFu;
+inline constexpr const char* kBuiltinPackageName = "litenpu.builtin";
+inline constexpr const char* kQtiAiswPackageName = "qti.aisw";
+
+enum class QnnTensorRole : uint32_t {
+  AppWrite = 0,
+  AppRead = 1,
+  AppReadWrite = 2,
+  Native = 3,
+  Static = 4,
+};
+
+enum class QnnParamKind : uint32_t {
+  ScalarI32 = 0,
+  ScalarU32 = 1,
+  ScalarF32 = 2,
+  ScalarBool = 3,
+};
+
+struct QnnParam {
+  uint32_t struct_size = sizeof(QnnParam);
+  QnnParamKind kind = QnnParamKind::ScalarI32;
+  int32_t i32_value = 0;
+  uint32_t u32_value = 0;
+  float f32_value = 0.0f;
+  bool bool_value = false;
+  char name[48] = {};
+
+  static QnnParam I32(const char* param_name, int32_t v) noexcept {
+    QnnParam p = MakeNamed(param_name, QnnParamKind::ScalarI32);
+    p.i32_value = v;
+    return p;
+  }
+
+  static QnnParam U32(const char* param_name, uint32_t v) noexcept {
+    QnnParam p = MakeNamed(param_name, QnnParamKind::ScalarU32);
+    p.u32_value = v;
+    return p;
+  }
+
+  static QnnParam F32(const char* param_name, float v) noexcept {
+    QnnParam p = MakeNamed(param_name, QnnParamKind::ScalarF32);
+    p.f32_value = v;
+    return p;
+  }
+
+  static QnnParam Bool(const char* param_name, bool v) noexcept {
+    QnnParam p = MakeNamed(param_name, QnnParamKind::ScalarBool);
+    p.bool_value = v;
+    return p;
+  }
+
+ private:
+  static QnnParam MakeNamed(const char* param_name, QnnParamKind k) noexcept {
+    QnnParam p{};
+    p.struct_size = sizeof(QnnParam);
+    p.kind = k;
+    if (param_name != nullptr) {
+      size_t i = 0;
+      while (i + 1u < sizeof(p.name) && param_name[i] != '\0') {
+        p.name[i] = param_name[i];
+        ++i;
+      }
+      p.name[i] = '\0';
+    }
+    return p;
+  }
+};
+
+struct QnnParamSlice {
+  const QnnParam* data = nullptr;
+  size_t length = 0;
+
+  constexpr QnnParamSlice() noexcept = default;
+  constexpr QnnParamSlice(const QnnParam* ptr, size_t len) noexcept : data(ptr), length(len) {}
+  constexpr bool Empty() const noexcept { return length == 0; }
+};
+
+struct TensorArraySlice {
+  ITensor* const* data = nullptr;
+  size_t length = 0;
+
+  constexpr TensorArraySlice() noexcept = default;
+  constexpr TensorArraySlice(ITensor* const* ptr, size_t len) noexcept : data(ptr), length(len) {}
+  constexpr bool Empty() const noexcept { return length == 0; }
+};
+
+struct QnnTensorBinding {
+  uint32_t struct_size = sizeof(QnnTensorBinding);
+  xpcom::StringView name{};
+  ITensor* tensor = nullptr;
+};
+
+struct QnnBindingSlice {
+  const QnnTensorBinding* data = nullptr;
+  size_t length = 0;
+
+  constexpr QnnBindingSlice() noexcept = default;
+  constexpr QnnBindingSlice(const QnnTensorBinding* ptr, size_t len) noexcept
+      : data(ptr), length(len) {}
+  constexpr bool Empty() const noexcept { return length == 0; }
+};
+
+struct QnnContextConfig {
+  uint32_t struct_size = sizeof(QnnContextConfig);
+  bool enable_fusion = true;
+  bool enable_source_destructive_reuse = true;
+  uint32_t worker_slices = 0;  // 0 = backend default (4 on Hexagon HTP, 1 on CPU)
+  uint64_t vtcm_scratch_bytes = 256ull * 1024ull;
+};
+
+struct QnnContextInfo {
+  uint32_t struct_size = sizeof(QnnContextInfo);
+  BackendKind backend_kind = BackendKind::Cpu;
+  uint32_t arch_version = 0;
+  uint32_t graph_count = 0;
+  uint32_t static_tensor_count = 0;
+  bool loaded_from_binary = false;
+};
+
+enum class QnnProfileLevel : int32_t {
+  Off = 0,
+  Basic = 1,
+  Detailed = 2,
+};
+
+enum class QnnProfileEventKind : uint32_t {
+  GraphFinalize = 0,
+  GraphExecute = 1,
+  BuiltinHtpBatch = 2,
+  CustomQhpiKernel = 3,
+};
+
+struct QnnProfileEvent {
+  uint32_t struct_size = sizeof(QnnProfileEvent);
+  QnnProfileEventKind kind = QnnProfileEventKind::CustomQhpiKernel;
+  uint64_t duration_usec = 0;
+  uint64_t estimated_cycles = 0;
+  uint32_t slice_count = 1;
+  uint32_t resource_type = 0;
+  bool used_inplace_buffer = false;
+  char label[64] = {};
+};
+
+struct QnnProfileSummary {
+  uint32_t struct_size = sizeof(QnnProfileSummary);
+  uint64_t finalize_usec = 0;
+  uint64_t total_execute_usec = 0;
+  uint64_t total_cycles = 0;
+  uint32_t total_events = 0;
+  uint32_t fused_ops = 0;
+  uint32_t inplace_reused_tensors = 0;
+  uint32_t custom_kernel_invocations = 0;
+  uint32_t htp_batch_invocations = 0;
+};
+
+enum class QhpiResourceType : uint32_t {
+  CooperativeHvx = 0,
+  CooperativeHmx = 1,
+  ExclusiveHtp = 2,
+  HostCpu = 3,
+};
+
+struct QhpiTensorView {
+  uint32_t struct_size = sizeof(QhpiTensorView);
+  void* data = nullptr;
+  uint64_t byte_size = 0;
+  DataType dtype = DataType::F32;
+  uint32_t rank = 1;
+  uint64_t ne[4] = {1, 1, 1, 1};
+  uint64_t nb[4] = {0, 0, 0, 0};
+  int32_t dma_fd = -1;
+};
+
+struct QhpiTileShape {
+  uint32_t struct_size = sizeof(QhpiTileShape);
+  uint64_t tile_ne[4] = {0, 0, 0, 0};
+  uint32_t split_dim = 1;
+  uint32_t min_granularity = 1;
+};
+
+struct QhpiOpNodeView {
+  uint32_t struct_size = sizeof(QhpiOpNodeView);
+  BackendKind target_backend = BackendKind::HexagonHtp;
+  uint32_t arch_version = 79;
+  uint32_t num_inputs = 0;
+  uint32_t num_outputs = 0;
+  TensorDesc inputs[kQhpiMaxPorts] = {};
+  TensorDesc outputs[kQhpiMaxPorts] = {};
+  QnnParamSlice params{};
+};
+
+struct QhpiKernelInfo {
+  uint32_t struct_size = sizeof(QhpiKernelInfo);
+  QhpiResourceType resources = QhpiResourceType::CooperativeHvx;
+  uint32_t num_inputs = 0;
+  uint32_t num_outputs = 0;
+  uint32_t input_types[kQhpiMaxPorts] = {};
+  uint32_t output_types[kQhpiMaxPorts] = {};
+  bool source_destructive = false;
+  bool supports_precomputation = false;
+  char op_type[64] = {};
+  char kernel_name[64] = {};
+};
+
+struct QhpiOpPackageInfo {
+  uint32_t struct_size = sizeof(QhpiOpPackageInfo);
+  uint32_t abi_version = kAbiVersion;
+  uint32_t kernel_count = 0;
+  char package_name[64] = {};
+  char version[32] = {};
+};
+
 static_assert(std::is_standard_layout_v<BackendInfo>);
 static_assert(std::is_standard_layout_v<DeviceConfig>);
 static_assert(std::is_standard_layout_v<DeviceInfo>);
@@ -384,5 +604,25 @@ static_assert(std::is_standard_layout_v<ContextParams>);
 static_assert(std::is_standard_layout_v<SamplingParams>);
 static_assert(std::is_standard_layout_v<GenerationParams>);
 static_assert(std::is_standard_layout_v<GenerationStats>);
+
+static_assert(std::is_standard_layout_v<QnnParam>);
+static_assert(std::is_trivially_copyable_v<QnnParam>);
+static_assert(std::is_standard_layout_v<QnnParamSlice>);
+static_assert(std::is_trivially_copyable_v<QnnParamSlice>);
+static_assert(std::is_standard_layout_v<TensorArraySlice>);
+static_assert(std::is_trivially_copyable_v<TensorArraySlice>);
+static_assert(std::is_standard_layout_v<QnnTensorBinding>);
+static_assert(std::is_trivially_copyable_v<QnnTensorBinding>);
+static_assert(std::is_standard_layout_v<QnnBindingSlice>);
+static_assert(std::is_trivially_copyable_v<QnnBindingSlice>);
+static_assert(std::is_standard_layout_v<QnnContextConfig>);
+static_assert(std::is_standard_layout_v<QnnContextInfo>);
+static_assert(std::is_standard_layout_v<QnnProfileEvent>);
+static_assert(std::is_standard_layout_v<QnnProfileSummary>);
+static_assert(std::is_standard_layout_v<QhpiTensorView>);
+static_assert(std::is_standard_layout_v<QhpiTileShape>);
+static_assert(std::is_standard_layout_v<QhpiOpNodeView>);
+static_assert(std::is_standard_layout_v<QhpiKernelInfo>);
+static_assert(std::is_standard_layout_v<QhpiOpPackageInfo>);
 
 }  // namespace litenpu

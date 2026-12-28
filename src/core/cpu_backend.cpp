@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
+#include "qnn/qnn_engine.hpp"
 #include "xpcom/implements.hpp"
 
 namespace litenpu::core {
@@ -477,7 +478,7 @@ class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
   XPCOM_METHOD_IMPL(xpcom::Result) Synchronize() override { return xpcom::Result::Ok; }
 };
 
-class CpuBackend final : public xpcom::Implements<CpuBackend, INpuBackend> {
+class CpuBackend final : public xpcom::Implements<CpuBackend, INpuBackend, IQnnBackend> {
  public:
   XPCOM_METHOD_IMPL(xpcom::Result) GetBackendInfo(BackendInfo* out_info) const override {
     XPCOM_ENSURE_ARG_POINTER(out_info);
@@ -499,6 +500,47 @@ class CpuBackend final : public xpcom::Implements<CpuBackend, INpuBackend> {
     *out_device = dev.Detach();
     return xpcom::Result::Ok;
   }
+
+  // ---- IQnnBackend ----
+
+  XPCOM_METHOD_IMPL(xpcom::Result) RegisterOpPackage(IOpPackage* package) override {
+    return qnn_mgr_.RegisterOpPackage(package);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) LoadOpPackagePlugin(xpcom::StringView library_path,
+                                                       xpcom::StringView contract_id) override {
+    return qnn_mgr_.LoadOpPackagePlugin(library_path, contract_id);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetOpPackageCount(uint32_t* out_value) const override {
+    return qnn_mgr_.GetOpPackageCount(out_value);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetOpPackageAt(uint32_t index,
+                                                  IOpPackage** out_package) const override {
+    return qnn_mgr_.GetOpPackageAt(index, out_package);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateProfile(QnnProfileLevel level,
+                                                 IQnnProfile** out_profile) override {
+    return qnn_mgr_.CreateProfile(level, out_profile);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateContext(INpuDevice* device,
+                                                 QnnContextConfig config,
+                                                 IQnnContext** out_context) override {
+    return qnn_mgr_.CreateContext(device, config, out_context);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateContextFromBinary(INpuDevice* device,
+                                                           QnnContextConfig config,
+                                                           xpcom::ByteSlice binary,
+                                                           IQnnContext** out_context) override {
+    return qnn_mgr_.CreateContextFromBinary(device, config, binary, out_context);
+  }
+
+ private:
+  qnn::QnnBackendManager qnn_mgr_;
 };
 
 }  // namespace
@@ -507,9 +549,8 @@ xpcom::Result CreateCpuBackend(INpuBackend** out) noexcept {
   XPCOM_ENSURE_ARG_POINTER(out);
   *out = nullptr;
   try {
-    auto b = xpcom::MakeComAs<INpuBackend, CpuBackend>();
-    *out = b.Detach();
-    return xpcom::Result::Ok;
+    auto b = xpcom::MakeCom<CpuBackend>();
+    return b->QueryInterface(xpcom::InterfaceId<INpuBackend>(), reinterpret_cast<void**>(out));
   } catch (const std::bad_alloc&) {
     return xpcom::Result::ErrOutOfMemory;
   }

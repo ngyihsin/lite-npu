@@ -13,6 +13,7 @@
 #include "litenpu.hpp"
 #include "litenpu/abi_types.hpp"
 #include "litenpu/htp_protocol.h"
+#include "qnn/qnn_engine.hpp"
 #include "xpcom/component_manager.hpp"
 #include "xpcom/implements.hpp"
 
@@ -766,7 +767,10 @@ class HexagonComputeGraph final : public xpcom::Implements<HexagonComputeGraph, 
 };
 
 class HexagonDeviceImpl final
-    : public xpcom::Implements<HexagonDeviceImpl, INpuDevice, IHexagonDevice> {
+    : public xpcom::Implements<HexagonDeviceImpl,
+                               INpuDevice,
+                               IHexagonDevice,
+                               qnn::IHexagonMetricsSink> {
  public:
   explicit HexagonDeviceImpl(std::shared_ptr<HexagonSession> session)
       : session_(std::move(session)) {}
@@ -884,11 +888,26 @@ class HexagonDeviceImpl final
     return xpcom::Result::Ok;
   }
 
+  // ---- qnn::IHexagonMetricsSink ----
+
+  XPCOM_METHOD_IMPL(void) RecordCustomKernelExecution(uint32_t resource_type,
+                                                      uint64_t cycles) override {
+    session_->total_ops_executed.fetch_add(1, std::memory_order_relaxed);
+    session_->total_dsp_cycles.fetch_add(cycles, std::memory_order_relaxed);
+    const auto rt = static_cast<QhpiResourceType>(resource_type);
+    if (rt == QhpiResourceType::CooperativeHmx || rt == QhpiResourceType::ExclusiveHtp) {
+      session_->total_hmx_ops.fetch_add(1, std::memory_order_relaxed);
+    } else if (rt == QhpiResourceType::CooperativeHvx) {
+      session_->total_hvx_ops.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
  private:
   std::shared_ptr<HexagonSession> session_;
 };
 
-class HexagonBackendImpl final : public xpcom::Implements<HexagonBackendImpl, INpuBackend> {
+class HexagonBackendImpl final
+    : public xpcom::Implements<HexagonBackendImpl, INpuBackend, IQnnBackend> {
  public:
   XPCOM_METHOD_IMPL(xpcom::Result) GetBackendInfo(BackendInfo* out_info) const override {
     XPCOM_ENSURE_ARG_POINTER(out_info);
@@ -948,6 +967,47 @@ class HexagonBackendImpl final : public xpcom::Implements<HexagonBackendImpl, IN
     return dev->QueryInterface(xpcom::InterfaceId<INpuDevice>(),
                                reinterpret_cast<void**>(out_device));
   }
+
+  // ---- IQnnBackend ----
+
+  XPCOM_METHOD_IMPL(xpcom::Result) RegisterOpPackage(IOpPackage* package) override {
+    return qnn_mgr_.RegisterOpPackage(package);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) LoadOpPackagePlugin(xpcom::StringView library_path,
+                                                       xpcom::StringView contract_id) override {
+    return qnn_mgr_.LoadOpPackagePlugin(library_path, contract_id);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetOpPackageCount(uint32_t* out_value) const override {
+    return qnn_mgr_.GetOpPackageCount(out_value);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetOpPackageAt(uint32_t index,
+                                                  IOpPackage** out_package) const override {
+    return qnn_mgr_.GetOpPackageAt(index, out_package);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateProfile(QnnProfileLevel level,
+                                                 IQnnProfile** out_profile) override {
+    return qnn_mgr_.CreateProfile(level, out_profile);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateContext(INpuDevice* device,
+                                                 QnnContextConfig config,
+                                                 IQnnContext** out_context) override {
+    return qnn_mgr_.CreateContext(device, config, out_context);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateContextFromBinary(INpuDevice* device,
+                                                           QnnContextConfig config,
+                                                           xpcom::ByteSlice binary,
+                                                           IQnnContext** out_context) override {
+    return qnn_mgr_.CreateContextFromBinary(device, config, binary, out_context);
+  }
+
+ private:
+  qnn::QnnBackendManager qnn_mgr_;
 };
 
 }  // namespace

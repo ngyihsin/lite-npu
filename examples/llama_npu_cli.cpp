@@ -1,8 +1,10 @@
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "core/quant.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 
@@ -22,12 +24,214 @@ litenpu::HexagonPowerMode ParsePowerArg(const char* s) {
   return litenpu::HexagonPowerMode::Burst;
 }
 
+const char* ProfileKindName(litenpu::QnnProfileEventKind k) {
+  switch (k) {
+    case litenpu::QnnProfileEventKind::GraphFinalize:
+      return "Finalize";
+    case litenpu::QnnProfileEventKind::GraphExecute:
+      return "Execute";
+    case litenpu::QnnProfileEventKind::BuiltinHtpBatch:
+      return "BuiltinHTP";
+    case litenpu::QnnProfileEventKind::CustomQhpiKernel:
+      return "CustomQHPI";
+  }
+  return "Unknown";
+}
+
+int RunQnnDemo(litenpu::BackendKind backend_kind, litenpu::HexagonPowerMode power) {
+  using namespace litenpu;
+
+  {
+    xpcom::Result hr = xpcom::Result::Ok;
+    auto rt = sdk::AcquireRuntime(&hr);
+    if (!rt) {
+      std::cerr << "Failed to acquire runtime: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    if (backend_kind == BackendKind::HexagonHtp) {
+      hr = rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH);
+      if (xpcom::Failed(hr)) {
+        std::cerr << "Failed to load Hexagon plugin: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+    }
+
+    auto qnn = sdk::AcquireQnnBackend(rt.Get(), backend_kind, &hr);
+    if (!qnn) {
+      std::cerr << "Failed to query IQnnBackend: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    hr = qnn->LoadOpPackagePlugin(LITENPU_SAMPLE_QHPI_PKG_PATH, {});
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Failed to load QHPI op package: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    DeviceConfig dcfg{};
+    dcfg.transport = HexagonTransportMode::Auto;
+    dcfg.power_mode = power;
+    auto dev = sdk::CreateDevice(rt.Get(), backend_kind, dcfg, &hr);
+    if (!dev) {
+      std::cerr << "Failed to create device: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    DeviceInfo dev_info{};
+    (void)dev->GetDeviceInfo(&dev_info);
+    std::cout << "=== lite-npu QNN + QHPI Demo ===\n"
+              << "  Device: " << dev_info.name << " (arch v" << dev_info.arch_version << ")\n";
+
+    QnnContextConfig ccfg{};
+    ccfg.enable_fusion = true;
+    ccfg.enable_source_destructive_reuse = true;
+    xpcom::ComPtr<IQnnContext> ctx;
+    hr = qnn->CreateContext(dev.Get(), ccfg, ctx.Put());
+    if (xpcom::Failed(hr)) {
+      std::cerr << "CreateContext failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    xpcom::ComPtr<IQnnProfile> profile;
+    (void)qnn->CreateProfile(QnnProfileLevel::Detailed, profile.Put());
+
+    xpcom::ComPtr<IQnnGraph> graph;
+    hr = ctx->CreateGraph("hybrid_qhpi_graph", graph.Put());
+    if (xpcom::Failed(hr)) {
+      std::cerr << "CreateGraph failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    constexpr uint64_t K = 32;
+    constexpr uint64_t R = 4;
+    constexpr uint64_t N = 8;
+
+    std::vector<float> x_data(K * R), gamma_data(K, 1.0f), res_data(K * R, 0.25f);
+    for (size_t i = 0; i < x_data.size(); ++i) {
+      x_data[i] = std::sin(static_cast<float>(i) * 0.13f);
+    }
+
+    std::vector<float> w_f32(K * N);
+    for (size_t i = 0; i < w_f32.size(); ++i) {
+      w_f32[i] = std::cos(static_cast<float>(i) * 0.11f) * 0.5f;
+    }
+    const uint64_t w_row_bytes = ComputeRowBytes(DataType::Q4_0, K);
+    std::vector<uint8_t> w_q4(static_cast<size_t>(w_row_bytes * N));
+    for (uint64_t n = 0; n < N; ++n) {
+      core::QuantizeRowFromF32(
+          DataType::Q4_0, w_f32.data() + n * K, w_q4.data() + n * w_row_bytes, K);
+    }
+
+    xpcom::ComPtr<ITensor> t_in, t_gamma, t_norm, t_norm_mul, t_custom, t_res, t_scaled, t_w, t_out;
+    (void)graph->CreateTensor("x", QnnTensorRole::AppWrite, TensorDesc::Make2D(DataType::F32, K, R), nullptr, {}, t_in.Put());
+    (void)graph->CreateTensor("gamma", QnnTensorRole::Static, TensorDesc::Make1D(DataType::F32, K), nullptr,
+                              xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(gamma_data.data()), gamma_data.size() * sizeof(float)), t_gamma.Put());
+    (void)graph->CreateTensor("res", QnnTensorRole::Static, TensorDesc::Make2D(DataType::F32, K, R), nullptr,
+                              xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(res_data.data()), res_data.size() * sizeof(float)), t_res.Put());
+    (void)graph->CreateTensor("w_q4", QnnTensorRole::Static, TensorDesc::Make2D(DataType::Q4_0, K, N), nullptr,
+                              xpcom::ByteSlice(w_q4.data(), w_q4.size()), t_w.Put());
+    (void)graph->CreateTensor("t_norm", QnnTensorRole::Native, TensorDesc::Make2D(DataType::F32, K, R), nullptr, {}, t_norm.Put());
+    (void)graph->CreateTensor("t_norm_mul", QnnTensorRole::Native, TensorDesc::Make2D(DataType::F32, K, R), nullptr, {}, t_norm_mul.Put());
+    (void)graph->CreateTensor("t_custom", QnnTensorRole::Native, TensorDesc::Make2D(DataType::F32, K, R), nullptr, {}, t_custom.Put());
+    (void)graph->CreateTensor("t_scaled", QnnTensorRole::Native, TensorDesc::Make2D(DataType::F32, K, R), nullptr, {}, t_scaled.Put());
+    (void)graph->CreateTensor("y", QnnTensorRole::AppRead, TensorDesc::Make2D(DataType::F32, N, R), nullptr, {}, t_out.Put());
+
+    // Built-in ops (fused into RmsNormMul on Finalize)
+    (void)sdk::AddNode(graph.Get(), "n0", kBuiltinPackageName, "RmsNorm", {QnnParam::F32("eps", 1e-5f)}, {t_in.Get()}, {t_norm.Get()});
+    (void)sdk::AddNode(graph.Get(), "n1", kBuiltinPackageName, "Mul", {}, {t_norm.Get(), t_gamma.Get()}, {t_norm_mul.Get()});
+    // Custom QHPI Cooperative HVX op with Precompute + scratch + multi-slice
+    (void)sdk::AddNode(graph.Get(), "n2", "acme.hexagon.ops", "FusedRmsNormSiLU", {QnnParam::F32("eps", 1e-5f)}, {t_norm_mul.Get(), t_gamma.Get()}, {t_custom.Get()});
+    // Custom QHPI source_destructive op (reuses t_custom buffer in-place!)
+    (void)sdk::AddNode(graph.Get(), "n3", "acme.hexagon.ops", "InPlaceResidualScale", {QnnParam::F32("scale", 0.5f)}, {t_custom.Get(), t_res.Get()}, {t_scaled.Get()});
+    // Custom QHPI Exclusive HTP macrokernel (acquires SRM HMX lock) over Q4_0 weights
+    (void)sdk::AddNode(graph.Get(), "n4", "acme.hexagon.ops", "ExclusiveQuantLinear", {}, {t_w.Get(), t_scaled.Get()}, {t_out.Get()});
+
+    hr = graph->Finalize(profile.Get());
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Finalize failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    // Serialize Context Binary & reload into a fresh context!
+    xpcom::ComPtr<xpcom::IBuffer> bin;
+    hr = ctx->GetBinary(bin.Put());
+    if (xpcom::Failed(hr) || !bin) {
+      std::cerr << "GetBinary failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+    std::cout << "  Context Binary: " << bin->Size() << " bytes\n";
+
+    xpcom::ComPtr<IQnnContext> reloaded_ctx;
+    hr = qnn->CreateContextFromBinary(dev.Get(), ccfg, bin->AsByteSlice(), reloaded_ctx.Put());
+    if (xpcom::Failed(hr) || !reloaded_ctx) {
+      std::cerr << "CreateContextFromBinary failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    xpcom::ComPtr<IQnnGraph> reloaded_graph;
+    (void)reloaded_ctx->RetrieveGraph("hybrid_qhpi_graph", reloaded_graph.Put());
+    xpcom::ComPtr<ITensor> rx, ry;
+    (void)reloaded_graph->FindTensor("x", rx.Put());
+    (void)reloaded_graph->FindTensor("y", ry.Put());
+    (void)rx->WriteData(xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(x_data.data()), x_data.size() * sizeof(float)));
+
+    hr = sdk::ExecuteGraph(reloaded_graph.Get(), {}, profile.Get());
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Execute failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    std::vector<float> y_out(N * R, 0.0f);
+    (void)ry->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(y_out.data()), y_out.size() * sizeof(float)));
+    std::cout << "  Output[0..3]:   " << y_out[0] << ", " << y_out[1] << ", " << y_out[2] << ", " << y_out[3] << "\n";
+
+    QnnProfileSummary sum{};
+    (void)profile->GetSummary(&sum);
+    std::cout << "=== QNN Profile Summary ===\n"
+              << "  Finalize / Execute: " << sum.finalize_usec << " us / " << sum.total_execute_usec << " us\n"
+              << "  Fused ops:          " << sum.fused_ops << "\n"
+              << "  In-place reused:    " << sum.inplace_reused_tensors << "\n"
+              << "  HTP batches:        " << sum.htp_batch_invocations << "\n"
+              << "  Custom QHPI calls:  " << sum.custom_kernel_invocations << "\n"
+              << "  Total cycles:       " << sum.total_cycles << "\n";
+
+    uint32_t ev_count = 0;
+    (void)profile->GetEventCount(&ev_count);
+    for (uint32_t i = 0; i < ev_count; ++i) {
+      QnnProfileEvent ev{};
+      (void)profile->GetEventAt(i, &ev);
+      std::cout << "    [" << ProfileKindName(ev.kind) << "] " << ev.label
+                << " (" << ev.duration_usec << " us, cycles=" << ev.estimated_cycles
+                << ", slices=" << ev.slice_count
+                << (ev.used_inplace_buffer ? ", in-place" : "") << ")\n";
+    }
+
+    if (auto hex = sdk::AsHexagonDevice(dev.Get())) {
+      HexagonTelemetry tel{};
+      if (xpcom::Succeeded(hex->GetTelemetry(&tel))) {
+        std::cout << "=== Hexagon Telemetry ===\n"
+                  << "  Total ops:        " << tel.total_ops_executed
+                  << " (fused=" << tel.total_ops_fused
+                  << ", HMX=" << tel.total_hmx_ops
+                  << ", HVX=" << tel.total_hvx_ops << ")\n"
+                  << "  Total DSP cycles: " << tel.total_dsp_cycles << "\n";
+      }
+    }
+  }
+
+  (void)ShutdownRuntime();
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   using namespace litenpu;
 
   bool demo_mode = true;
+  bool qnn_demo = false;
+  BackendKind backend_kind = BackendKind::HexagonHtp;
   std::string model_path;
   std::string prompt = "Hello Qualcomm Hexagon NPU";
   uint32_t max_tokens = 16;
@@ -40,6 +244,11 @@ int main(int argc, char** argv) {
       demo_mode = false;
     } else if (std::strcmp(argv[i], "--demo") == 0) {
       demo_mode = true;
+    } else if (std::strcmp(argv[i], "--qnn-demo") == 0) {
+      qnn_demo = true;
+    } else if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+      const char* b = argv[++i];
+      backend_kind = (std::strcmp(b, "cpu") == 0) ? BackendKind::Cpu : BackendKind::HexagonHtp;
     } else if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
       prompt = argv[++i];
     } else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
@@ -51,6 +260,10 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (qnn_demo) {
+    return RunQnnDemo(backend_kind, power);
+  }
+
   {
     xpcom::Result hr = xpcom::Result::Ok;
     auto rt = sdk::AcquireRuntime(&hr);
@@ -59,10 +272,12 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    hr = rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH);
-    if (xpcom::Failed(hr)) {
-      std::cerr << "Warning: failed to load Hexagon plugin (" << xpcom::ResultToString(hr)
-                << "), falling back to CPU.\n";
+    if (backend_kind == BackendKind::HexagonHtp) {
+      hr = rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH);
+      if (xpcom::Failed(hr)) {
+        std::cerr << "Warning: failed to load Hexagon plugin (" << xpcom::ResultToString(hr)
+                  << "), falling back to CPU.\n";
+      }
     }
 
     DeviceConfig cfg{};
@@ -72,7 +287,10 @@ int main(int argc, char** argv) {
     cfg.enable_hmx = true;
     cfg.enable_weight_tiling = true;
 
-    auto dev = sdk::CreateBestDevice(rt.Get(), cfg, &hr);
+    auto dev = sdk::CreateDevice(rt.Get(), backend_kind, cfg, &hr);
+    if (!dev && backend_kind == BackendKind::HexagonHtp) {
+      dev = sdk::CreateBestDevice(rt.Get(), cfg, &hr);
+    }
     if (!dev) {
       std::cerr << "Failed to create device: " << xpcom::ResultToString(hr) << "\n";
       return 1;
@@ -85,7 +303,9 @@ int main(int argc, char** argv) {
               << "  Arch:      Hexagon v" << dev_info.arch_version
               << " (HVX=" << dev_info.hvx_count << ", HMX=" << dev_info.hmx_count
               << ", VTCM=" << (dev_info.vtcm_size_bytes / (1024 * 1024)) << " MB)\n"
-              << "  Transport: " << (dev_info.using_hardware_fastrpc ? "FastRPC" : "HTP Simulator")
+              << "  Transport: " << (dev_info.kind == BackendKind::Cpu
+                                         ? "Host CPU"
+                                         : (dev_info.using_hardware_fastrpc ? "FastRPC" : "HTP Simulator"))
               << " (zero-copy rpcmem=" << (dev_info.zero_copy_rpcmem ? "yes" : "no") << ")\n";
 
     std::vector<uint8_t> demo_gguf;
@@ -188,7 +408,6 @@ int main(int argc, char** argv) {
     }
   }
 
-  // All plugin ComPtrs are out of scope before unloading backend plugins.
   (void)ShutdownRuntime();
   return 0;
 }

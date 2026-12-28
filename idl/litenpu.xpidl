@@ -14,6 +14,13 @@ interface IInferenceContext;
 interface IModel;
 interface IModelLoader;
 interface IRuntime;
+interface IKernelExecContext;
+interface IOpKernel;
+interface IOpPackage;
+interface IQnnProfile;
+interface IQnnGraph;
+interface IQnnContext;
+interface IQnnBackend;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -130,4 +137,87 @@ interface IRuntime : ISupports {
   Result FindBackend(in BackendKind kind, out INpuBackend* out_backend) const;
   Result CreateBestDevice(in DeviceConfig config, out INpuDevice* out_device);
   Result GetModelLoader(out IModelLoader* out_loader);
+};
+
+/// Per-slice execution context passed into QHPI custom kernel Execute().
+[uuid("8f10a100-1111-4000-8000-00000000000c")]
+interface IKernelExecContext : ISupports {
+  readonly attribute uint32 SliceIndex;
+  readonly attribute uint32 NumSlices;
+  readonly attribute uint32 InputCount;
+  readonly attribute uint32 OutputCount;
+  readonly attribute uint32 ParamCount;
+
+  Result GetInput(in uint32 index, out QhpiTensorView out_view) const;
+  Result GetOutput(in uint32 index, out QhpiTensorView out_view) const;
+  Result GetParamAt(in uint32 index, out QnnParam out_param) const;
+  Result FindParam(in StringView name, out QnnParam out_param) const;
+  Result GetPrecomputedData(out ByteSlice out_data) const;
+  Result GetTileShape(out QhpiTileShape out_tile) const;
+  Result AllocateScratch(in size byte_size, out MutableByteSlice out_scratch);
+  Result AcquireExclusiveHmx();
+  Result ReleaseExclusiveHmx();
+};
+
+/// QHPI-style custom operator kernel registered via an IOpPackage plugin.
+[uuid("8f10a100-1111-4000-8000-00000000000d")]
+interface IOpKernel : ISupports {
+  Result GetKernelInfo(out QhpiKernelInfo out_info) const;
+  bool Matches(in QhpiOpNodeView node) const;
+  Result LegalizeTileShape(in QhpiOpNodeView node, inout QhpiTileShape inout_tile) const;
+  Result Precompute(in QhpiOpNodeView node, out IBuffer* out_precomputed) const;
+  Result Execute(in IKernelExecContext* ctx);
+};
+
+/// Collection of custom QHPI operator kernels loaded from a dynamic library.
+[uuid("8f10a100-1111-4000-8000-00000000000e")]
+interface IOpPackage : ISupports {
+  Result GetPackageInfo(out QhpiOpPackageInfo out_info) const;
+  readonly attribute uint32 KernelCount;
+  Result GetKernelAt(in uint32 index, out IOpKernel* out_kernel) const;
+};
+
+/// QNN-style profiling handle capturing finalize/execute timings and NPU stats.
+[uuid("8f10a100-1111-4000-8000-00000000000f")]
+interface IQnnProfile : ISupports {
+  readonly attribute QnnProfileLevel Level;
+  Result Reset();
+  Result GetSummary(out QnnProfileSummary out_summary) const;
+  readonly attribute uint32 EventCount;
+  Result GetEventAt(in uint32 index, out QnnProfileEvent out_event) const;
+};
+
+/// QNN-style static/finalized graph mixing built-in NPU ops and custom QHPI kernels.
+[uuid("8f10a100-1111-4000-8000-000000000010")]
+interface IQnnGraph : ISupports {
+  Result GetGraphName(out IBuffer* out_name) const;
+  readonly attribute bool IsFinalized;
+  Result CreateTensor(in StringView name, in QnnTensorRole role, in TensorDesc desc, in IDeviceBuffer* custom_mem, in ByteSlice static_data, out ITensor* out_tensor);
+  Result FindTensor(in StringView name, out ITensor* out_tensor) const;
+  Result AddNode(in StringView node_name, in StringView package_name, in StringView op_type, in QnnParamSlice params, in TensorArraySlice inputs, in TensorArraySlice outputs);
+  Result Finalize(in IQnnProfile* profile);
+  Result Execute(in QnnBindingSlice bindings, in IQnnProfile* profile);
+};
+
+/// QNN-style context holding finalized graphs, weights, and Context Binary serialization.
+[uuid("8f10a100-1111-4000-8000-000000000011")]
+interface IQnnContext : ISupports {
+  Result GetContextInfo(out QnnContextInfo out_info) const;
+  Result GetDevice(out INpuDevice* out_device) const;
+  Result RegisterMemory(in int32 dma_fd, in size byte_size, in uint32 flags, out IDeviceBuffer* out_buffer);
+  Result CreateGraph(in StringView graph_name, out IQnnGraph* out_graph);
+  Result RetrieveGraph(in StringView graph_name, out IQnnGraph* out_graph) const;
+  Result GetBinary(out IBuffer* out_binary) const;
+};
+
+/// QNN-style backend extension queried via QueryInterface on INpuBackend.
+[uuid("8f10a100-1111-4000-8000-000000000012")]
+interface IQnnBackend : ISupports {
+  Result RegisterOpPackage(in IOpPackage* package);
+  Result LoadOpPackagePlugin(in StringView library_path, in StringView contract_id);
+  readonly attribute uint32 OpPackageCount;
+  Result GetOpPackageAt(in uint32 index, out IOpPackage* out_package) const;
+  Result CreateProfile(in QnnProfileLevel level, out IQnnProfile* out_profile);
+  Result CreateContext(in INpuDevice* device, in QnnContextConfig config, out IQnnContext* out_context);
+  Result CreateContextFromBinary(in INpuDevice* device, in QnnContextConfig config, in ByteSlice binary, out IQnnContext* out_context);
 };
