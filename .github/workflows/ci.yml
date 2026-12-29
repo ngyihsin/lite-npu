@@ -93,3 +93,96 @@ jobs:
           ./build/bin/${{ matrix.build_type }}/litenpu_cli.exe --demo --backend hexagon
           ./build/bin/${{ matrix.build_type }}/litenpu_cli.exe --demo --backend cpu
           ./build/bin/${{ matrix.build_type }}/litenpu_cli.exe --qnn-demo
+
+  real-gguf-e2e:
+    name: Linux / Real GGUF E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Cache real GGUF models and llama.cpp reference binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/litenpu-real-gguf
+          key: real-gguf-v1-b13800-stories15m-smollm2-qwen25
+      - name: Download pinned GGUF models and llama.cpp reference binaries
+        run: |
+          set -euo pipefail
+          CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
+          mkdir -p "$CACHE_DIR"
+
+          download_file() {
+            local url="$1"
+            local dest="$2"
+            if [ -s "$dest" ]; then
+              echo "Cached: $dest"
+              return 0
+            fi
+            echo "Downloading $url -> $dest"
+            curl -fsSL --retry 3 --retry-delay 5 -o "${dest}.part" "$url"
+            mv "${dest}.part" "$dest"
+          }
+
+          if [ ! -x "$CACHE_DIR/llama-b13800/llama-completion" ] || [ ! -x "$CACHE_DIR/llama-b13800/llama-tokenize" ]; then
+            TARBALL="$CACHE_DIR/llama-b13800-bin-ubuntu-x64.tar.gz"
+            download_file \
+              "https://github.com/ggml-org/llama.cpp/releases/download/b13800/llama-b13800-bin-ubuntu-x64.tar.gz" \
+              "$TARBALL"
+            rm -rf "$CACHE_DIR/llama-b13800"
+            tar -xzf "$TARBALL" -C "$CACHE_DIR"
+            rm -f "$TARBALL"
+          fi
+
+          download_file \
+            "https://huggingface.co/ggml-org/tiny-llamas/resolve/99dd1a73db5a37100bd4ae633f4cfce6560e1567/stories15M-q4_0.gguf" \
+            "$CACHE_DIR/stories15M-q4_0.gguf"
+          download_file \
+            "https://huggingface.co/ggml-org/SmolLM2-135M-GGUF/resolve/1076b85d135017971845b19b8d07df1479155988/SmolLM2-135M-Q4_K_M.gguf" \
+            "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf"
+          download_file \
+            "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/df5bf01389a39c743ab467d734bf501681e041c5/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
+            "$CACHE_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+      - name: Verify real GGUF models against llama.cpp
+        run: |
+          set -euo pipefail
+          CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
+          LLAMA_DIR="$CACHE_DIR/llama-b13800"
+
+          python3 scripts/verify_real_gguf.py \
+            --litenpu-runner ./build/test_real_gguf \
+            --llama-dir "$LLAMA_DIR" \
+            --model "$CACHE_DIR/stories15M-q4_0.gguf" \
+            --prompt "Once upon a time" \
+            --tokens 12 \
+            --min-prefix-tokens 6
+
+          python3 scripts/verify_real_gguf.py \
+            --litenpu-runner ./build/test_real_gguf \
+            --llama-dir "$LLAMA_DIR" \
+            --model "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf" \
+            --prompt "The capital of France is" \
+            --tokens 8 \
+            --min-prefix-tokens 4
+
+          python3 scripts/verify_real_gguf.py \
+            --litenpu-runner ./build/test_real_gguf \
+            --llama-dir "$LLAMA_DIR" \
+            --model "$CACHE_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
+            --prompt "The capital of France is" \
+            --tokens 8 \
+            --min-prefix-tokens 4
+      - name: Smoke-test litenpu_cli on real GGUF
+        run: |
+          ./build/litenpu_cli \
+            --model "$HOME/.cache/litenpu-real-gguf/stories15M-q4_0.gguf" \
+            --backend hexagon \
+            --prompt "Once upon a time" \
+            --tokens 12
+

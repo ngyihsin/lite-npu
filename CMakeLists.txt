@@ -290,4 +290,17 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp src/core/quant.cpp)
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp src/core/quant.cpp)
+
+  # Opt-in real-model GGUF end-to-end runner (invoked by scripts/verify_real_gguf.py in CI).
+  add_executable(test_real_gguf tests/test_real_gguf.cpp)
+  target_link_libraries(test_real_gguf PRIVATE litenpu::litenpu)
+  target_compile_definitions(test_real_gguf PRIVATE
+    LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+  )
+  add_dependencies(test_real_gguf litenpu_hexagon_plugin)
+  if(MSVC)
+    target_compile_options(test_real_gguf PRIVATE /W4)
+  else()
+    target_compile_options(test_real_gguf PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
 endif()
