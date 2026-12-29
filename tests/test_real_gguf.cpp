@@ -84,17 +84,39 @@ float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
 void PrintUsage(const char* argv0) {
   std::cerr << "Usage: " << argv0
             << " --model <path.gguf> [--prompt <text>] [--tokens <N>] [--ctx-len <N>]"
-            << " [--no-parity] [--json]\n";
+            << " [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n";
+}
+
+std::vector<std::string> ReadNulSeparatedStdin() {
+  std::ostringstream oss;
+  oss << std::cin.rdbuf();
+  const std::string data = oss.str();
+  std::vector<std::string> items;
+  size_t start = 0;
+  while (start <= data.size()) {
+    const size_t pos = data.find('\0', start);
+    if (pos == std::string::npos) {
+      if (start < data.size()) {
+        items.push_back(data.substr(start));
+      }
+      break;
+    }
+    items.push_back(data.substr(start, pos - start));
+    start = pos + 1;
+  }
+  return items;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string model_path;
-  std::string prompt = "Once upon a time";
+  std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
   uint32_t ctx_len = 128;
   bool verify_parity = true;
+  bool tokenize_only = false;
+  bool prompts_stdin = false;
   bool emit_json = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -102,13 +124,17 @@ int main(int argc, char** argv) {
     if (arg == "--model" && i + 1 < argc) {
       model_path = argv[++i];
     } else if (arg == "--prompt" && i + 1 < argc) {
-      prompt = argv[++i];
+      prompts.push_back(argv[++i]);
     } else if (arg == "--tokens" && i + 1 < argc) {
       max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--ctx-len" && i + 1 < argc) {
       ctx_len = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
       verify_parity = false;
+    } else if (arg == "--tokenize-only") {
+      tokenize_only = true;
+    } else if (arg == "--prompts-stdin") {
+      prompts_stdin = true;
     } else if (arg == "--json") {
       emit_json = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -120,6 +146,15 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+
+  if (prompts_stdin) {
+    auto stdin_prompts = ReadNulSeparatedStdin();
+    prompts.insert(prompts.end(), stdin_prompts.begin(), stdin_prompts.end());
+  }
+  if (prompts.empty()) {
+    prompts.push_back("Once upon a time");
+  }
+  const std::string& prompt = prompts.front();
 
   if (model_path.empty()) {
     std::cerr << "Error: --model <path.gguf> is required.\n";
@@ -135,6 +170,60 @@ int main(int argc, char** argv) {
       std::cerr << "Failed to acquire runtime: " << xpcom::ResultToString(hr) << "\n";
       return 1;
     }
+
+    if (tokenize_only) {
+      auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}, &hr);
+      if (!cpu_dev) {
+        std::cerr << "Failed to create CPU device: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      auto model = sdk::LoadModelFromFile(rt.Get(), cpu_dev.Get(), model_path, {}, &hr);
+      if (!model) {
+        std::cerr << "Failed to load GGUF (" << model_path
+                  << "): " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      ModelInfo mi{};
+      hr = model->GetModelInfo(&mi);
+      if (xpcom::Failed(hr)) {
+        std::cerr << "GetModelInfo failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+
+      std::vector<std::vector<int32_t>> all_tokens;
+      all_tokens.reserve(prompts.size());
+      for (const std::string& p : prompts) {
+        std::vector<int32_t> toks;
+        hr = sdk::TokenizeToVector(model.Get(), p, mi.add_bos_token, toks);
+        if (xpcom::Failed(hr)) {
+          std::cerr << "Tokenize failed: " << xpcom::ResultToString(hr) << "\n";
+          return 1;
+        }
+        all_tokens.push_back(std::move(toks));
+      }
+
+      if (emit_json) {
+        std::cout << "{\"add_bos_token\":" << (mi.add_bos_token ? "true" : "false")
+                  << ",\"tokenized\":[";
+        for (size_t i = 0; i < all_tokens.size(); ++i) {
+          if (i > 0) std::cout << ",";
+          std::cout << "[";
+          for (size_t j = 0; j < all_tokens[i].size(); ++j) {
+            if (j > 0) std::cout << ",";
+            std::cout << all_tokens[i][j];
+          }
+          std::cout << "]";
+        }
+        std::cout << "]}\n";
+      } else {
+        for (size_t i = 0; i < all_tokens.size(); ++i) {
+          std::cout << "Prompt[" << i << "] (" << all_tokens[i].size() << " tokens):";
+          for (int32_t t : all_tokens[i]) std::cout << " " << t;
+          std::cout << "\n";
+        }
+      }
+      // Cleanly release ComPtrs before ShutdownRuntime().
+    } else {
     hr = rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH);
     if (xpcom::Failed(hr)) {
       std::cerr << "Failed to load Hexagon plugin: " << xpcom::ResultToString(hr) << "\n";
@@ -332,6 +421,7 @@ int main(int argc, char** argv) {
       std::cout << "Parity: max_hex_cpu_diff=" << max_hex_cpu_diff
                 << ", max_prefill_step_diff=" << max_prefill_step_diff << "\n";
       std::cout << "Generated (" << generated_ids.size() << " tokens): \"" << generated_text << "\"\n";
+    }
     }
   }
 
