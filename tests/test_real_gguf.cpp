@@ -1,0 +1,433 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "litenpu/sdk.hpp"
+
+namespace {
+
+using namespace litenpu;
+
+std::string EscapeJson(const std::string& s) {
+  std::ostringstream oss;
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        oss << "\\\"";
+        break;
+      case '\\':
+        oss << "\\\\";
+        break;
+      case '\b':
+        oss << "\\b";
+        break;
+      case '\f':
+        oss << "\\f";
+        break;
+      case '\n':
+        oss << "\\n";
+        break;
+      case '\r':
+        oss << "\\r";
+        break;
+      case '\t':
+        oss << "\\t";
+        break;
+      default:
+        if (c < 0x20u) {
+          oss << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+              << static_cast<unsigned int>(c) << std::dec;
+        } else {
+          oss << static_cast<char>(c);
+        }
+        break;
+    }
+  }
+  return oss.str();
+}
+
+int32_t ArgMax(const std::vector<float>& logits) {
+  if (logits.empty()) return -1;
+  size_t best = 0;
+  float best_val = logits[0];
+  for (size_t i = 1; i < logits.size(); ++i) {
+    if (logits[i] > best_val) {
+      best_val = logits[i];
+      best = i;
+    }
+  }
+  return static_cast<int32_t>(best);
+}
+
+bool HasNonFinite(const std::vector<float>& v) {
+  for (float x : v) {
+    if (!std::isfinite(x)) return true;
+  }
+  return false;
+}
+
+float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  float m = 0.0f;
+  const size_t n = std::min(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    m = std::max(m, std::fabs(a[i] - b[i]));
+  }
+  return m;
+}
+
+void PrintUsage(const char* argv0) {
+  std::cerr << "Usage: " << argv0
+            << " --model <path.gguf> [--prompt <text>] [--tokens <N>] [--ctx-len <N>]"
+            << " [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n";
+}
+
+std::vector<std::string> ReadNulSeparatedStdin() {
+  std::ostringstream oss;
+  oss << std::cin.rdbuf();
+  const std::string data = oss.str();
+  std::vector<std::string> items;
+  size_t start = 0;
+  while (start <= data.size()) {
+    const size_t pos = data.find('\0', start);
+    if (pos == std::string::npos) {
+      if (start < data.size()) {
+        items.push_back(data.substr(start));
+      }
+      break;
+    }
+    items.push_back(data.substr(start, pos - start));
+    start = pos + 1;
+  }
+  return items;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string model_path;
+  std::vector<std::string> prompts;
+  uint32_t max_tokens = 8;
+  uint32_t ctx_len = 128;
+  bool verify_parity = true;
+  bool tokenize_only = false;
+  bool prompts_stdin = false;
+  bool emit_json = false;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--model" && i + 1 < argc) {
+      model_path = argv[++i];
+    } else if (arg == "--prompt" && i + 1 < argc) {
+      prompts.push_back(argv[++i]);
+    } else if (arg == "--tokens" && i + 1 < argc) {
+      max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (arg == "--ctx-len" && i + 1 < argc) {
+      ctx_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (arg == "--no-parity") {
+      verify_parity = false;
+    } else if (arg == "--tokenize-only") {
+      tokenize_only = true;
+    } else if (arg == "--prompts-stdin") {
+      prompts_stdin = true;
+    } else if (arg == "--json") {
+      emit_json = true;
+    } else if (arg == "--help" || arg == "-h") {
+      PrintUsage(argv[0]);
+      return 0;
+    } else {
+      std::cerr << "Unknown argument: " << arg << "\n";
+      PrintUsage(argv[0]);
+      return 2;
+    }
+  }
+
+  if (prompts_stdin) {
+    auto stdin_prompts = ReadNulSeparatedStdin();
+    prompts.insert(prompts.end(), stdin_prompts.begin(), stdin_prompts.end());
+  }
+  if (prompts.empty()) {
+    prompts.push_back("Once upon a time");
+  }
+  const std::string& prompt = prompts.front();
+
+  if (model_path.empty()) {
+    std::cerr << "Error: --model <path.gguf> is required.\n";
+    PrintUsage(argv[0]);
+    return 2;
+  }
+
+  int exit_code = 0;
+  {
+    xpcom::Result hr = xpcom::Result::Ok;
+    auto rt = sdk::AcquireRuntime(&hr);
+    if (!rt) {
+      std::cerr << "Failed to acquire runtime: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    if (tokenize_only) {
+      auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}, &hr);
+      if (!cpu_dev) {
+        std::cerr << "Failed to create CPU device: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      auto model = sdk::LoadModelFromFile(rt.Get(), cpu_dev.Get(), model_path, {}, &hr);
+      if (!model) {
+        std::cerr << "Failed to load GGUF (" << model_path
+                  << "): " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      ModelInfo mi{};
+      hr = model->GetModelInfo(&mi);
+      if (xpcom::Failed(hr)) {
+        std::cerr << "GetModelInfo failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+
+      std::vector<std::vector<int32_t>> all_tokens;
+      all_tokens.reserve(prompts.size());
+      for (const std::string& p : prompts) {
+        std::vector<int32_t> toks;
+        hr = sdk::TokenizeToVector(model.Get(), p, mi.add_bos_token, toks);
+        if (xpcom::Failed(hr)) {
+          std::cerr << "Tokenize failed: " << xpcom::ResultToString(hr) << "\n";
+          return 1;
+        }
+        all_tokens.push_back(std::move(toks));
+      }
+
+      if (emit_json) {
+        std::cout << "{\"add_bos_token\":" << (mi.add_bos_token ? "true" : "false")
+                  << ",\"tokenized\":[";
+        for (size_t i = 0; i < all_tokens.size(); ++i) {
+          if (i > 0) std::cout << ",";
+          std::cout << "[";
+          for (size_t j = 0; j < all_tokens[i].size(); ++j) {
+            if (j > 0) std::cout << ",";
+            std::cout << all_tokens[i][j];
+          }
+          std::cout << "]";
+        }
+        std::cout << "]}\n";
+      } else {
+        for (size_t i = 0; i < all_tokens.size(); ++i) {
+          std::cout << "Prompt[" << i << "] (" << all_tokens[i].size() << " tokens):";
+          for (int32_t t : all_tokens[i]) std::cout << " " << t;
+          std::cout << "\n";
+        }
+      }
+      // Cleanly release ComPtrs before ShutdownRuntime().
+    } else {
+    hr = rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH);
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Failed to load Hexagon plugin: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    DeviceConfig hex_cfg{};
+    hex_cfg.transport = HexagonTransportMode::Simulator;
+    hex_cfg.enable_fusion = true;
+    auto hex_dev = sdk::CreateBestDevice(rt.Get(), hex_cfg, &hr);
+    if (!hex_dev) {
+      std::cerr << "Failed to create Hexagon simulator device: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    auto hex_model = sdk::LoadModelFromFile(rt.Get(), hex_dev.Get(), model_path, {}, &hr);
+    if (!hex_model) {
+      std::cerr << "Failed to load GGUF on Hexagon (" << model_path
+                << "): " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    ModelInfo mi{};
+    hr = hex_model->GetModelInfo(&mi);
+    if (xpcom::Failed(hr)) {
+      std::cerr << "GetModelInfo failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    std::vector<int32_t> prompt_tokens;
+    hr = sdk::TokenizeToVector(hex_model.Get(), prompt, mi.add_bos_token, prompt_tokens);
+    if (xpcom::Failed(hr) || prompt_tokens.empty()) {
+      std::cerr << "Tokenize failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    ContextParams cparams{};
+    cparams.max_seq_len = std::max<uint32_t>(ctx_len, static_cast<uint32_t>(prompt_tokens.size()) + max_tokens + 4u);
+    xpcom::ComPtr<IInferenceContext> hex_ctx;
+    hr = hex_model->CreateContext(cparams, hex_ctx.Put());
+    if (xpcom::Failed(hr) || !hex_ctx) {
+      std::cerr << "CreateContext failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    // 1. Batched prefill on Hexagon HTP Simulator.
+    hr = hex_ctx->EvalTokens(Int32Slice(prompt_tokens.data(), prompt_tokens.size()));
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Hexagon prefill EvalTokens failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+    std::vector<float> hex_prefill(mi.vocab_size, 0.0f);
+    hr = hex_ctx->GetLogits(MutableFloatSlice(hex_prefill.data(), hex_prefill.size()));
+    if (xpcom::Failed(hr)) {
+      std::cerr << "GetLogits failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+    if (HasNonFinite(hex_prefill)) {
+      std::cerr << "Non-finite (NaN/Inf) logits detected on Hexagon prefill!\n";
+      return 1;
+    }
+    const int32_t top1_hex = ArgMax(hex_prefill);
+
+    float max_hex_cpu_diff = 0.0f;
+    float max_prefill_step_diff = 0.0f;
+
+    if (verify_parity) {
+      // 2. Step-by-step KV-cache parity on Hexagon.
+      hr = hex_ctx->ResetKvCache();
+      if (xpcom::Failed(hr)) {
+        std::cerr << "ResetKvCache failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      for (int32_t tok : prompt_tokens) {
+        hr = hex_ctx->EvalTokens(Int32Slice(&tok, 1));
+        if (xpcom::Failed(hr)) {
+          std::cerr << "Hexagon step EvalTokens failed: " << xpcom::ResultToString(hr) << "\n";
+          return 1;
+        }
+      }
+      std::vector<float> hex_step(mi.vocab_size, 0.0f);
+      hr = hex_ctx->GetLogits(MutableFloatSlice(hex_step.data(), hex_step.size()));
+      if (xpcom::Failed(hr)) {
+        std::cerr << "GetLogits (step) failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      max_prefill_step_diff = MaxAbsDiff(hex_prefill, hex_step);
+      const int32_t top1_step = ArgMax(hex_step);
+      if (max_prefill_step_diff > 1e-3f || top1_step != top1_hex) {
+        std::cerr << "Prefill vs step-by-step parity mismatch: max_diff=" << max_prefill_step_diff
+                  << " top1_prefill=" << top1_hex << " top1_step=" << top1_step << "\n";
+        return 1;
+      }
+
+      // 3. Hexagon vs CPU parity on identical GGUF file.
+      auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}, &hr);
+      if (!cpu_dev) {
+        std::cerr << "Failed to create CPU device: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      auto cpu_model = sdk::LoadModelFromFile(rt.Get(), cpu_dev.Get(), model_path, {}, &hr);
+      if (!cpu_model) {
+        std::cerr << "Failed to load GGUF on CPU: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      xpcom::ComPtr<IInferenceContext> cpu_ctx;
+      hr = cpu_model->CreateContext(cparams, cpu_ctx.Put());
+      if (xpcom::Failed(hr)) {
+        std::cerr << "CPU CreateContext failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      hr = cpu_ctx->EvalTokens(Int32Slice(prompt_tokens.data(), prompt_tokens.size()));
+      if (xpcom::Failed(hr)) {
+        std::cerr << "CPU EvalTokens failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      std::vector<float> cpu_prefill(mi.vocab_size, 0.0f);
+      hr = cpu_ctx->GetLogits(MutableFloatSlice(cpu_prefill.data(), cpu_prefill.size()));
+      if (xpcom::Failed(hr)) {
+        std::cerr << "CPU GetLogits failed: " << xpcom::ResultToString(hr) << "\n";
+        return 1;
+      }
+      max_hex_cpu_diff = MaxAbsDiff(hex_prefill, cpu_prefill);
+      const int32_t top1_cpu = ArgMax(cpu_prefill);
+      if (max_hex_cpu_diff > 1e-3f || top1_cpu != top1_hex) {
+        std::cerr << "Hexagon vs CPU parity mismatch: max_diff=" << max_hex_cpu_diff
+                  << " top1_hex=" << top1_hex << " top1_cpu=" << top1_cpu << "\n";
+        return 1;
+      }
+    }
+
+    // 4. Deterministic greedy generation on Hexagon HTP Simulator.
+    GenerationParams gparams{};
+    gparams.max_new_tokens = max_tokens;
+    gparams.stop_token_id = -1;
+    gparams.sampling.temperature = 0.0f;
+
+    std::vector<int32_t> generated_ids;
+    std::string generated_text;
+    GenerationStats gstats{};
+    hr = sdk::GenerateWithCallback(
+        hex_ctx.Get(),
+        prompt_tokens,
+        gparams,
+        [&](int32_t id, xpcom::StringView /*piece*/) {
+          generated_ids.push_back(id);
+          return true;
+        },
+        generated_text,
+        &gstats);
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Generate failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+
+    if (emit_json) {
+      std::cout << "{";
+      std::cout << "\"architecture\":\"" << EscapeJson(mi.architecture) << "\",";
+      std::cout << "\"model_name\":\"" << EscapeJson(mi.model_name) << "\",";
+      std::cout << "\"n_layers\":" << mi.n_layers << ",";
+      std::cout << "\"n_embd\":" << mi.n_embd << ",";
+      std::cout << "\"n_heads\":" << mi.n_heads << ",";
+      std::cout << "\"n_kv_heads\":" << mi.n_kv_heads << ",";
+      std::cout << "\"vocab_size\":" << mi.vocab_size << ",";
+      std::cout << "\"dominant_weight_type\":\"" << DataTypeName(mi.dominant_weight_type) << "\",";
+      std::cout << "\"add_bos_token\":" << (mi.add_bos_token ? "true" : "false") << ",";
+      std::cout << "\"prompt_tokens\":[";
+      for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << prompt_tokens[i];
+      }
+      std::cout << "],";
+      std::cout << "\"top1_prefill_token\":" << top1_hex << ",";
+      std::cout << "\"top1_prefill_logit\":" << std::setprecision(7) << hex_prefill[static_cast<size_t>(top1_hex)] << ",";
+      std::cout << "\"max_hex_cpu_diff\":" << max_hex_cpu_diff << ",";
+      std::cout << "\"max_prefill_step_diff\":" << max_prefill_step_diff << ",";
+      std::cout << "\"generated_tokens\":[";
+      for (size_t i = 0; i < generated_ids.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << generated_ids[i];
+      }
+      std::cout << "],";
+      std::cout << "\"generated_text\":\"" << EscapeJson(generated_text) << "\",";
+      std::cout << "\"prefill_ms\":" << gstats.prefill_ms << ",";
+      std::cout << "\"decode_ms\":" << gstats.decode_ms;
+      std::cout << "}\n";
+    } else {
+      std::cout << "Model: " << mi.model_name << " (" << mi.architecture << ", "
+                << DataTypeName(mi.dominant_weight_type) << ", layers=" << mi.n_layers
+                << ", embd=" << mi.n_embd << ", add_bos=" << (mi.add_bos_token ? "true" : "false")
+                << ")\n";
+      std::cout << "Prompt tokens (" << prompt_tokens.size() << "):";
+      for (int32_t t : prompt_tokens) std::cout << " " << t;
+      std::cout << "\n";
+      std::cout << "Parity: max_hex_cpu_diff=" << max_hex_cpu_diff
+                << ", max_prefill_step_diff=" << max_prefill_step_diff << "\n";
+      std::cout << "Generated (" << generated_ids.size() << " tokens): \"" << generated_text << "\"\n";
+    }
+    }
+  }
+
+  if (ShutdownRuntime() != xpcom::Result::Ok) {
+    std::cerr << "ShutdownRuntime failed!\n";
+    exit_code = 1;
+  }
+  return exit_code;
+}

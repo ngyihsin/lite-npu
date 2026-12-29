@@ -250,15 +250,20 @@ TEST_CASE(KQuantDequantVecDotAndMulMat) {
     return std::sqrt(sq_err / static_cast<double>(K));
   };
 
+  const double rmse_q4_1 = measure_rmse(DataType::Q4_1);
+  const double rmse_q5_0 = measure_rmse(DataType::Q5_0);
+  const double rmse_q5_1 = measure_rmse(DataType::Q5_1);
   const double rmse_q4k = measure_rmse(DataType::Q4_K);
   const double rmse_q5k = measure_rmse(DataType::Q5_K);
   const double rmse_q6k = measure_rmse(DataType::Q6_K);
+  EXPECT_TRUE(rmse_q5_1 < rmse_q4_1);
+  EXPECT_TRUE(rmse_q5_0 < 0.06);
   EXPECT_TRUE(rmse_q6k < rmse_q5k);
   EXPECT_TRUE(rmse_q5k < rmse_q4k);
   EXPECT_TRUE(rmse_q4k < 0.08);
   EXPECT_TRUE(rmse_q6k < 0.02);
 
-  // Full MulMat parity on both Hexagon HTP and CPU backends for all 3 K-quant types.
+  // Full MulMat parity on both Hexagon HTP and CPU backends for Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K.
   {
     auto rt = sdk::AcquireRuntime();
     ASSERT_TRUE(rt != nullptr);
@@ -274,7 +279,8 @@ TEST_CASE(KQuantDequantVecDotAndMulMat) {
     xpcom::ComPtr<INpuDevice> cpu_dev;
     ASSERT_TRUE(xpcom::Succeeded(cpu_be->CreateDevice(DeviceConfig{}, cpu_dev.Put())));
 
-    for (DataType dt : {DataType::Q4_K, DataType::Q5_K, DataType::Q6_K}) {
+    for (DataType dt : {DataType::Q4_1, DataType::Q5_0, DataType::Q5_1,
+                        DataType::Q4_K, DataType::Q5_K, DataType::Q6_K}) {
       const uint64_t rb = ComputeRowBytes(dt, K);
       std::vector<uint8_t> w_q(static_cast<size_t>(rb * N));
       for (size_t n = 0; n < N; ++n) {

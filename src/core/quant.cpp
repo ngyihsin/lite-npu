@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace litenpu::core {
 
@@ -159,6 +160,94 @@ void QuantizeF32ToQ4_0(const float* src, BlockQ4_0* dst, size_t n_elems) noexcep
       q1 = std::clamp(q1, 0, 15);
       dst[b].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
     }
+  }
+}
+
+void QuantizeF32ToQ4_1(const float* src, BlockQ4_1* dst, size_t n_elems) noexcept {
+  const size_t n_blocks = (n_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    const size_t base = b * kQuantBlockSize;
+    float vmin = std::numeric_limits<float>::max();
+    float vmax = std::numeric_limits<float>::lowest();
+    for (size_t j = 0; j < kQuantBlockSize; ++j) {
+      const float v = (base + j < n_elems) ? src[base + j] : 0.0f;
+      if (v < vmin) vmin = v;
+      if (v > vmax) vmax = v;
+    }
+    const float d = (vmax - vmin) / 15.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    dst[b].d = Fp32ToFp16(d);
+    dst[b].m = Fp32ToFp16(vmin);
+    for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+      const float v0 = (base + j < n_elems) ? src[base + j] : 0.0f;
+      const float v1 = (base + j + 16 < n_elems) ? src[base + j + 16] : 0.0f;
+      const int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint((v0 - vmin) * id)), 0, 15);
+      const int32_t q1 = std::clamp(static_cast<int32_t>(std::lrint((v1 - vmin) * id)), 0, 15);
+      dst[b].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+    }
+  }
+}
+
+void QuantizeF32ToQ5_0(const float* src, BlockQ5_0* dst, size_t n_elems) noexcept {
+  const size_t n_blocks = (n_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    const size_t base = b * kQuantBlockSize;
+    float max_val = 0.0f;
+    float amax = 0.0f;
+    for (size_t j = 0; j < kQuantBlockSize; ++j) {
+      const float v = (base + j < n_elems) ? src[base + j] : 0.0f;
+      if (std::fabs(v) > amax) {
+        amax = std::fabs(v);
+        max_val = v;
+      }
+    }
+    const float d = max_val / -16.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    dst[b].d = Fp32ToFp16(d);
+    uint32_t qh = 0;
+    for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+      const float v0 = (base + j < n_elems) ? src[base + j] : 0.0f;
+      const float v1 = (base + j + 16 < n_elems) ? src[base + j + 16] : 0.0f;
+      const uint32_t q0 = static_cast<uint32_t>(
+          std::clamp(static_cast<int32_t>(std::trunc(v0 * id + 16.5f)), 0, 31));
+      const uint32_t q1 = static_cast<uint32_t>(
+          std::clamp(static_cast<int32_t>(std::trunc(v1 * id + 16.5f)), 0, 31));
+      dst[b].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+      qh |= ((q0 & 0x10u) >> 4) << j;
+      qh |= ((q1 & 0x10u) >> 4) << (j + 16);
+    }
+    std::memcpy(dst[b].qh, &qh, sizeof(qh));
+  }
+}
+
+void QuantizeF32ToQ5_1(const float* src, BlockQ5_1* dst, size_t n_elems) noexcept {
+  const size_t n_blocks = (n_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    const size_t base = b * kQuantBlockSize;
+    float vmin = std::numeric_limits<float>::max();
+    float vmax = std::numeric_limits<float>::lowest();
+    for (size_t j = 0; j < kQuantBlockSize; ++j) {
+      const float v = (base + j < n_elems) ? src[base + j] : 0.0f;
+      if (v < vmin) vmin = v;
+      if (v > vmax) vmax = v;
+    }
+    const float d = (vmax - vmin) / 31.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    dst[b].d = Fp32ToFp16(d);
+    dst[b].m = Fp32ToFp16(vmin);
+    uint32_t qh = 0;
+    for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+      const float v0 = (base + j < n_elems) ? src[base + j] : 0.0f;
+      const float v1 = (base + j + 16 < n_elems) ? src[base + j + 16] : 0.0f;
+      const uint32_t q0 = static_cast<uint32_t>(
+          std::clamp(static_cast<int32_t>(std::lrint((v0 - vmin) * id)), 0, 31));
+      const uint32_t q1 = static_cast<uint32_t>(
+          std::clamp(static_cast<int32_t>(std::lrint((v1 - vmin) * id)), 0, 31));
+      dst[b].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+      qh |= ((q0 & 0x10u) >> 4) << j;
+      qh |= ((q1 & 0x10u) >> 4) << (j + 16);
+    }
+    std::memcpy(dst[b].qh, &qh, sizeof(qh));
   }
 }
 
@@ -435,6 +524,76 @@ void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems
       }
       return;
     }
+    case DataType::Q4_1: {
+      const auto* blocks = static_cast<const BlockQ4_1*>(src);
+      const size_t n_blocks = (n_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const float d = Fp16ToFp32(blocks[b].d);
+        const float m = Fp16ToFp32(blocks[b].m);
+        const size_t base = b * kQuantBlockSize;
+        for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+          const uint8_t packed = blocks[b].qs[j];
+          const int32_t x0 = static_cast<int32_t>(packed & 0x0Fu);
+          const int32_t x1 = static_cast<int32_t>(packed >> 4);
+          if (base + j < n_elems) {
+            dst[base + j] = static_cast<float>(x0) * d + m;
+          }
+          if (base + j + 16 < n_elems) {
+            dst[base + j + 16] = static_cast<float>(x1) * d + m;
+          }
+        }
+      }
+      return;
+    }
+    case DataType::Q5_0: {
+      const auto* blocks = static_cast<const BlockQ5_0*>(src);
+      const size_t n_blocks = (n_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const float d = Fp16ToFp32(blocks[b].d);
+        uint32_t qh = 0;
+        std::memcpy(&qh, blocks[b].qh, sizeof(qh));
+        const size_t base = b * kQuantBlockSize;
+        for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+          const uint8_t packed = blocks[b].qs[j];
+          const uint8_t xh_0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+          const uint8_t xh_1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+          const int32_t x0 = static_cast<int32_t>((packed & 0x0Fu) | xh_0) - 16;
+          const int32_t x1 = static_cast<int32_t>((packed >> 4) | xh_1) - 16;
+          if (base + j < n_elems) {
+            dst[base + j] = static_cast<float>(x0) * d;
+          }
+          if (base + j + 16 < n_elems) {
+            dst[base + j + 16] = static_cast<float>(x1) * d;
+          }
+        }
+      }
+      return;
+    }
+    case DataType::Q5_1: {
+      const auto* blocks = static_cast<const BlockQ5_1*>(src);
+      const size_t n_blocks = (n_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const float d = Fp16ToFp32(blocks[b].d);
+        const float m = Fp16ToFp32(blocks[b].m);
+        uint32_t qh = 0;
+        std::memcpy(&qh, blocks[b].qh, sizeof(qh));
+        const size_t base = b * kQuantBlockSize;
+        for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+          const uint8_t packed = blocks[b].qs[j];
+          const uint8_t xh_0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+          const uint8_t xh_1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+          const int32_t x0 = static_cast<int32_t>((packed & 0x0Fu) | xh_0);
+          const int32_t x1 = static_cast<int32_t>((packed >> 4) | xh_1);
+          if (base + j < n_elems) {
+            dst[base + j] = static_cast<float>(x0) * d + m;
+          }
+          if (base + j + 16 < n_elems) {
+            dst[base + j + 16] = static_cast<float>(x1) * d + m;
+          }
+        }
+      }
+      return;
+    }
     case DataType::Q4_K: {
       const auto* blocks = static_cast<const BlockQ4_K*>(src);
       const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
@@ -580,6 +739,15 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
     case DataType::Q4_0:
       QuantizeF32ToQ4_0(src, static_cast<BlockQ4_0*>(dst), n_elems);
       return true;
+    case DataType::Q4_1:
+      QuantizeF32ToQ4_1(src, static_cast<BlockQ4_1*>(dst), n_elems);
+      return true;
+    case DataType::Q5_0:
+      QuantizeF32ToQ5_0(src, static_cast<BlockQ5_0*>(dst), n_elems);
+      return true;
+    case DataType::Q5_1:
+      QuantizeF32ToQ5_1(src, static_cast<BlockQ5_1*>(dst), n_elems);
+      return true;
     case DataType::Q4_K:
       QuantizeF32ToQ4_K(src, static_cast<BlockQ4_K*>(dst), n_elems);
       return true;
@@ -655,6 +823,90 @@ float VecDotToF32(DataType weight_type,
           }
         }
         acc += static_cast<double>(d) * static_cast<double>(block_sum);
+      }
+      return static_cast<float>(acc);
+    }
+    case DataType::Q4_1: {
+      const auto* blocks = static_cast<const BlockQ4_1*>(weight_row);
+      const size_t n_blocks = (k_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const double d = static_cast<double>(Fp16ToFp32(blocks[b].d));
+        const double m = static_cast<double>(Fp16ToFp32(blocks[b].m));
+        const size_t base = b * kQuantBlockSize;
+        double sum_q = 0.0;
+        double sum_a = 0.0;
+        for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+          const uint8_t packed = blocks[b].qs[j];
+          if (base + j < k_elems) {
+            const double a0 = static_cast<double>(act_row[base + j]);
+            sum_q += static_cast<double>(packed & 0x0Fu) * a0;
+            sum_a += a0;
+          }
+          if (base + j + 16 < k_elems) {
+            const double a1 = static_cast<double>(act_row[base + j + 16]);
+            sum_q += static_cast<double>(packed >> 4) * a1;
+            sum_a += a1;
+          }
+        }
+        acc += d * sum_q + m * sum_a;
+      }
+      return static_cast<float>(acc);
+    }
+    case DataType::Q5_0: {
+      const auto* blocks = static_cast<const BlockQ5_0*>(weight_row);
+      const size_t n_blocks = (k_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const float d = Fp16ToFp32(blocks[b].d);
+        uint32_t qh = 0;
+        std::memcpy(&qh, blocks[b].qh, sizeof(qh));
+        const size_t base = b * kQuantBlockSize;
+        float block_sum = 0.0f;
+        for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+          const uint8_t packed = blocks[b].qs[j];
+          const uint8_t xh_0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+          const uint8_t xh_1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+          const int32_t x0 = static_cast<int32_t>((packed & 0x0Fu) | xh_0) - 16;
+          const int32_t x1 = static_cast<int32_t>((packed >> 4) | xh_1) - 16;
+          if (base + j < k_elems) {
+            block_sum += static_cast<float>(x0) * act_row[base + j];
+          }
+          if (base + j + 16 < k_elems) {
+            block_sum += static_cast<float>(x1) * act_row[base + j + 16];
+          }
+        }
+        acc += static_cast<double>(d) * static_cast<double>(block_sum);
+      }
+      return static_cast<float>(acc);
+    }
+    case DataType::Q5_1: {
+      const auto* blocks = static_cast<const BlockQ5_1*>(weight_row);
+      const size_t n_blocks = (k_elems + kQuantBlockSize - 1u) / kQuantBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const double d = static_cast<double>(Fp16ToFp32(blocks[b].d));
+        const double m = static_cast<double>(Fp16ToFp32(blocks[b].m));
+        uint32_t qh = 0;
+        std::memcpy(&qh, blocks[b].qh, sizeof(qh));
+        const size_t base = b * kQuantBlockSize;
+        double sum_q = 0.0;
+        double sum_a = 0.0;
+        for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
+          const uint8_t packed = blocks[b].qs[j];
+          const uint8_t xh_0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+          const uint8_t xh_1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+          const uint32_t x0 = (packed & 0x0Fu) | xh_0;
+          const uint32_t x1 = (packed >> 4) | xh_1;
+          if (base + j < k_elems) {
+            const double a0 = static_cast<double>(act_row[base + j]);
+            sum_q += static_cast<double>(x0) * a0;
+            sum_a += a0;
+          }
+          if (base + j + 16 < k_elems) {
+            const double a1 = static_cast<double>(act_row[base + j + 16]);
+            sum_q += static_cast<double>(x1) * a1;
+            sum_a += a1;
+          }
+        }
+        acc += d * sum_q + m * sum_a;
       }
       return static_cast<float>(acc);
     }

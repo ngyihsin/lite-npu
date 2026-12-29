@@ -94,12 +94,18 @@ enum class DataType : uint32_t {
   Q4_K = HTP_TYPE_Q4_K,
   Q5_K = HTP_TYPE_Q5_K,
   Q6_K = HTP_TYPE_Q6_K,
+  Q4_1 = HTP_TYPE_Q4_1,
+  Q5_0 = HTP_TYPE_Q5_0,
+  Q5_1 = HTP_TYPE_Q5_1,
 };
 
 constexpr size_t DataTypeBlockSize(DataType dt) noexcept {
   switch (dt) {
     case DataType::Q8_0:
     case DataType::Q4_0:
+    case DataType::Q4_1:
+    case DataType::Q5_0:
+    case DataType::Q5_1:
       return 32u;
     case DataType::Q4_K:
     case DataType::Q5_K:
@@ -122,6 +128,12 @@ constexpr size_t DataTypeBlockBytes(DataType dt) noexcept {
       return 34u;
     case DataType::Q4_0:
       return 18u;
+    case DataType::Q4_1:
+      return 20u;
+    case DataType::Q5_0:
+      return 22u;
+    case DataType::Q5_1:
+      return 24u;
     case DataType::Q4_K:
       return 144u;
     case DataType::Q5_K:
@@ -144,6 +156,12 @@ constexpr const char* DataTypeName(DataType dt) noexcept {
       return "Q8_0";
     case DataType::Q4_0:
       return "Q4_0";
+    case DataType::Q4_1:
+      return "Q4_1";
+    case DataType::Q5_0:
+      return "Q5_0";
+    case DataType::Q5_1:
+      return "Q5_1";
     case DataType::I32:
       return "I32";
     case DataType::Q4_K:
