@@ -34,6 +34,9 @@ enum HtpDataType {
   HTP_TYPE_Q8_0 = 3,
   HTP_TYPE_Q4_0 = 4,
   HTP_TYPE_I32 = 5,
+  HTP_TYPE_Q4_K = 6,
+  HTP_TYPE_Q5_K = 7,
+  HTP_TYPE_Q6_K = 8,
 };
 
 enum HtpOpCode {

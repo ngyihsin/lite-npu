@@ -15,6 +15,9 @@ litenpu::DataType ParseQuantArg(const char* s) {
   if (std::strcmp(s, "f16") == 0) return litenpu::DataType::F16;
   if (std::strcmp(s, "bf16") == 0) return litenpu::DataType::BF16;
   if (std::strcmp(s, "q8_0") == 0) return litenpu::DataType::Q8_0;
+  if (std::strcmp(s, "q4_k") == 0) return litenpu::DataType::Q4_K;
+  if (std::strcmp(s, "q5_k") == 0) return litenpu::DataType::Q5_K;
+  if (std::strcmp(s, "q6_k") == 0) return litenpu::DataType::Q6_K;
   return litenpu::DataType::Q4_0;
 }
 
@@ -354,7 +357,7 @@ int main(int argc, char** argv) {
     }
 
     std::vector<int32_t> prompt_tokens;
-    hr = sdk::TokenizeToVector(model.Get(), prompt, true, prompt_tokens);
+    hr = sdk::TokenizeToVector(model.Get(), prompt, mi.add_bos_token, prompt_tokens);
     if (xpcom::Failed(hr)) {
       std::cerr << "Tokenization failed: " << xpcom::ResultToString(hr) << "\n";
       return 1;
@@ -362,7 +365,7 @@ int main(int argc, char** argv) {
 
     GenerationParams gparams{};
     gparams.max_new_tokens = max_tokens;
-    gparams.stop_token_id = mi.eos_token_id;
+    gparams.stop_token_id = -1;
     gparams.sampling.temperature = 0.0f;
 
     std::cout << "=== Generation Stream ===\nPrompt: \"" << prompt << "\"\nOutput: ";

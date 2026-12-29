@@ -4,14 +4,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "llm/gguf.hpp"
+#include "llm/tokenizer.hpp"
 #include "xpcom/implements.hpp"
 #include "xpcom/slice.hpp"
 
@@ -28,12 +30,28 @@ void CopyCString(char* dst, size_t dst_size, const std::string& src) noexcept {
   dst[n] = '\0';
 }
 
+bool IsSupportedArchitecture(const std::string& arch) noexcept {
+  return arch == "llama" || arch == "qwen2" || arch == "qwen3";
+}
+
+bool ArchitectureUsesNeoxRope(const std::string& arch) noexcept {
+  return arch == "qwen2" || arch == "qwen3";
+}
+
 struct LayerWeights {
   xpcom::ComPtr<ITensor> attn_norm;
   xpcom::ComPtr<ITensor> wq;
   xpcom::ComPtr<ITensor> wk;
   xpcom::ComPtr<ITensor> wv;
   xpcom::ComPtr<ITensor> wo;
+  // Optional Qwen2/Qwen2.5 attention biases.
+  xpcom::ComPtr<ITensor> bq;
+  xpcom::ComPtr<ITensor> bk;
+  xpcom::ComPtr<ITensor> bv;
+  xpcom::ComPtr<ITensor> bo;
+  // Optional Qwen3 per-head Q/K RMSNorm weights.
+  xpcom::ComPtr<ITensor> q_norm;
+  xpcom::ComPtr<ITensor> k_norm;
   xpcom::ComPtr<ITensor> ffn_norm;
   xpcom::ComPtr<ITensor> w_gate;
   xpcom::ComPtr<ITensor> w_up;
@@ -43,8 +61,14 @@ struct LayerWeights {
 struct LoadedModelData {
   xpcom::ComPtr<INpuDevice> device;
   ModelInfo info{};
-  std::vector<std::string> vocab;
+  uint32_t head_dim = 0;
+  uint32_t rope_n_dims = 0;
+  float rope_freq_scale = 1.0f;
+  bool rope_neox = false;
+  bool tied_embeddings = false;
+  llm::GgufTokenizer tokenizer;
   xpcom::ComPtr<ITensor> token_embd;
+  xpcom::ComPtr<ITensor> rope_freqs;
   std::vector<LayerWeights> layers;
   xpcom::ComPtr<ITensor> output_norm;
   xpcom::ComPtr<ITensor> output_weight;
@@ -91,7 +115,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       : model_(std::move(model)), params_(params) {}
 
   xpcom::Result InitKvCache() {
-    const uint32_t head_dim = model_->info.n_embd / model_->info.n_heads;
+    const uint32_t head_dim = model_->head_dim;
     const uint32_t n_kv = model_->info.n_kv_heads;
     const uint32_t max_seq = std::max(params_.max_seq_len, 1u);
 
@@ -146,12 +170,23 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
 
     const ModelInfo& mi = model_->info;
-    const uint32_t head_dim = mi.n_embd / mi.n_heads;
+    const uint32_t head_dim = model_->head_dim;
+    const uint32_t q_dim = head_dim * mi.n_heads;
     const int32_t start_pos = static_cast<int32_t>(cur_pos_);
     INpuDevice* dev = model_->device.Get();
 
     xpcom::ComPtr<IComputeGraph> graph;
     XPCOM_TRY(dev->CreateGraph(graph.Put()));
+
+    xpcom::ComPtr<IRoPEFreqExt> rope_freq_ext;
+    if (model_->rope_freqs) {
+      if (xpcom::Failed(graph->QueryInterface(
+              xpcom::InterfaceId<IRoPEFreqExt>(),
+              reinterpret_cast<void**>(rope_freq_ext.Put()))) ||
+          !rope_freq_ext) {
+        return xpcom::Result::ErrNotImplemented;
+      }
+    }
 
     // Upload token IDs as I32 tensor [n_tok].
     TensorDesc tok_desc = TensorDesc::Make1D(DataType::I32, n_tok);
@@ -173,11 +208,27 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(graph->RmsNorm(h.Get(), mi.rms_norm_eps, norm.Put()));
       XPCOM_TRY(graph->Mul(norm.Get(), lw.attn_norm.Get(), attn_in.Put()));
 
-      // Q, K, V projections.
+      // Q, K, V projections (+ optional Qwen2 biases).
       xpcom::ComPtr<ITensor> q_flat, k_flat, v_flat;
       XPCOM_TRY(graph->MulMat(lw.wq.Get(), attn_in.Get(), q_flat.Put()));
       XPCOM_TRY(graph->MulMat(lw.wk.Get(), attn_in.Get(), k_flat.Put()));
       XPCOM_TRY(graph->MulMat(lw.wv.Get(), attn_in.Get(), v_flat.Put()));
+
+      if (lw.bq) {
+        xpcom::ComPtr<ITensor> qb;
+        XPCOM_TRY(graph->Add(q_flat.Get(), lw.bq.Get(), qb.Put()));
+        q_flat = std::move(qb);
+      }
+      if (lw.bk) {
+        xpcom::ComPtr<ITensor> kb;
+        XPCOM_TRY(graph->Add(k_flat.Get(), lw.bk.Get(), kb.Put()));
+        k_flat = std::move(kb);
+      }
+      if (lw.bv) {
+        xpcom::ComPtr<ITensor> vb;
+        XPCOM_TRY(graph->Add(v_flat.Get(), lw.bv.Get(), vb.Put()));
+        v_flat = std::move(vb);
+      }
 
       // Zero-copy 3D views [head_dim, n_heads/n_kv_heads, n_tok].
       xpcom::ComPtr<ITensor> q_3d, k_3d, v_3d;
@@ -188,16 +239,38 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(MakeReshapedView(
           dev, v_flat.Get(), TensorDesc::Make3D(DataType::F32, head_dim, mi.n_kv_heads, n_tok), v_3d));
 
-      // Apply RoPE to Q and K.
+      // Optional Qwen3 per-head Q/K RMSNorm before RoPE.
+      if (lw.q_norm) {
+        xpcom::ComPtr<ITensor> qn, qs;
+        XPCOM_TRY(graph->RmsNorm(q_3d.Get(), mi.rms_norm_eps, qn.Put()));
+        XPCOM_TRY(graph->Mul(qn.Get(), lw.q_norm.Get(), qs.Put()));
+        q_3d = std::move(qs);
+      }
+      if (lw.k_norm) {
+        xpcom::ComPtr<ITensor> kn, ks;
+        XPCOM_TRY(graph->RmsNorm(k_3d.Get(), mi.rms_norm_eps, kn.Put()));
+        XPCOM_TRY(graph->Mul(kn.Get(), lw.k_norm.Get(), ks.Put()));
+        k_3d = std::move(ks);
+      }
+
+      // Apply RoPE (interleaved for Llama, NeoX half-split for Qwen2/Qwen3).
       RoPEParams rope{};
       rope.start_pos = start_pos;
       rope.freq_base = mi.rope_freq_base;
-      rope.freq_scale = 1.0f;
-      rope.n_dims = head_dim;
+      rope.freq_scale = model_->rope_freq_scale;
+      rope.n_dims = model_->rope_n_dims;
+      rope.SetNeox(model_->rope_neox);
 
       xpcom::ComPtr<ITensor> q_rope, k_rope;
-      XPCOM_TRY(graph->RoPE(q_3d.Get(), rope, q_rope.Put()));
-      XPCOM_TRY(graph->RoPE(k_3d.Get(), rope, k_rope.Put()));
+      if (rope_freq_ext) {
+        XPCOM_TRY(rope_freq_ext->RoPEWithFreqs(
+            q_3d.Get(), model_->rope_freqs.Get(), rope, q_rope.Put()));
+        XPCOM_TRY(rope_freq_ext->RoPEWithFreqs(
+            k_3d.Get(), model_->rope_freqs.Get(), rope, k_rope.Put()));
+      } else {
+        XPCOM_TRY(graph->RoPE(q_3d.Get(), rope, q_rope.Put()));
+        XPCOM_TRY(graph->RoPE(k_3d.Get(), rope, k_rope.Put()));
+      }
 
       // Append K and V into persistent KV cache buffers before attention reads them.
       XPCOM_TRY(graph->SetRows(kv_cache_[l].k.Get(), k_rope.Get(), start_pos));
@@ -214,8 +287,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(graph->FlashAttention(
           q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa, attn_3d.Put()));
       XPCOM_TRY(MakeReshapedView(
-          dev, attn_3d.Get(), TensorDesc::Make2D(DataType::F32, mi.n_embd, n_tok), attn_2d));
+          dev, attn_3d.Get(), TensorDesc::Make2D(DataType::F32, q_dim, n_tok), attn_2d));
       XPCOM_TRY(graph->MulMat(lw.wo.Get(), attn_2d.Get(), attn_proj.Put()));
+      if (lw.bo) {
+        xpcom::ComPtr<ITensor> ob;
+        XPCOM_TRY(graph->Add(attn_proj.Get(), lw.bo.Get(), ob.Put()));
+        attn_proj = std::move(ob);
+      }
       XPCOM_TRY(graph->Add(h.Get(), attn_proj.Get(), h_after_attn.Put()));
 
       // FFN RMSNorm + scale (fuses into HTP_OP_RMS_NORM_MUL on Hexagon).
@@ -379,14 +457,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     for (uint32_t step = 0; step < params.max_new_tokens; ++step) {
       int32_t next_id = 0;
       XPCOM_TRY(SampleNextToken(params.sampling, &next_id));
-      if (next_id == stop_id) {
+      if (next_id == stop_id ||
+          (params.stop_token_id < 0 && model_->tokenizer.IsEndOfGeneration(next_id))) {
         break;
       }
 
-      const std::string& piece =
-          (next_id >= 0 && static_cast<size_t>(next_id) < model_->vocab.size())
-              ? model_->vocab[static_cast<size_t>(next_id)]
-              : std::string{};
+      const std::string piece = model_->tokenizer.TokenToPiece(next_id, false);
       generated_text += piece;
       ++generated_count;
 
@@ -396,7 +472,10 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         }
       }
 
-      if (step + 1 < params.max_new_tokens && cur_pos_ < params_.max_seq_len) {
+      if (step + 1 < params.max_new_tokens) {
+        if (cur_pos_ >= params_.max_seq_len) {
+          break;
+        }
         Int32Slice single(&next_id, 1);
         XPCOM_TRY(EvalTokens(single));
         total_batches += 1;
@@ -447,7 +526,16 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel> {
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetModelInfo(ModelInfo* out_info) const override {
     XPCOM_ENSURE_ARG_POINTER(out_info);
-    *out_info = data_->info;
+    const uint32_t caller_size = out_info->struct_size;
+    if (caller_size == 0 || caller_size >= sizeof(ModelInfo)) {
+      *out_info = data_->info;
+    } else {
+      if (caller_size < sizeof(uint32_t)) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      std::memcpy(out_info, &data_->info, caller_size);
+      out_info->struct_size = caller_size;
+    }
     return xpcom::Result::Ok;
   }
 
@@ -456,37 +544,7 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel> {
                                             MutableInt32Slice out_tokens,
                                             size_t* out_count) const override {
     XPCOM_ENSURE_ARG_POINTER(out_count);
-    std::vector<int32_t> tokens;
-    if (add_bos) {
-      tokens.push_back(data_->info.bos_token_id);
-    }
-
-    const std::string_view sv = text.ToStd();
-    size_t pos = 0;
-    while (pos < sv.size()) {
-      size_t best_len = 0;
-      int32_t best_id = 0;
-      for (size_t id = 0; id < data_->vocab.size(); ++id) {
-        const std::string& tok = data_->vocab[id];
-        if (!tok.empty() && tok.size() > best_len && pos + tok.size() <= sv.size() &&
-            sv.compare(pos, tok.size(), tok) == 0) {
-          best_len = tok.size();
-          best_id = static_cast<int32_t>(id);
-        }
-      }
-      if (best_len > 0) {
-        tokens.push_back(best_id);
-        pos += best_len;
-      } else {
-        // Fallback: map byte deterministically into valid token range (avoiding special tokens 0..2).
-        const uint32_t fallback_span =
-            data_->info.vocab_size > 3 ? (data_->info.vocab_size - 3) : 1;
-        const int32_t id =
-            static_cast<int32_t>(3u + (static_cast<uint8_t>(sv[pos]) % fallback_span));
-        tokens.push_back(id);
-        ++pos;
-      }
-    }
+    const std::vector<int32_t> tokens = data_->tokenizer.Encode(text.ToStd(), add_bos);
 
     *out_count = tokens.size();
     if (out_tokens.data == nullptr || out_tokens.length < tokens.size()) {
@@ -501,23 +559,18 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel> {
   XPCOM_METHOD_IMPL(xpcom::Result) Detokenize(Int32Slice tokens,
                                               xpcom::IBuffer** out_text) const override {
     XPCOM_ENSURE_ARG_POINTER(out_text);
-    std::string text;
-    for (size_t i = 0; i < tokens.length; ++i) {
-      const int32_t id = tokens.data[i];
-      if (id >= 0 && static_cast<size_t>(id) < data_->vocab.size()) {
-        text += data_->vocab[static_cast<size_t>(id)];
-      }
-    }
+    const std::string text = data_->tokenizer.Decode(tokens.data, tokens.length, false);
     return xpcom::CreateStringBuffer(text, out_text);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) TokenToPiece(int32_t token_id,
                                                 xpcom::IBuffer** out_piece) const override {
     XPCOM_ENSURE_ARG_POINTER(out_piece);
-    if (token_id < 0 || static_cast<size_t>(token_id) >= data_->vocab.size()) {
+    if (token_id < 0 || static_cast<size_t>(token_id) >= data_->tokenizer.VocabSize()) {
       return xpcom::Result::ErrOutOfRange;
     }
-    return xpcom::CreateStringBuffer(data_->vocab[static_cast<size_t>(token_id)], out_piece);
+    const std::string piece = data_->tokenizer.TokenToPiece(token_id, true);
+    return xpcom::CreateStringBuffer(piece, out_piece);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateContext(ContextParams params,
@@ -544,20 +597,19 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     XPCOM_ENSURE_ARG_POINTER(out_model);
     *out_model = nullptr;
 
-    std::ifstream ifs(gguf_path.ToString(), std::ios::binary | std::ios::ate);
-    if (!ifs) {
-      return xpcom::Result::ErrNotFound;
-    }
-    const std::streamsize size = ifs.tellg();
-    if (size <= 0) {
+    try {
+      // OS mmap avoids copying the entire GGUF file into an extra heap buffer before
+      // uploading individual tensors into device buffers.
+      llm::MappedFile mapped;
+      XPCOM_TRY(mapped.Open(gguf_path.ToString()));
+      return LoadFromMemory(device, mapped.Bytes(), params, out_model);
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (const std::length_error&) {
       return xpcom::Result::ErrInvalidArg;
-    }
-    std::vector<uint8_t> bytes(static_cast<size_t>(size));
-    ifs.seekg(0, std::ios::beg);
-    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), size)) {
+    } catch (...) {
       return xpcom::Result::ErrFailure;
     }
-    return LoadFromMemory(device, xpcom::ByteSlice(bytes.data(), bytes.size()), params, out_model);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) LoadFromMemory(INpuDevice* device,
@@ -568,96 +620,200 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     XPCOM_ENSURE_ARG_POINTER(out_model);
     *out_model = nullptr;
 
-    llm::GgufFile gguf;
-    std::string err;
-    if (!llm::ParseGguf(gguf_bytes, gguf, &err)) {
-      return xpcom::Result::ErrInvalidArg;
-    }
-
-    auto data = std::make_shared<LoadedModelData>();
-    data->device = device;
-
-    const auto* arch_mv = gguf.FindMeta("general.architecture");
-    const std::string arch = (arch_mv && arch_mv->AsString()) ? *arch_mv->AsString() : "llama";
-    const auto* name_mv = gguf.FindMeta("general.name");
-    const std::string name = (name_mv && name_mv->AsString()) ? *name_mv->AsString() : "unnamed";
-    CopyCString(data->info.architecture, sizeof(data->info.architecture), arch);
-    CopyCString(data->info.model_name, sizeof(data->info.model_name), name);
-
-    if (const auto* v = gguf.FindMeta("llama.embedding_length")) data->info.n_embd = v->AsU32();
-    if (const auto* v = gguf.FindMeta("llama.block_count")) data->info.n_layers = v->AsU32();
-    if (const auto* v = gguf.FindMeta("llama.feed_forward_length")) data->info.n_ff = v->AsU32();
-    if (const auto* v = gguf.FindMeta("llama.attention.head_count")) data->info.n_heads = v->AsU32();
-    if (const auto* v = gguf.FindMeta("llama.attention.head_count_kv")) {
-      data->info.n_kv_heads = v->AsU32();
-    } else {
-      data->info.n_kv_heads = data->info.n_heads;
-    }
-    if (const auto* v = gguf.FindMeta("llama.attention.layer_norm_rms_epsilon")) {
-      data->info.rms_norm_eps = v->AsF32(1e-5f);
-    }
-    if (const auto* v = gguf.FindMeta("llama.rope.freq_base")) {
-      data->info.rope_freq_base = v->AsF32(10000.0f);
-    }
-    if (const auto* v = gguf.FindMeta("tokenizer.ggml.bos_token_id")) {
-      data->info.bos_token_id = v->AsI32(1);
-    }
-    if (const auto* v = gguf.FindMeta("tokenizer.ggml.eos_token_id")) {
-      data->info.eos_token_id = v->AsI32(2);
-    }
-    if (const auto* v = gguf.FindMeta("tokenizer.ggml.tokens")) {
-      if (const auto* arr = v->AsStringArray()) {
-        data->vocab = *arr;
-        data->info.vocab_size = static_cast<uint32_t>(arr->size());
+    try {
+      llm::GgufFile gguf;
+      std::string err;
+      if (!llm::ParseGguf(gguf_bytes, gguf, &err)) {
+        return xpcom::Result::ErrInvalidArg;
       }
-    }
 
-    auto require_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
-      const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
-      if (ti == nullptr) {
+      const auto* arch_mv = gguf.FindMeta("general.architecture");
+      const std::string arch = (arch_mv && arch_mv->AsString()) ? *arch_mv->AsString() : "llama";
+      if (!IsSupportedArchitecture(arch)) {
+        return xpcom::Result::ErrNotImplemented;
+      }
+
+      auto data = std::make_shared<LoadedModelData>();
+      data->device = device;
+
+      const auto* name_mv = gguf.FindMeta("general.name");
+      const std::string name = (name_mv && name_mv->AsString()) ? *name_mv->AsString() : "unnamed";
+      CopyCString(data->info.architecture, sizeof(data->info.architecture), arch);
+      CopyCString(data->info.model_name, sizeof(data->info.model_name), name);
+
+      auto find_arch_meta = [&](const char* suffix) -> const llm::GgufMetadataValue* {
+        if (const auto* v = gguf.FindMeta(arch + "." + suffix)) return v;
+        if (arch != "llama") {
+          return gguf.FindMeta(std::string("llama.") + suffix);
+        }
+        return nullptr;
+      };
+
+      if (const auto* v = find_arch_meta("embedding_length")) data->info.n_embd = v->AsU32();
+      if (const auto* v = find_arch_meta("block_count")) data->info.n_layers = v->AsU32();
+      if (const auto* v = find_arch_meta("feed_forward_length")) data->info.n_ff = v->AsU32();
+      if (const auto* v = find_arch_meta("attention.head_count")) data->info.n_heads = v->AsU32();
+      if (const auto* v = find_arch_meta("attention.head_count_kv")) {
+        data->info.n_kv_heads = v->AsU32();
+      } else {
+        data->info.n_kv_heads = data->info.n_heads;
+      }
+      if (const auto* v = find_arch_meta("attention.layer_norm_rms_epsilon")) {
+        data->info.rms_norm_eps = v->AsF32(1e-5f);
+      }
+      if (const auto* v = find_arch_meta("rope.freq_base")) {
+        data->info.rope_freq_base = v->AsF32(10000.0f);
+      }
+      if (const auto* v = find_arch_meta("rope.scaling.type")) {
+        if (const auto* st = v->AsString()) {
+          if (!st->empty() && *st != "none" && *st != "linear") {
+            return xpcom::Result::ErrNotImplemented;
+          }
+        } else {
+          return xpcom::Result::ErrInvalidArg;
+        }
+      }
+      if (const auto* v = find_arch_meta("rope.scaling.factor")) {
+        const float factor = v->AsF32(1.0f);
+        if (factor > 0.0f) {
+          data->rope_freq_scale = 1.0f / factor;
+        }
+      }
+      data->rope_neox = ArchitectureUsesNeoxRope(arch);
+
+      if (!data->tokenizer.InitFromGguf(gguf)) {
+        return xpcom::Result::ErrNotImplemented;
+      }
+      data->info.bos_token_id = data->tokenizer.BosId();
+      data->info.eos_token_id = data->tokenizer.EosId();
+      data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
+      data->info.add_bos_token = data->tokenizer.AddBosByDefault();
+
+      auto require_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
+        const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
+        if (ti == nullptr) {
+          return xpcom::Result::ErrNotFound;
+        }
+        return UploadTensor(device, *ti, params, dst);
+      };
+
+      auto optional_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
+        const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
+        if (ti == nullptr) {
+          return xpcom::Result::Ok;
+        }
+        return UploadTensor(device, *ti, params, dst);
+      };
+
+      const llm::GgufTensorInfo* embd_ti = gguf.FindTensor("token_embd.weight");
+      if (embd_ti == nullptr) {
         return xpcom::Result::ErrNotFound;
       }
-      return UploadTensor(device, *ti, params, dst);
-    };
+      data->info.dominant_weight_type = embd_ti->dtype;
+      if (data->info.vocab_size == 0) {
+        data->info.vocab_size = static_cast<uint32_t>(embd_ti->ne[1]);
+      }
+      if (data->info.n_embd == 0) {
+        data->info.n_embd = static_cast<uint32_t>(embd_ti->ne[0]);
+      }
+      if (data->info.vocab_size == 0 || data->info.n_embd == 0 || data->info.n_heads == 0) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      if (data->info.n_kv_heads == 0 || (data->info.n_heads % data->info.n_kv_heads) != 0) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      // Every transformer block requires at least 9 weight tensors; reject absurd block_count
+      // before allocating layers to avoid OOM from corrupt GGUF metadata.
+      if (data->info.n_layers > gguf.tensors.size() / 9u) {
+        return xpcom::Result::ErrInvalidArg;
+      }
 
-    const llm::GgufTensorInfo* embd_ti = gguf.FindTensor("token_embd.weight");
-    if (embd_ti == nullptr) {
-      return xpcom::Result::ErrNotFound;
-    }
-    data->info.dominant_weight_type = embd_ti->dtype;
-    if (data->info.vocab_size == 0) {
-      data->info.vocab_size = static_cast<uint32_t>(embd_ti->ne[1]);
-    }
-    if (data->info.n_embd == 0) {
-      data->info.n_embd = static_cast<uint32_t>(embd_ti->ne[0]);
-    }
-    if (data->info.n_heads == 0 || (data->info.n_embd % data->info.n_heads) != 0) {
+      // Determine head_dim: explicit key_length (Qwen3), else attn_q shape, else n_embd/n_heads.
+      if (const auto* v = find_arch_meta("attention.key_length")) {
+        data->head_dim = v->AsU32();
+      }
+      if (data->head_dim == 0) {
+        if (const llm::GgufTensorInfo* q0 = gguf.FindTensor("blk.0.attn_q.weight")) {
+          if (q0->ne[1] > 0 && (q0->ne[1] % data->info.n_heads) == 0) {
+            data->head_dim = static_cast<uint32_t>(q0->ne[1] / data->info.n_heads);
+          }
+        }
+      }
+      if (data->head_dim == 0) {
+        if ((data->info.n_embd % data->info.n_heads) != 0) {
+          return xpcom::Result::ErrInvalidArg;
+        }
+        data->head_dim = data->info.n_embd / data->info.n_heads;
+      }
+      if (data->head_dim == 0) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+
+      data->rope_n_dims = data->head_dim;
+      if (const auto* v = find_arch_meta("rope.dimension_count")) {
+        const uint32_t rd = v->AsU32(0);
+        if (rd > 0 && rd <= data->head_dim) {
+          data->rope_n_dims = rd;
+        }
+      }
+
+      // Optional Llama 3.1/3.2 per-dimension RoPE frequency factors (1D tensor, len >= rope_n_dims/2).
+      if (const llm::GgufTensorInfo* rf_ti = gguf.FindTensor("rope_freqs.weight")) {
+        if (rf_ti->n_dims != 1 || rf_ti->ne[0] < (data->rope_n_dims / 2u) ||
+            (rf_ti->dtype != DataType::F32 && rf_ti->dtype != DataType::F16 &&
+             rf_ti->dtype != DataType::BF16)) {
+          return xpcom::Result::ErrInvalidArg;
+        }
+        XPCOM_TRY(UploadTensor(device, *rf_ti, params, data->rope_freqs));
+      }
+
+      // Report dominant weight type from the first attention projection if available (many real
+      // Q4_K_M GGUFs keep token_embd in Q6_K/F16 while linear layers are Q4_K).
+      if (const llm::GgufTensorInfo* q0 = gguf.FindTensor("blk.0.attn_q.weight")) {
+        data->info.dominant_weight_type = q0->dtype;
+      }
+
+      XPCOM_TRY(UploadTensor(device, *embd_ti, params, data->token_embd));
+      data->layers.resize(data->info.n_layers);
+      for (uint32_t l = 0; l < data->info.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        XPCOM_TRY(require_tensor(p + "attn_norm.weight", data->layers[l].attn_norm));
+        XPCOM_TRY(require_tensor(p + "attn_q.weight", data->layers[l].wq));
+        XPCOM_TRY(require_tensor(p + "attn_k.weight", data->layers[l].wk));
+        XPCOM_TRY(require_tensor(p + "attn_v.weight", data->layers[l].wv));
+        XPCOM_TRY(require_tensor(p + "attn_output.weight", data->layers[l].wo));
+        XPCOM_TRY(optional_tensor(p + "attn_q.bias", data->layers[l].bq));
+        XPCOM_TRY(optional_tensor(p + "attn_k.bias", data->layers[l].bk));
+        XPCOM_TRY(optional_tensor(p + "attn_v.bias", data->layers[l].bv));
+        XPCOM_TRY(optional_tensor(p + "attn_output.bias", data->layers[l].bo));
+        XPCOM_TRY(optional_tensor(p + "attn_q_norm.weight", data->layers[l].q_norm));
+        XPCOM_TRY(optional_tensor(p + "attn_k_norm.weight", data->layers[l].k_norm));
+        XPCOM_TRY(require_tensor(p + "ffn_norm.weight", data->layers[l].ffn_norm));
+        XPCOM_TRY(require_tensor(p + "ffn_gate.weight", data->layers[l].w_gate));
+        XPCOM_TRY(require_tensor(p + "ffn_up.weight", data->layers[l].w_up));
+        XPCOM_TRY(require_tensor(p + "ffn_down.weight", data->layers[l].w_down));
+      }
+      XPCOM_TRY(require_tensor("output_norm.weight", data->output_norm));
+
+      // Support tied embeddings (e.g. Llama-3.2-1B, Qwen2.5-0.5B/1.5B, SmolLM2) when output.weight
+      // is omitted in the GGUF.
+      if (gguf.FindTensor("output.weight") != nullptr) {
+        XPCOM_TRY(require_tensor("output.weight", data->output_weight));
+      } else {
+        data->output_weight = data->token_embd;
+        data->tied_embeddings = true;
+      }
+
+      auto model = xpcom::MakeComAs<IModel, LlamaModelImpl>(std::move(data));
+      *out_model = model.Detach();
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (const std::length_error&) {
       return xpcom::Result::ErrInvalidArg;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
     }
-    if (data->info.n_kv_heads == 0 || (data->info.n_heads % data->info.n_kv_heads) != 0) {
-      return xpcom::Result::ErrInvalidArg;
-    }
-
-    XPCOM_TRY(UploadTensor(device, *embd_ti, params, data->token_embd));
-    data->layers.resize(data->info.n_layers);
-    for (uint32_t l = 0; l < data->info.n_layers; ++l) {
-      const std::string p = "blk." + std::to_string(l) + ".";
-      XPCOM_TRY(require_tensor(p + "attn_norm.weight", data->layers[l].attn_norm));
-      XPCOM_TRY(require_tensor(p + "attn_q.weight", data->layers[l].wq));
-      XPCOM_TRY(require_tensor(p + "attn_k.weight", data->layers[l].wk));
-      XPCOM_TRY(require_tensor(p + "attn_v.weight", data->layers[l].wv));
-      XPCOM_TRY(require_tensor(p + "attn_output.weight", data->layers[l].wo));
-      XPCOM_TRY(require_tensor(p + "ffn_norm.weight", data->layers[l].ffn_norm));
-      XPCOM_TRY(require_tensor(p + "ffn_gate.weight", data->layers[l].w_gate));
-      XPCOM_TRY(require_tensor(p + "ffn_up.weight", data->layers[l].w_up));
-      XPCOM_TRY(require_tensor(p + "ffn_down.weight", data->layers[l].w_down));
-    }
-    XPCOM_TRY(require_tensor("output_norm.weight", data->output_norm));
-    XPCOM_TRY(require_tensor("output.weight", data->output_weight));
-
-    auto model = xpcom::MakeComAs<IModel, LlamaModelImpl>(std::move(data));
-    *out_model = model.Detach();
-    return xpcom::Result::Ok;
   }
 };
 

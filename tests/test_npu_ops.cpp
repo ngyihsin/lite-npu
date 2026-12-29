@@ -215,4 +215,232 @@ TEST_CASE(FusedVsUnfusedParityAndAttention) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
+TEST_CASE(KQuantDequantVecDotAndMulMat) {
+  constexpr size_t K = 512;  // 2 full 256-element K-quant super-blocks
+  constexpr size_t N = 4;
+  constexpr size_t M = 2;
+
+  std::vector<float> w_f32(K * N);
+  std::vector<float> x_f32(K * M);
+  for (size_t i = 0; i < w_f32.size(); ++i) {
+    w_f32[i] = std::sin(static_cast<float>(i) * 0.17f) * 1.5f +
+               std::cos(static_cast<float>(i) * 0.03f) * 0.4f;
+  }
+  for (size_t i = 0; i < x_f32.size(); ++i) {
+    x_f32[i] = std::cos(static_cast<float>(i) * 0.11f) * 0.9f;
+  }
+
+  auto measure_rmse = [&](DataType dt) -> double {
+    const uint64_t rb = ComputeRowBytes(dt, K);
+    std::vector<uint8_t> qbuf(static_cast<size_t>(rb));
+    EXPECT_TRUE(core::QuantizeRowFromF32(dt, w_f32.data(), qbuf.data(), K));
+    std::vector<float> deq(K, 0.0f);
+    core::DequantizeRowToF32(dt, qbuf.data(), deq.data(), K);
+
+    // Direct VecDotToF32 must match dot(deq, x_f32) to floating-point precision.
+    double ref_dot = 0.0;
+    double sq_err = 0.0;
+    for (size_t i = 0; i < K; ++i) {
+      const double diff = static_cast<double>(deq[i]) - static_cast<double>(w_f32[i]);
+      sq_err += diff * diff;
+      ref_dot += static_cast<double>(deq[i]) * static_cast<double>(x_f32[i]);
+    }
+    const float direct_dot = core::VecDotToF32(dt, qbuf.data(), x_f32.data(), K);
+    EXPECT_NEAR(direct_dot, ref_dot, 1e-3);
+    return std::sqrt(sq_err / static_cast<double>(K));
+  };
+
+  const double rmse_q4k = measure_rmse(DataType::Q4_K);
+  const double rmse_q5k = measure_rmse(DataType::Q5_K);
+  const double rmse_q6k = measure_rmse(DataType::Q6_K);
+  EXPECT_TRUE(rmse_q6k < rmse_q5k);
+  EXPECT_TRUE(rmse_q5k < rmse_q4k);
+  EXPECT_TRUE(rmse_q4k < 0.08);
+  EXPECT_TRUE(rmse_q6k < 0.02);
+
+  // Full MulMat parity on both Hexagon HTP and CPU backends for all 3 K-quant types.
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+
+    DeviceConfig hcfg{};
+    hcfg.transport = HexagonTransportMode::Simulator;
+    auto hex_dev = sdk::CreateBestDevice(rt.Get(), hcfg);
+    ASSERT_TRUE(hex_dev != nullptr);
+
+    xpcom::ComPtr<INpuBackend> cpu_be;
+    ASSERT_TRUE(xpcom::Succeeded(rt->FindBackend(BackendKind::Cpu, cpu_be.Put())));
+    xpcom::ComPtr<INpuDevice> cpu_dev;
+    ASSERT_TRUE(xpcom::Succeeded(cpu_be->CreateDevice(DeviceConfig{}, cpu_dev.Put())));
+
+    for (DataType dt : {DataType::Q4_K, DataType::Q5_K, DataType::Q6_K}) {
+      const uint64_t rb = ComputeRowBytes(dt, K);
+      std::vector<uint8_t> w_q(static_cast<size_t>(rb * N));
+      for (size_t n = 0; n < N; ++n) {
+        ASSERT_TRUE(core::QuantizeRowFromF32(dt, w_f32.data() + n * K, w_q.data() + n * rb, K));
+      }
+
+      auto run_on = [&](INpuDevice* dev) -> std::vector<float> {
+        xpcom::ComPtr<IComputeGraph> g;
+        EXPECT_TRUE(xpcom::Succeeded(dev->CreateGraph(g.Put())));
+        xpcom::ComPtr<ITensor> tw, tx, ty;
+        EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make2D(dt, K, N), tw.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, K, M), tx.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(tw->WriteData(xpcom::ByteSlice(w_q.data(), w_q.size()))));
+        EXPECT_TRUE(xpcom::Succeeded(tx->WriteData(AsBytes(x_f32))));
+        EXPECT_TRUE(xpcom::Succeeded(g->MulMat(tw.Get(), tx.Get(), ty.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(g->Compute()));
+        std::vector<float> out(N * M, 0.0f);
+        EXPECT_TRUE(xpcom::Succeeded(ty->ReadData(AsMutBytes(out))));
+        return out;
+      };
+
+      const std::vector<float> y_hex = run_on(hex_dev.Get());
+      const std::vector<float> y_cpu = run_on(cpu_dev.Get());
+      for (size_t m = 0; m < M; ++m) {
+        for (size_t n = 0; n < N; ++n) {
+          const float expected = core::VecDotToF32(dt, w_q.data() + n * rb, x_f32.data() + m * K, K);
+          EXPECT_NEAR(y_hex[m * N + n], expected, 1e-4);
+          EXPECT_NEAR(y_cpu[m * N + n], expected, 1e-4);
+        }
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(RoPENeoxVsNormal) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+
+    DeviceConfig hcfg{};
+    hcfg.transport = HexagonTransportMode::Simulator;
+    auto hex_dev = sdk::CreateBestDevice(rt.Get(), hcfg);
+    ASSERT_TRUE(hex_dev != nullptr);
+
+    const std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+    constexpr uint32_t D = 4;
+    constexpr int32_t pos = 3;
+    constexpr float base = 10000.0f;
+
+    auto run_rope = [&](bool neox) -> std::vector<float> {
+      xpcom::ComPtr<IComputeGraph> g;
+      EXPECT_TRUE(xpcom::Succeeded(hex_dev->CreateGraph(g.Put())));
+      xpcom::ComPtr<ITensor> tx, ty;
+      EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, D, 1, 1), tx.Put())));
+      EXPECT_TRUE(xpcom::Succeeded(tx->WriteData(AsBytes(x))));
+      RoPEParams rp{};
+      rp.start_pos = pos;
+      rp.freq_base = base;
+      rp.freq_scale = 1.0f;
+      rp.n_dims = D;
+      rp.SetNeox(neox);
+      EXPECT_TRUE(xpcom::Succeeded(g->RoPE(tx.Get(), rp, ty.Put())));
+      EXPECT_TRUE(xpcom::Succeeded(g->Compute()));
+      std::vector<float> out(D, 0.0f);
+      EXPECT_TRUE(xpcom::Succeeded(ty->ReadData(AsMutBytes(out))));
+      return out;
+    };
+
+    const std::vector<float> y_norm = run_rope(false);
+    const std::vector<float> y_neox = run_rope(true);
+
+    // Analytical verification:
+    // i=0 -> freq = 1.0, theta0 = 3.0
+    // i=1 -> freq = 10000^(-2/4) = 0.01, theta1 = 0.03
+    const float c0 = std::cos(3.0f);
+    const float s0 = std::sin(3.0f);
+    const float c1 = std::cos(0.03f);
+    const float s1 = std::sin(0.03f);
+
+    // Normal: pairs (0,1) with theta0, (2,3) with theta1
+    EXPECT_NEAR(y_norm[0], x[0] * c0 - x[1] * s0, 1e-5);
+    EXPECT_NEAR(y_norm[1], x[0] * s0 + x[1] * c0, 1e-5);
+    EXPECT_NEAR(y_norm[2], x[2] * c1 - x[3] * s1, 1e-5);
+    EXPECT_NEAR(y_norm[3], x[2] * s1 + x[3] * c1, 1e-5);
+
+    // NeoX: pairs (0,2) with theta0, (1,3) with theta1
+    EXPECT_NEAR(y_neox[0], x[0] * c0 - x[2] * s0, 1e-5);
+    EXPECT_NEAR(y_neox[2], x[0] * s0 + x[2] * c0, 1e-5);
+    EXPECT_NEAR(y_neox[1], x[1] * c1 - x[3] * s1, 1e-5);
+    EXPECT_NEAR(y_neox[3], x[1] * s1 + x[3] * c1, 1e-5);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(RoPEWithFreqFactors) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_TRUE(xpcom::Succeeded(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH)));
+
+    const BackendKind backends[] = {BackendKind::Cpu, BackendKind::HexagonHtp};
+    for (BackendKind kind : backends) {
+      auto dev = sdk::CreateDevice(rt.Get(), kind);
+      ASSERT_TRUE(dev != nullptr);
+
+      const std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+      const std::vector<float> freqs = {2.0f, 8.0f};
+
+      xpcom::ComPtr<IComputeGraph> g;
+      ASSERT_TRUE(xpcom::Succeeded(dev->CreateGraph(g.Put())));
+
+      xpcom::ComPtr<ITensor> tx, tf;
+      ASSERT_TRUE(xpcom::Succeeded(
+          g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, 4, 1, 1), tx.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(
+          g->CreateNodeTensor(TensorDesc::Make1D(DataType::F32, 2), tf.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(tx->WriteData(AsBytes(x))));
+      ASSERT_TRUE(xpcom::Succeeded(tf->WriteData(AsBytes(freqs))));
+
+      RoPEParams rp_norm{};
+      rp_norm.start_pos = 3;
+      rp_norm.freq_base = 10000.0f;
+      rp_norm.freq_scale = 1.0f;
+      rp_norm.n_dims = 4;
+
+      RoPEParams rp_neox = rp_norm;
+      rp_neox.SetNeox(true);
+
+      xpcom::ComPtr<IRoPEFreqExt> ext;
+      ASSERT_TRUE(xpcom::Succeeded(
+          g->QueryInterface(xpcom::InterfaceId<IRoPEFreqExt>(),
+                            reinterpret_cast<void**>(ext.Put()))));
+      ASSERT_TRUE(ext != nullptr);
+
+      xpcom::ComPtr<ITensor> out_norm, out_neox;
+      ASSERT_TRUE(xpcom::Succeeded(ext->RoPEWithFreqs(tx.Get(), tf.Get(), rp_norm, out_norm.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(ext->RoPEWithFreqs(tx.Get(), tf.Get(), rp_neox, out_neox.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(g->Compile()));
+      ASSERT_TRUE(xpcom::Succeeded(g->Compute()));
+
+      std::vector<float> y_norm(4, 0.0f);
+      std::vector<float> y_neox(4, 0.0f);
+      ASSERT_TRUE(xpcom::Succeeded(out_norm->ReadData(AsMutBytes(y_norm))));
+      ASSERT_TRUE(xpcom::Succeeded(out_neox->ReadData(AsMutBytes(y_neox))));
+
+      // i=0 -> freq = 1.0 / 2.0 = 0.5, theta0 = 1.5
+      // i=1 -> freq = 0.01 / 8.0 = 0.00125, theta1 = 0.00375
+      const float c0 = std::cos(1.5f);
+      const float s0 = std::sin(1.5f);
+      const float c1 = std::cos(0.00375f);
+      const float s1 = std::sin(0.00375f);
+
+      EXPECT_NEAR(y_norm[0], x[0] * c0 - x[1] * s0, 1e-5);
+      EXPECT_NEAR(y_norm[1], x[0] * s0 + x[1] * c0, 1e-5);
+      EXPECT_NEAR(y_norm[2], x[2] * c1 - x[3] * s1, 1e-5);
+      EXPECT_NEAR(y_norm[3], x[2] * s1 + x[3] * c1, 1e-5);
+
+      EXPECT_NEAR(y_neox[0], x[0] * c0 - x[2] * s0, 1e-5);
+      EXPECT_NEAR(y_neox[2], x[0] * s0 + x[2] * c0, 1e-5);
+      EXPECT_NEAR(y_neox[1], x[1] * c1 - x[3] * s1, 1e-5);
+      EXPECT_NEAR(y_neox[3], x[1] * s1 + x[3] * c1, 1e-5);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
 int main() { return litenpu_test::RunAll("test_npu_ops"); }

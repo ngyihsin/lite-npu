@@ -91,6 +91,9 @@ enum class DataType : uint32_t {
   Q8_0 = HTP_TYPE_Q8_0,
   Q4_0 = HTP_TYPE_Q4_0,
   I32 = HTP_TYPE_I32,
+  Q4_K = HTP_TYPE_Q4_K,
+  Q5_K = HTP_TYPE_Q5_K,
+  Q6_K = HTP_TYPE_Q6_K,
 };
 
 constexpr size_t DataTypeBlockSize(DataType dt) noexcept {
@@ -98,6 +101,10 @@ constexpr size_t DataTypeBlockSize(DataType dt) noexcept {
     case DataType::Q8_0:
     case DataType::Q4_0:
       return 32u;
+    case DataType::Q4_K:
+    case DataType::Q5_K:
+    case DataType::Q6_K:
+      return 256u;
     default:
       return 1u;
   }
@@ -115,6 +122,12 @@ constexpr size_t DataTypeBlockBytes(DataType dt) noexcept {
       return 34u;
     case DataType::Q4_0:
       return 18u;
+    case DataType::Q4_K:
+      return 144u;
+    case DataType::Q5_K:
+      return 176u;
+    case DataType::Q6_K:
+      return 210u;
   }
   return 0u;
 }
@@ -133,6 +146,12 @@ constexpr const char* DataTypeName(DataType dt) noexcept {
       return "Q4_0";
     case DataType::I32:
       return "I32";
+    case DataType::Q4_K:
+      return "Q4_K";
+    case DataType::Q5_K:
+      return "Q5_K";
+    case DataType::Q6_K:
+      return "Q6_K";
   }
   return "UNKNOWN";
 }
@@ -293,12 +312,21 @@ struct TensorDesc {
   }
 };
 
+inline constexpr uint32_t kRopeFlagNeox = 0x80000000u;
+
 struct RoPEParams {
   int32_t start_pos = 0;
   float freq_base = 10000.0f;
   float freq_scale = 1.0f;
-  uint32_t n_dims = 0;  // 0 = full head_dim
+  uint32_t n_dims = 0;  // Lower 31 bits = dims (0 = full head_dim); bit 31 = kRopeFlagNeox.
+
+  constexpr uint32_t Dims() const noexcept { return n_dims & ~kRopeFlagNeox; }
+  constexpr bool IsNeox() const noexcept { return (n_dims & kRopeFlagNeox) != 0u; }
+  constexpr void SetNeox(bool neox) noexcept {
+    n_dims = neox ? (n_dims | kRopeFlagNeox) : (n_dims & ~kRopeFlagNeox);
+  }
 };
+static_assert(sizeof(RoPEParams) == 16, "RoPEParams ABI size must remain 16 bytes");
 
 struct FlashAttnParams {
   int32_t start_pos = 0;
@@ -337,6 +365,7 @@ struct ModelInfo {
   int32_t eos_token_id = 2;
   char architecture[32] = {};
   char model_name[64] = {};
+  bool add_bos_token = true;
 };
 
 struct ContextParams {

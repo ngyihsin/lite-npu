@@ -21,6 +21,7 @@ interface IQnnProfile;
 interface IQnnGraph;
 interface IQnnContext;
 interface IQnnBackend;
+interface IRoPEFreqExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -220,4 +221,11 @@ interface IQnnBackend : ISupports {
   Result CreateProfile(in QnnProfileLevel level, out IQnnProfile* out_profile);
   Result CreateContext(in INpuDevice* device, in QnnContextConfig config, out IQnnContext* out_context);
   Result CreateContextFromBinary(in INpuDevice* device, in QnnContextConfig config, in ByteSlice binary, out IQnnContext* out_context);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph for per-dimension
+/// RoPE frequency scaling factors (e.g. Llama 3.1/3.2 rope_freqs.weight).
+[uuid("8f10a100-1111-4000-8000-000000000013")]
+interface IRoPEFreqExt : ISupports {
+  Result RoPEWithFreqs(in ITensor* x, in ITensor* freq_factors, in RoPEParams params, out ITensor* out_tensor);
 };

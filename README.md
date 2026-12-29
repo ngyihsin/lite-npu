@@ -24,14 +24,14 @@ dsp/htp_skel.c (Qualcomm Hexagon HTP v73/v75/v79/v81/v85)
 
 - **Strict C++ ABI Compatibility (`lite-com` + `litenpu.xpidl`)**: All cross-library boundaries use pure virtual COM interfaces, `xpcom::Result`, `xpcom::StringView`, `xpcom::ByteSlice`, `Int32Slice`, `MutableFloatSlice`, `IBuffer`, and versioned standard-layout structs (`struct_size`). No `std::string`, `std::vector`, `std::function`, or C++ exceptions cross `.so` boundaries.
 - **Dual-Layer Design**:
-  - **Low-level NPU Tensor/Graph Layer** (analogous to `ggml-hexagon`): `IDeviceBuffer`, `ITensor`, `IComputeGraph`, `INpuDevice`, `IHexagonDevice` (power profiles, execution flags, HMX/HVX/cycle telemetry).
-  - **High-level LLM / GGUF v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` weights with persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
+  - **Low-level NPU Tensor/Graph Layer** (analogous to `ggml-hexagon`): `IDeviceBuffer`, `ITensor`, `IComputeGraph`, `IRoPEFreqExt`, `INpuDevice`, `IHexagonDevice` (power profiles, execution flags, HMX/HVX/cycle telemetry).
+  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), and `qwen3` (per-head Q/K RMSNorm & NeoX RoPE) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, and `Q6_K` weights, tied embeddings, `rope_freqs.weight`, memory-mapped GGUF file reading (`mmap` / `MapViewOfFile`, avoiding a second full-file heap copy before uploading tensors to device buffers), Byte-level BPE (GPT-2 / Llama 3 / Qwen2 / SmolLM pre-tokenizers) and SentencePiece tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
 - **Zero-Copy & Graph Fusion (`ggml-hexagon`-style)**:
   - `rpcmem`-backed `IDeviceBuffer` exposing DMA-BUF `fd` via `GetDmaFd()`.
   - Fusion lowering pass merges `RmsNorm -> Mul` into `HTP_OP_RMS_NORM_MUL` and `SiLU -> Mul` into `HTP_OP_GLU_SWIGLU`.
   - Serializes opbatches into `HtpBufDesc` / `HtpTensorDesc` / `HtpOpDesc` / `HtpProfDesc` wire format shared with `dsp/htp_skel.c`.
 - **Dual Execution Mode (No Hexagon SDK Required to Develop/CI)**:
-  - Dynamically loads Qualcomm `libcdsprpc.so` (or `LITENPU_CDSPRPC_LIB` override) at runtime for real FastRPC hardware execution.
+  - Dynamically loads Qualcomm `libcdsprpc.so` (or `LITENPU_CDSPRPC_LIB` override) at runtime for real FastRPC hardware execution. Note: `dsp/htp_skel.c` is currently a skeleton stub; K-quant (`Q4_K`/`Q5_K`/`Q6_K`), NeoX RoPE, and `rope_freqs.weight` execution run on the built-in `HtpSimulator` and host CPU backend.
   - Falls back cleanly to the built-in `HtpSimulator` (validating mapped DMA FDs, executing every opbatch numerically, reporting HMX/HVX & DSP cycle telemetry) or CPU reference backend.
 
 ## Quick Start
@@ -42,13 +42,13 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 
 # Run llama.cpp-style CLI demo on Hexagon HTP (simulator) or CPU fallback
-./build/litenpu_cli --demo --backend hexagon --quant q4_0 --tokens 16 --power burst
-./build/litenpu_cli --demo --backend cpu --quant q4_0 --tokens 16
+./build/litenpu_cli --demo --backend hexagon --quant q4_k --tokens 16 --power burst
+./build/litenpu_cli --demo --backend cpu --quant q6_k --tokens 16
 
 # Run QNN + QHPI hybrid graph & Context Binary demo
 ./build/litenpu_cli --qnn-demo
 
-# Load a real GGUF v3 Llama model file
+# Load a real GGUF v2/v3 Llama / Qwen2 / Qwen3 model file
 ./build/litenpu_cli --model /path/to/model.gguf --prompt "Hello Qualcomm Hexagon" --tokens 32
 ```
 
