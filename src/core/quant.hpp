@@ -100,7 +100,23 @@ void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems
 // Encodes a single row from F32 into any supported float/quantized DataType.
 bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems) noexcept;
 
+// Exact scalar reference implementation of VecDotToF32 (also used for tail blocks & parity tests).
+float VecDotToF32Scalar(DataType weight_type,
+                        const void* weight_row,
+                        const float* act_row,
+                        size_t k_elems) noexcept;
+
+// Runtime-dispatched x86_64 AVX2+FMA+F16C implementation (compiled in quant_simd_avx2.cpp).
+float VecDotToF32Avx2(DataType weight_type,
+                      const void* weight_row,
+                      const float* act_row,
+                      size_t k_elems) noexcept;
+
+// Returns a human-readable label for the active SIMD kernel path ("AVX2+FMA+F16C", "ARM64 NEON", "Scalar").
+const char* ActiveSimdBackendName() noexcept;
+
 // Direct quantized dot product: dot(weight_row[dt], act_row[F32]) without full dequant buffer.
+// Automatically dispatches to AVX2+FMA+F16C (x86_64), ARM64 NEON (aarch64), or scalar fallback.
 float VecDotToF32(DataType weight_type,
                   const void* weight_row,
                   const float* act_row,

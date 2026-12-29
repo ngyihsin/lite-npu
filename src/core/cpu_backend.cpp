@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
+#include "core/thread_pool.hpp"
 #include "qnn/qnn_engine.hpp"
 #include "xpcom/implements.hpp"
 
@@ -135,7 +136,8 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 class CpuComputeGraph final
     : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt> {
  public:
-  explicit CpuComputeGraph(xpcom::ComPtr<INpuDevice> device) : device_(std::move(device)) {}
+  CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
+      : device_(std::move(device)), pool_(pool) {}
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateNodeTensor(TensorDesc desc,
                                                     ITensor** out_tensor) override {
@@ -362,7 +364,8 @@ class CpuComputeGraph final
                                         src_views,
                                         static_cast<uint32_t>(node.srcs.size()),
                                         dst_views,
-                                        static_cast<uint32_t>(node.dsts.size()));
+                                        static_cast<uint32_t>(node.dsts.size()),
+                                        pool_);
       if (st != HTP_STATUS_OK) {
         return xpcom::Result::ErrFailure;
       }
@@ -425,6 +428,7 @@ class CpuComputeGraph final
   }
 
   xpcom::ComPtr<INpuDevice> device_;
+  ThreadPool* pool_ = nullptr;
   std::vector<Node> nodes_;
   bool compiled_ = false;
   GraphProfileStats stats_{};
@@ -432,6 +436,8 @@ class CpuComputeGraph final
 
 class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
  public:
+  explicit CpuDevice(uint32_t num_threads = 0) : pool_(num_threads) {}
+
   XPCOM_METHOD_IMPL(xpcom::Result) GetDeviceInfo(DeviceInfo* out_info) const override {
     XPCOM_ENSURE_ARG_POINTER(out_info);
     DeviceInfo info{};
@@ -483,12 +489,15 @@ class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
     XPCOM_ENSURE_ARG_POINTER(out_graph);
     *out_graph = nullptr;
     auto g = xpcom::MakeComAs<IComputeGraph, CpuComputeGraph>(
-        xpcom::ComPtr<INpuDevice>(this));
+        xpcom::ComPtr<INpuDevice>(this), &pool_);
     *out_graph = g.Detach();
     return xpcom::Result::Ok;
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Synchronize() override { return xpcom::Result::Ok; }
+
+ private:
+  ThreadPool pool_;
 };
 
 class CpuBackend final : public xpcom::Implements<CpuBackend, INpuBackend, IQnnBackend> {
@@ -505,11 +514,11 @@ class CpuBackend final : public xpcom::Implements<CpuBackend, INpuBackend, IQnnB
     return xpcom::Result::Ok;
   }
 
-  XPCOM_METHOD_IMPL(xpcom::Result) CreateDevice(DeviceConfig /*config*/,
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateDevice(DeviceConfig config,
                                                 INpuDevice** out_device) override {
     XPCOM_ENSURE_ARG_POINTER(out_device);
     *out_device = nullptr;
-    auto dev = xpcom::MakeComAs<INpuDevice, CpuDevice>();
+    auto dev = xpcom::MakeComAs<INpuDevice, CpuDevice>(config.hvx_threads);
     *out_device = dev.Detach();
     return xpcom::Result::Ok;
   }

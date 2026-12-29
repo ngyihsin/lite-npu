@@ -237,7 +237,7 @@ HtpStatus HtpSimulator::ProcessOpBatch(const HtpOpBatchReq& req,
     }
 
     const auto op_t0 = std::chrono::steady_clock::now();
-    const HtpStatus st = core::ExecuteHtpOp(op, src_views, n_srcs, dst_views, n_dsts);
+    const HtpStatus st = core::ExecuteHtpOp(op, src_views, n_srcs, dst_views, n_dsts, &pool_);
     const auto op_t1 = std::chrono::steady_clock::now();
     if (st != HTP_STATUS_OK) {
       out_rsp.status = static_cast<uint32_t>(st);

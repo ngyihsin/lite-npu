@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "core/quant.hpp"
+#include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 
@@ -15,6 +16,9 @@ litenpu::DataType ParseQuantArg(const char* s) {
   if (std::strcmp(s, "f16") == 0) return litenpu::DataType::F16;
   if (std::strcmp(s, "bf16") == 0) return litenpu::DataType::BF16;
   if (std::strcmp(s, "q8_0") == 0) return litenpu::DataType::Q8_0;
+  if (std::strcmp(s, "q4_1") == 0) return litenpu::DataType::Q4_1;
+  if (std::strcmp(s, "q5_0") == 0) return litenpu::DataType::Q5_0;
+  if (std::strcmp(s, "q5_1") == 0) return litenpu::DataType::Q5_1;
   if (std::strcmp(s, "q4_k") == 0) return litenpu::DataType::Q4_K;
   if (std::strcmp(s, "q5_k") == 0) return litenpu::DataType::Q5_K;
   if (std::strcmp(s, "q6_k") == 0) return litenpu::DataType::Q6_K;
@@ -238,6 +242,7 @@ int main(int argc, char** argv) {
   std::string model_path;
   std::string prompt = "Hello Qualcomm Hexagon NPU";
   uint32_t max_tokens = 16;
+  uint32_t num_threads = 0;
   DataType quant = DataType::Q4_0;
   HexagonPowerMode power = HexagonPowerMode::Burst;
 
@@ -256,6 +261,8 @@ int main(int argc, char** argv) {
       prompt = argv[++i];
     } else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
       max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+      num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (std::strcmp(argv[i], "--quant") == 0 && i + 1 < argc) {
       quant = ParseQuantArg(argv[++i]);
     } else if (std::strcmp(argv[i], "--power") == 0 && i + 1 < argc) {
@@ -289,6 +296,7 @@ int main(int argc, char** argv) {
     cfg.enable_fusion = true;
     cfg.enable_hmx = true;
     cfg.enable_weight_tiling = true;
+    cfg.hvx_threads = num_threads;
 
     auto dev = sdk::CreateDevice(rt.Get(), backend_kind, cfg, &hr);
     if (!dev && backend_kind == BackendKind::HexagonHtp) {
@@ -302,10 +310,17 @@ int main(int argc, char** argv) {
     DeviceInfo dev_info{};
     (void)dev->GetDeviceInfo(&dev_info);
     std::cout << "=== lite-npu Device ===\n"
-              << "  Name:      " << dev_info.name << "\n"
-              << "  Arch:      Hexagon v" << dev_info.arch_version
-              << " (HVX=" << dev_info.hvx_count << ", HMX=" << dev_info.hmx_count
-              << ", VTCM=" << (dev_info.vtcm_size_bytes / (1024 * 1024)) << " MB)\n"
+              << "  Name:      " << dev_info.name << "\n";
+    if (dev_info.kind != BackendKind::Cpu) {
+      std::cout << "  Arch:      Hexagon v" << dev_info.arch_version
+                << " (HVX=" << dev_info.hvx_count << ", HMX=" << dev_info.hmx_count
+                << ", VTCM=" << (dev_info.vtcm_size_bytes / (1024 * 1024)) << " MB)\n";
+    }
+    if (!dev_info.using_hardware_fastrpc) {
+      std::cout << "  Threads:   " << core::ThreadPool::ResolveThreadCount(num_threads) << "\n"
+                << "  SIMD:      " << core::ActiveSimdBackendName() << "\n";
+    }
+    std::cout
               << "  Transport: " << (dev_info.kind == BackendKind::Cpu
                                          ? "Host CPU"
                                          : (dev_info.using_hardware_fastrpc ? "FastRPC" : "HTP Simulator"))
@@ -388,10 +403,16 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    const double prefill_tps =
+        (gstats.prefill_ms > 0.0) ? (1000.0 * gstats.prompt_tokens / gstats.prefill_ms) : 0.0;
+    const double decode_tps =
+        (gstats.decode_ms > 0.0) ? (1000.0 * gstats.generated_tokens / gstats.decode_ms) : 0.0;
+
     std::cout << "=== Stats ===\n"
               << "  Prompt tokens:    " << gstats.prompt_tokens << "\n"
               << "  Generated tokens: " << gstats.generated_tokens << "\n"
-              << "  Prefill / Decode: " << gstats.prefill_ms << " ms / " << gstats.decode_ms << " ms\n"
+              << "  Prefill / Decode: " << gstats.prefill_ms << " ms (" << prefill_tps
+              << " tok/s) / " << gstats.decode_ms << " ms (" << decode_tps << " tok/s)\n"
               << "  NPU opbatches:    " << gstats.npu_opbatches << "\n"
               << "  Fused ops/step:   " << (gstats.npu_opbatches ? gstats.npu_fused_ops / gstats.npu_opbatches : 0) << "\n"
               << "  DSP cycles:       " << gstats.npu_dsp_cycles << "\n";

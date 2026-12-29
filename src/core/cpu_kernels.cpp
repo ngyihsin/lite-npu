@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/quant.hpp"
+#include "core/thread_pool.hpp"
 
 namespace litenpu::core {
 
@@ -35,6 +36,35 @@ inline const uint8_t* BytePtr(const KernelTensorView& t) noexcept {
 
 inline uint8_t* MutBytePtr(const KernelTensorView& t) noexcept {
   return static_cast<uint8_t*>(t.data);
+}
+
+// Smallest piece of work worth handing to another thread. Waking a worker costs microseconds when it
+// is still polling and tens of microseconds when it is asleep.
+constexpr double kMinChunkNs = 5000.0;
+
+// Rough single-thread cost of one multiply-add in VecDotToF32.
+inline double DotNsPerElem() noexcept {
+  static const double kNs = (std::strcmp(ActiveSimdBackendName(), "Scalar") == 0) ? 1.0 : 0.1;
+  return kNs;
+}
+
+// Items per chunk needed to reach kMinChunkNs when one item costs about ns_per_item.
+inline size_t MinChunkItems(double ns_per_item) noexcept {
+  return static_cast<size_t>(kMinChunkNs / std::max(ns_per_item, 1e-3)) + 1u;
+}
+
+inline bool IsContiguousF32(const KernelTensorView& t) noexcept {
+  if (t.dtype != DataType::F32) return false;
+  const uint64_t s1 = static_cast<uint64_t>(t.ne[0]) * sizeof(float);
+  const uint64_t s2 = s1 * t.ne[1];
+  const uint64_t s3 = s2 * t.ne[2];
+  return (t.ne[1] <= 1 || t.nb[1] == s1) &&
+         (t.ne[2] <= 1 || t.nb[2] == s2) &&
+         (t.ne[3] <= 1 || t.nb[3] == s3);
+}
+
+inline bool SameShape(const KernelTensorView& a, const KernelTensorView& b) noexcept {
+  return a.ne[0] == b.ne[0] && a.ne[1] == b.ne[1] && a.ne[2] == b.ne[2] && a.ne[3] == b.ne[3];
 }
 
 inline float ReadElemF32(const KernelTensorView& t,
@@ -78,12 +108,48 @@ inline void WriteElemF32(const KernelTensorView& t,
 HtpStatus ExecBinary(const KernelTensorView& a,
                      const KernelTensorView& b,
                      const KernelTensorView& out,
-                     bool is_mul) noexcept {
+                     bool is_mul,
+                     ThreadPool* pool) {
   if (a.data == nullptr || b.data == nullptr || out.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
   if (out.dtype != DataType::F32) {
     return HTP_STATUS_NO_SUPPORT;
+  }
+  if (IsContiguousF32(a) && IsContiguousF32(b) && IsContiguousF32(out) &&
+      SameShape(a, out) && SameShape(b, out)) {
+    const size_t n = ElementCount(out);
+    const auto* pa = static_cast<const float*>(a.data);
+    const auto* pb = static_cast<const float*>(b.data);
+    auto* po = static_cast<float*>(out.data);
+    ParallelFor(pool, n, MinChunkItems(0.2), [&](size_t begin, size_t end) {
+      if (is_mul) {
+        for (size_t i = begin; i < end; ++i) po[i] = pa[i] * pb[i];
+      } else {
+        for (size_t i = begin; i < end; ++i) po[i] = pa[i] + pb[i];
+      }
+    });
+    return HTP_STATUS_OK;
+  }
+  // Fast broadcast path: F32 bias add/mul along ne[0] (e.g. Qwen2 QKV biases).
+  if (IsContiguousF32(a) && IsContiguousF32(out) && SameShape(a, out) &&
+      b.dtype == DataType::F32 && b.ne[0] == out.ne[0] &&
+      b.ne[1] == 1 && b.ne[2] == 1 && b.ne[3] == 1) {
+    const uint32_t cols = out.ne[0];
+    const uint32_t rows = out.ne[1] * out.ne[2] * out.ne[3];
+    const auto* pa = static_cast<const float*>(a.data);
+    const auto* pb = static_cast<const float*>(b.data);
+    auto* po = static_cast<float*>(out.data);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const float* ar = pa + static_cast<size_t>(r) * cols;
+      float* orow = po + static_cast<size_t>(r) * cols;
+      if (is_mul) {
+        for (uint32_t c = 0; c < cols; ++c) orow[c] = ar[c] * pb[c];
+      } else {
+        for (uint32_t c = 0; c < cols; ++c) orow[c] = ar[c] + pb[c];
+      }
+    }
+    return HTP_STATUS_OK;
   }
   for (uint32_t i3 = 0; i3 < out.ne[3]; ++i3) {
     const uint32_t a3 = i3 % a.ne[3];
@@ -107,7 +173,7 @@ HtpStatus ExecBinary(const KernelTensorView& a,
 
 HtpStatus ExecScale(const KernelTensorView& a,
                     float factor,
-                    const KernelTensorView& out) noexcept {
+                    const KernelTensorView& out) {
   if (a.data == nullptr || out.data == nullptr || a.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -121,7 +187,7 @@ HtpStatus ExecScale(const KernelTensorView& a,
   return HTP_STATUS_OK;
 }
 
-HtpStatus ExecCopy(const KernelTensorView& src, const KernelTensorView& dst) noexcept {
+HtpStatus ExecCopy(const KernelTensorView& src, const KernelTensorView& dst) {
   if (src.data == nullptr || dst.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -145,7 +211,7 @@ HtpStatus ExecCopy(const KernelTensorView& src, const KernelTensorView& dst) noe
 
 HtpStatus ExecGetRows(const KernelTensorView& w,
                       const KernelTensorView& indices,
-                      const KernelTensorView& out) noexcept {
+                      const KernelTensorView& out) {
   if (w.data == nullptr || indices.data == nullptr || out.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -174,7 +240,7 @@ HtpStatus ExecGetRows(const KernelTensorView& w,
 
 HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
                       const KernelTensorView& src_rows,
-                      int32_t start_row) noexcept {
+                      int32_t start_row) {
   if (dst_cache.data == nullptr || src_rows.data == nullptr || start_row < 0) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -239,7 +305,8 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
 HtpStatus ExecRmsNorm(const KernelTensorView& x,
                       const KernelTensorView* gamma,
                       float eps,
-                      const KernelTensorView& out) noexcept {
+                      const KernelTensorView& out,
+                      ThreadPool* pool) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -251,27 +318,38 @@ HtpStatus ExecRmsNorm(const KernelTensorView& x,
   }
   const auto* px = static_cast<const float*>(x.data);
   auto* po = static_cast<float*>(out.data);
+  const bool fast_gamma_f32 =
+      (gamma != nullptr && gamma->dtype == DataType::F32 && gamma->ne[0] == cols);
+  const float* gamma_f32 = fast_gamma_f32 ? static_cast<const float*>(gamma->data) : nullptr;
 
-  for (uint32_t r = 0; r < rows; ++r) {
-    const float* xr = px + static_cast<size_t>(r) * cols;
-    float* yr = po + static_cast<size_t>(r) * cols;
-    double ss = 0.0;
-    for (uint32_t c = 0; c < cols; ++c) {
-      const double v = static_cast<double>(xr[c]);
-      ss += v * v;
-    }
-    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(cols)) + eps);
-    if (gamma != nullptr) {
+  const size_t min_rows = MinChunkItems(static_cast<double>(cols));
+  ParallelFor(pool, rows, min_rows, [&](size_t r_begin, size_t r_end) {
+    for (size_t r = r_begin; r < r_end; ++r) {
+      const float* xr = px + r * cols;
+      float* yr = po + r * cols;
+      double ss = 0.0;
       for (uint32_t c = 0; c < cols; ++c) {
-        const float g = ReadElemF32(*gamma, c % gamma->ne[0], 0, 0, 0);
-        yr[c] = xr[c] * inv_rms * g;
+        const double v = static_cast<double>(xr[c]);
+        ss += v * v;
       }
-    } else {
-      for (uint32_t c = 0; c < cols; ++c) {
-        yr[c] = xr[c] * inv_rms;
+      const float inv_rms =
+          1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(cols)) + eps);
+      if (fast_gamma_f32) {
+        for (uint32_t c = 0; c < cols; ++c) {
+          yr[c] = xr[c] * inv_rms * gamma_f32[c];
+        }
+      } else if (gamma != nullptr) {
+        for (uint32_t c = 0; c < cols; ++c) {
+          const float g = ReadElemF32(*gamma, c % gamma->ne[0], 0, 0, 0);
+          yr[c] = xr[c] * inv_rms * g;
+        }
+      } else {
+        for (uint32_t c = 0; c < cols; ++c) {
+          yr[c] = xr[c] * inv_rms;
+        }
       }
     }
-  }
+  });
   return HTP_STATUS_OK;
 }
 
@@ -279,7 +357,7 @@ inline float SiLUFunc(float v) noexcept {
   return v / (1.0f + std::exp(-v));
 }
 
-HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) noexcept {
+HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -295,7 +373,8 @@ HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) noexc
 
 HtpStatus ExecSwiGlu(const KernelTensorView& gate,
                      const KernelTensorView& up,
-                     const KernelTensorView& out) noexcept {
+                     const KernelTensorView& out,
+                     ThreadPool* pool) {
   if (gate.data == nullptr || up.data == nullptr || out.data == nullptr ||
       gate.dtype != DataType::F32 || up.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
@@ -305,15 +384,18 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
   const auto* pg = static_cast<const float*>(gate.data);
   const auto* pu = static_cast<const float*>(up.data);
   auto* po = static_cast<float*>(out.data);
-  for (size_t i = 0; i < n; ++i) {
-    po[i] = SiLUFunc(pg[i]) * pu[i];
-  }
+  ParallelFor(pool, n, MinChunkItems(4.0), [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      po[i] = SiLUFunc(pg[i]) * pu[i];
+    }
+  });
   return HTP_STATUS_OK;
 }
 
 HtpStatus ExecMulMat(const KernelTensorView& w,
                      const KernelTensorView& x,
-                     const KernelTensorView& out) noexcept {
+                     const KernelTensorView& out,
+                     ThreadPool* pool) {
   if (w.data == nullptr || x.data == nullptr || out.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -326,16 +408,57 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
   if (x.ne[0] != k || out.ne[0] != n || out.ne[1] * out.ne[2] * out.ne[3] != m) {
     return HTP_STATUS_INVAL_PARAMS;
   }
+  if (n == 0 || m == 0) {
+    return HTP_STATUS_OK;
+  }
 
-  for (uint32_t row_m = 0; row_m < m; ++row_m) {
-    const auto* x_row = reinterpret_cast<const float*>(BytePtr(x)) +
-                        static_cast<size_t>(row_m) * k;
-    auto* y_row = reinterpret_cast<float*>(MutBytePtr(out)) +
-                  static_cast<size_t>(row_m) * n;
-    for (uint32_t row_n = 0; row_n < n; ++row_n) {
-      const uint8_t* w_row = BytePtr(w) + static_cast<size_t>(row_n) * w.nb[1];
-      y_row[row_n] = VecDotToF32(w.dtype, w_row, x_row, k);
-    }
+  const uint8_t* w_base = BytePtr(w);
+  const size_t w_stride = w.nb[1];
+  const auto* x_base = reinterpret_cast<const float*>(BytePtr(x));
+  auto* y_base = reinterpret_cast<float*>(MutBytePtr(out));
+
+  const double dot_ns = DotNsPerElem() * static_cast<double>(k);
+  const size_t min_n_chunk = MinChunkItems(dot_ns * static_cast<double>(m));
+
+  if (m == 1u) {
+    ParallelFor(pool, n, min_n_chunk, [&](size_t n_begin, size_t n_end) {
+      for (size_t row_n = n_begin; row_n < n_end; ++row_n) {
+        const uint8_t* w_row = w_base + row_n * w_stride;
+        y_base[row_n] = VecDotToF32(w.dtype, w_row, x_base, k);
+      }
+    });
+    return HTP_STATUS_OK;
+  }
+
+  // Prefill (m > 1): partition output rows n across threads and tile m so each weight row
+  // stays hot in L1 cache across up to kMTile prompt tokens.
+  if (n >= min_n_chunk * 2u || m < 4u) {
+    constexpr uint32_t kMTile = 8u;
+    ParallelFor(pool, n, min_n_chunk, [&](size_t n_begin, size_t n_end) {
+      for (uint32_t m0 = 0; m0 < m; m0 += kMTile) {
+        const uint32_t m1 = std::min<uint32_t>(m0 + kMTile, m);
+        for (size_t row_n = n_begin; row_n < n_end; ++row_n) {
+          const uint8_t* w_row = w_base + row_n * w_stride;
+          for (uint32_t row_m = m0; row_m < m1; ++row_m) {
+            const float* x_row = x_base + static_cast<size_t>(row_m) * k;
+            y_base[static_cast<size_t>(row_m) * n + row_n] =
+                VecDotToF32(w.dtype, w_row, x_row, k);
+          }
+        }
+      }
+    });
+  } else {
+    // Tall/narrow case (large m, small n): parallelize across m rows.
+    ParallelFor(pool, m, MinChunkItems(dot_ns * static_cast<double>(n)), [&](size_t m_begin, size_t m_end) {
+      for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
+        const float* x_row = x_base + row_m * k;
+        float* y_row = y_base + row_m * n;
+        for (uint32_t row_n = 0; row_n < n; ++row_n) {
+          const uint8_t* w_row = w_base + static_cast<size_t>(row_n) * w_stride;
+          y_row[row_n] = VecDotToF32(w.dtype, w_row, x_row, k);
+        }
+      }
+    });
   }
   return HTP_STATUS_OK;
 }
@@ -347,7 +470,7 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
                    float freq_scale,
                    uint32_t n_dims_raw,
                    uint32_t mode,
-                   const KernelTensorView& out) noexcept {
+                   const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -360,8 +483,9 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   if (n_dims == 0 || n_dims > head_dim) {
     n_dims = head_dim;
   }
+  const uint32_t half = n_dims / 2u;
   if (freq_factors != nullptr) {
-    if (freq_factors->data == nullptr || freq_factors->ne[0] < (n_dims / 2u)) {
+    if (freq_factors->data == nullptr || freq_factors->ne[0] < half) {
       return HTP_STATUS_INVAL_PARAMS;
     }
     if (freq_factors->dtype != DataType::F32 && freq_factors->dtype != DataType::F16 &&
@@ -376,8 +500,46 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
     freq_scale = 1.0f;
   }
 
+  // Precompute base inverse frequencies once per RoPE invocation instead of per token/head.
+  float freq_stack[256];
+  std::vector<float> freq_heap;
+  float* freqs = freq_stack;
+  if (half > 256u) {
+    freq_heap.resize(half);
+    freqs = freq_heap.data();
+  }
+  for (uint32_t i = 0; i < half; ++i) {
+    float freq = std::pow(freq_base, -static_cast<float>(2u * i) / static_cast<float>(n_dims));
+    if (freq_factors != nullptr) {
+      const float f = ReadElemF32(*freq_factors, i, 0, 0, 0);
+      if (f != 0.0f) {
+        freq /= f;
+      }
+    }
+    freqs[i] = freq;
+  }
+
+  float cos_stack[256];
+  float sin_stack[256];
+  std::vector<float> cos_heap;
+  std::vector<float> sin_heap;
+  float* cos_tab = cos_stack;
+  float* sin_tab = sin_stack;
+  if (half > 256u) {
+    cos_heap.resize(half);
+    sin_heap.resize(half);
+    cos_tab = cos_heap.data();
+    sin_tab = sin_heap.data();
+  }
+
   for (uint32_t t = 0; t < n_tok; ++t) {
     const float pos = static_cast<float>(start_pos + static_cast<int32_t>(t)) * freq_scale;
+    for (uint32_t i = 0; i < half; ++i) {
+      const float theta = pos * freqs[i];
+      cos_tab[i] = std::cos(theta);
+      sin_tab[i] = std::sin(theta);
+    }
+
     for (uint32_t h = 0; h < n_heads; ++h) {
       const auto* src = reinterpret_cast<const float*>(
           BytePtr(x) + static_cast<size_t>(t) * x.nb[2] + static_cast<size_t>(h) * x.nb[1]);
@@ -385,19 +547,9 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
           MutBytePtr(out) + static_cast<size_t>(t) * out.nb[2] +
           static_cast<size_t>(h) * out.nb[1]);
       if (is_neox) {
-        const uint32_t half = n_dims / 2u;
         for (uint32_t i = 0; i < half; ++i) {
-          float freq =
-              std::pow(freq_base, -static_cast<float>(2u * i) / static_cast<float>(n_dims));
-          if (freq_factors != nullptr) {
-            const float f = ReadElemF32(*freq_factors, i, 0, 0, 0);
-            if (f != 0.0f) {
-              freq /= f;
-            }
-          }
-          const float theta = pos * freq;
-          const float c = std::cos(theta);
-          const float s = std::sin(theta);
+          const float c = cos_tab[i];
+          const float s = sin_tab[i];
           const float x0 = src[i];
           const float x1 = src[i + half];
           dst[i] = x0 * c - x1 * s;
@@ -407,22 +559,13 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
           dst[n_dims - 1u] = src[n_dims - 1u];
         }
       } else {
-        for (uint32_t i = 0; i + 1 < n_dims; i += 2) {
-          float freq =
-              std::pow(freq_base, -static_cast<float>(i) / static_cast<float>(n_dims));
-          if (freq_factors != nullptr) {
-            const float f = ReadElemF32(*freq_factors, i / 2u, 0, 0, 0);
-            if (f != 0.0f) {
-              freq /= f;
-            }
-          }
-          const float theta = pos * freq;
-          const float c = std::cos(theta);
-          const float s = std::sin(theta);
-          const float x0 = src[i];
-          const float x1 = src[i + 1];
-          dst[i] = x0 * c - x1 * s;
-          dst[i + 1] = x0 * s + x1 * c;
+        for (uint32_t i = 0; i < half; ++i) {
+          const float c = cos_tab[i];
+          const float s = sin_tab[i];
+          const float x0 = src[2u * i];
+          const float x1 = src[2u * i + 1u];
+          dst[2u * i] = x0 * c - x1 * s;
+          dst[2u * i + 1u] = x0 * s + x1 * c;
         }
       }
       for (uint32_t i = n_dims; i < head_dim; ++i) {
@@ -433,7 +576,7 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   return HTP_STATUS_OK;
 }
 
-HtpStatus ExecSoftmax(const KernelTensorView& x, const KernelTensorView& out) noexcept {
+HtpStatus ExecSoftmax(const KernelTensorView& x, const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -474,7 +617,8 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
                              int32_t kv_len,
                              float scale,
                              uint32_t causal,
-                             const KernelTensorView& out) noexcept {
+                             const KernelTensorView& out,
+                             ThreadPool* pool) {
   if (q.data == nullptr || k_cache.data == nullptr || v_cache.data == nullptr ||
       out.data == nullptr || q.dtype != DataType::F32 || out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -500,14 +644,28 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
   }
 
   const uint32_t gqa_group = n_heads / n_kv_heads;
-  std::vector<float> acc(head_dim);
+  const bool fast_f32_kv =
+      (k_cache.dtype == DataType::F32 && v_cache.dtype == DataType::F32);
+  const size_t total_jobs = static_cast<size_t>(n_tok) * n_heads;
+  // Each job visits up to kv_len entries: one dot product, one scaled add and two exp() calls.
+  const double entry_ns = 15.0 + (fast_f32_kv ? 3.0 * DotNsPerElem() : 10.0) * head_dim;
+  const size_t min_jobs = MinChunkItems(entry_ns * static_cast<double>(std::max<int32_t>(kv_len, 1)));
 
-  for (uint32_t m = 0; m < n_tok; ++m) {
-    const int32_t q_pos = start_pos + static_cast<int32_t>(m);
-    const int32_t max_t =
-        (causal != 0) ? std::min(kv_len, q_pos + 1) : kv_len;
+  ParallelFor(pool, total_jobs, min_jobs, [&](size_t job_begin, size_t job_end) {
+    float acc_stack[256];
+    std::vector<float> acc_heap;
+    float* acc = acc_stack;
+    if (head_dim > 256u) {
+      acc_heap.resize(head_dim);
+      acc = acc_heap.data();
+    }
 
-    for (uint32_t h = 0; h < n_heads; ++h) {
+    for (size_t job = job_begin; job < job_end; ++job) {
+      const uint32_t m = static_cast<uint32_t>(job / n_heads);
+      const uint32_t h = static_cast<uint32_t>(job % n_heads);
+      const int32_t q_pos = start_pos + static_cast<int32_t>(m);
+      const int32_t max_t = (causal != 0) ? std::min(kv_len, q_pos + 1) : kv_len;
+
       const uint32_t kv_h = h / gqa_group;
       const auto* q_vec = reinterpret_cast<const float*>(
           BytePtr(q) + static_cast<size_t>(m) * q.nb[2] + static_cast<size_t>(h) * q.nb[1]);
@@ -523,23 +681,43 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
       // Online softmax accumulation (FlashAttention-style single pass).
       float row_max = -std::numeric_limits<float>::infinity();
       float row_sum = 0.0f;
-      std::fill(acc.begin(), acc.end(), 0.0f);
+      std::memset(acc, 0, head_dim * sizeof(float));
 
-      for (int32_t t = 0; t < max_t; ++t) {
-        double dot = 0.0;
-        for (uint32_t d = 0; d < head_dim; ++d) {
-          dot += static_cast<double>(q_vec[d]) *
-                 static_cast<double>(ReadElemF32(k_cache, d, kv_h, static_cast<uint32_t>(t), 0));
+      if (fast_f32_kv) {
+        const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
+        const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
+        for (int32_t t = 0; t < max_t; ++t) {
+          const auto* k_vec = reinterpret_cast<const float*>(
+              k_head_base + static_cast<size_t>(t) * k_cache.nb[2]);
+          const auto* v_vec = reinterpret_cast<const float*>(
+              v_head_base + static_cast<size_t>(t) * v_cache.nb[2]);
+          const float score = VecDotToF32(DataType::F32, k_vec, q_vec, head_dim) * scale;
+          const float new_max = std::max(row_max, score);
+          const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
+          const float p = std::exp(score - new_max);
+          row_sum = row_sum * alpha + p;
+          row_max = new_max;
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            acc[d] = acc[d] * alpha + p * v_vec[d];
+          }
         }
-        const float score = static_cast<float>(dot) * scale;
-        const float new_max = std::max(row_max, score);
-        const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
-        const float p = std::exp(score - new_max);
-        row_sum = row_sum * alpha + p;
-        row_max = new_max;
-        for (uint32_t d = 0; d < head_dim; ++d) {
-          const float v_val = ReadElemF32(v_cache, d, kv_h, static_cast<uint32_t>(t), 0);
-          acc[d] = acc[d] * alpha + p * v_val;
+      } else {
+        for (int32_t t = 0; t < max_t; ++t) {
+          double dot = 0.0;
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            dot += static_cast<double>(q_vec[d]) *
+                   static_cast<double>(ReadElemF32(k_cache, d, kv_h, static_cast<uint32_t>(t), 0));
+          }
+          const float score = static_cast<float>(dot) * scale;
+          const float new_max = std::max(row_max, score);
+          const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
+          const float p = std::exp(score - new_max);
+          row_sum = row_sum * alpha + p;
+          row_max = new_max;
+          for (uint32_t d = 0; d < head_dim; ++d) {
+            const float v_val = ReadElemF32(v_cache, d, kv_h, static_cast<uint32_t>(t), 0);
+            acc[d] = acc[d] * alpha + p * v_val;
+          }
         }
       }
 
@@ -548,7 +726,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
         out_vec[d] = acc[d] * inv_sum;
       }
     }
-  }
+  });
   return HTP_STATUS_OK;
 }
 
@@ -558,68 +736,74 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                        const KernelTensorView* srcs,
                        uint32_t n_srcs,
                        const KernelTensorView* dsts,
-                       uint32_t n_dsts) noexcept {
-  switch (static_cast<HtpOpCode>(op.opcode)) {
-    case HTP_OP_NOP:
-      return HTP_STATUS_OK;
-    case HTP_OP_ADD:
-      if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecBinary(srcs[0], srcs[1], dsts[0], false);
-    case HTP_OP_MUL:
-      if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecBinary(srcs[0], srcs[1], dsts[0], true);
-    case HTP_OP_SCALE:
-      if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecScale(srcs[0], UnpackFloatParam(op.params[0]), dsts[0]);
-    case HTP_OP_CPY:
-      if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecCopy(srcs[0], dsts[0]);
-    case HTP_OP_GET_ROWS:
-      if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecGetRows(srcs[0], srcs[1], dsts[0]);
-    case HTP_OP_SET_ROWS:
-      if (n_srcs < 2) return HTP_STATUS_INVAL_PARAMS;
-      return ExecSetRows(srcs[0], srcs[1], op.params[0]);
-    case HTP_OP_RMS_NORM:
-      if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecRmsNorm(srcs[0], nullptr, UnpackFloatParam(op.params[0]), dsts[0]);
-    case HTP_OP_RMS_NORM_MUL:
-      if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecRmsNorm(srcs[0], &srcs[1], UnpackFloatParam(op.params[0]), dsts[0]);
-    case HTP_OP_UNARY_SILU:
-      if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecSiLU(srcs[0], dsts[0]);
-    case HTP_OP_GLU_SWIGLU:
-      if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecSwiGlu(srcs[0], srcs[1], dsts[0]);
-    case HTP_OP_MUL_MAT:
-      if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecMulMat(srcs[0], srcs[1], dsts[0]);
-    case HTP_OP_ROPE:
-      if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecRoPE(srcs[0],
-                      (n_srcs >= 2) ? &srcs[1] : nullptr,
-                      op.params[0],
-                      UnpackFloatParam(op.params[1]),
-                      UnpackFloatParam(op.params[2]),
-                      static_cast<uint32_t>(op.params[3]),
-                      static_cast<uint32_t>(op.params[4]),
-                      dsts[0]);
-    case HTP_OP_SOFTMAX:
-      if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecSoftmax(srcs[0], dsts[0]);
-    case HTP_OP_FLASH_ATTN:
-      if (n_srcs < 3 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-      return ExecFlashAttention(srcs[0],
-                                srcs[1],
-                                srcs[2],
-                                op.params[0],
-                                op.params[1],
-                                UnpackFloatParam(op.params[2]),
-                                static_cast<uint32_t>(op.params[3]),
-                                dsts[0]);
-    default:
-      return HTP_STATUS_NO_SUPPORT;
+                       uint32_t n_dsts,
+                       ThreadPool* pool) noexcept {
+  try {
+    switch (static_cast<HtpOpCode>(op.opcode)) {
+      case HTP_OP_NOP:
+        return HTP_STATUS_OK;
+      case HTP_OP_ADD:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecBinary(srcs[0], srcs[1], dsts[0], false, pool);
+      case HTP_OP_MUL:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecBinary(srcs[0], srcs[1], dsts[0], true, pool);
+      case HTP_OP_SCALE:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecScale(srcs[0], UnpackFloatParam(op.params[0]), dsts[0]);
+      case HTP_OP_CPY:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecCopy(srcs[0], dsts[0]);
+      case HTP_OP_GET_ROWS:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecGetRows(srcs[0], srcs[1], dsts[0]);
+      case HTP_OP_SET_ROWS:
+        if (n_srcs < 2) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSetRows(srcs[0], srcs[1], op.params[0]);
+      case HTP_OP_RMS_NORM:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecRmsNorm(srcs[0], nullptr, UnpackFloatParam(op.params[0]), dsts[0], pool);
+      case HTP_OP_RMS_NORM_MUL:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecRmsNorm(srcs[0], &srcs[1], UnpackFloatParam(op.params[0]), dsts[0], pool);
+      case HTP_OP_UNARY_SILU:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSiLU(srcs[0], dsts[0]);
+      case HTP_OP_GLU_SWIGLU:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSwiGlu(srcs[0], srcs[1], dsts[0], pool);
+      case HTP_OP_MUL_MAT:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecMulMat(srcs[0], srcs[1], dsts[0], pool);
+      case HTP_OP_ROPE:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecRoPE(srcs[0],
+                        (n_srcs >= 2) ? &srcs[1] : nullptr,
+                        op.params[0],
+                        UnpackFloatParam(op.params[1]),
+                        UnpackFloatParam(op.params[2]),
+                        static_cast<uint32_t>(op.params[3]),
+                        static_cast<uint32_t>(op.params[4]),
+                        dsts[0]);
+      case HTP_OP_SOFTMAX:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSoftmax(srcs[0], dsts[0]);
+      case HTP_OP_FLASH_ATTN:
+        if (n_srcs < 3 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecFlashAttention(srcs[0],
+                                  srcs[1],
+                                  srcs[2],
+                                  op.params[0],
+                                  op.params[1],
+                                  UnpackFloatParam(op.params[2]),
+                                  static_cast<uint32_t>(op.params[3]),
+                                  dsts[0],
+                                  pool);
+      default:
+        return HTP_STATUS_NO_SUPPORT;
+    }
+  } catch (...) {
+    return HTP_STATUS_INTERNAL_ERR;
   }
 }
 

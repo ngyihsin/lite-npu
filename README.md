@@ -30,6 +30,9 @@ dsp/htp_skel.c (Qualcomm Hexagon HTP v73/v75/v79/v81/v85)
   - `rpcmem`-backed `IDeviceBuffer` exposing DMA-BUF `fd` via `GetDmaFd()`.
   - Fusion lowering pass merges `RmsNorm -> Mul` into `HTP_OP_RMS_NORM_MUL` and `SiLU -> Mul` into `HTP_OP_GLU_SWIGLU`.
   - Serializes opbatches into `HtpBufDesc` / `HtpTensorDesc` / `HtpOpDesc` / `HtpProfDesc` wire format shared with `dsp/htp_skel.c`.
+- **Multi-Threaded + SIMD Execution**:
+  - Per-device lazily-spawned `ThreadPool` (configured via `DeviceConfig::hvx_threads`, `--threads N`, or `LITENPU_THREADS`) parallelizes `MulMat` (with L1 weight tiling across prefill tokens), `FlashAttention`, `RmsNorm`, `SwiGLU`, and contiguous elementwise ops with deterministic shutdown before plugin unload.
+  - Runtime-dispatched **AVX2+FMA+F16C** (x86_64 via CPUID+OSXSAVE) and **ARM64 NEON** SIMD dot-product kernels across all float and quantized weight formats (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`), with automatic scalar fallback (`LITENPU_DISABLE_SIMD=1`).
 - **Dual Execution Mode (No Hexagon SDK Required to Develop/CI)**:
   - Dynamically loads Qualcomm `libcdsprpc.so` (or `LITENPU_CDSPRPC_LIB` override) at runtime for real FastRPC hardware execution. Note: `dsp/htp_skel.c` is currently a skeleton stub; `Q4_1`/`Q5_0`/`Q5_1`, K-quant (`Q4_K`/`Q5_K`/`Q6_K`), NeoX RoPE, and `rope_freqs.weight` execution run on the built-in `HtpSimulator` and host CPU backend.
   - Falls back cleanly to the built-in `HtpSimulator` (validating mapped DMA FDs, executing every opbatch numerically, reporting HMX/HVX & DSP cycle telemetry) or CPU reference backend.
@@ -37,13 +40,13 @@ dsp/htp_skel.c (Qualcomm Hexagon HTP v73/v75/v79/v81/v85)
 ## Quick Start
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 
 # Run llama.cpp-style CLI demo on Hexagon HTP (simulator) or CPU fallback
 ./build/litenpu_cli --demo --backend hexagon --quant q4_k --tokens 16 --power burst
-./build/litenpu_cli --demo --backend cpu --quant q6_k --tokens 16
+./build/litenpu_cli --demo --backend cpu --quant q6_k --tokens 16 --threads 4
 
 # Run QNN + QHPI hybrid graph & Context Binary demo
 ./build/litenpu_cli --qnn-demo

@@ -84,7 +84,7 @@ float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
 void PrintUsage(const char* argv0) {
   std::cerr << "Usage: " << argv0
             << " --model <path.gguf> [--prompt <text>] [--tokens <N>] [--ctx-len <N>]"
-            << " [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n";
+            << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n";
 }
 
 std::vector<std::string> ReadNulSeparatedStdin() {
@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
   uint32_t ctx_len = 128;
+  uint32_t num_threads = 0;
   bool verify_parity = true;
   bool tokenize_only = false;
   bool prompts_stdin = false;
@@ -129,6 +130,8 @@ int main(int argc, char** argv) {
       max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--ctx-len" && i + 1 < argc) {
       ctx_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (arg == "--threads" && i + 1 < argc) {
+      num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
       verify_parity = false;
     } else if (arg == "--tokenize-only") {
@@ -233,6 +236,7 @@ int main(int argc, char** argv) {
     DeviceConfig hex_cfg{};
     hex_cfg.transport = HexagonTransportMode::Simulator;
     hex_cfg.enable_fusion = true;
+    hex_cfg.hvx_threads = num_threads;
     auto hex_dev = sdk::CreateBestDevice(rt.Get(), hex_cfg, &hr);
     if (!hex_dev) {
       std::cerr << "Failed to create Hexagon simulator device: " << xpcom::ResultToString(hr) << "\n";
@@ -319,7 +323,9 @@ int main(int argc, char** argv) {
       }
 
       // 3. Hexagon vs CPU parity on identical GGUF file.
-      auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}, &hr);
+      DeviceConfig cpu_cfg{};
+      cpu_cfg.hvx_threads = num_threads;
+      auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cpu_cfg, &hr);
       if (!cpu_dev) {
         std::cerr << "Failed to create CPU device: " << xpcom::ResultToString(hr) << "\n";
         return 1;
