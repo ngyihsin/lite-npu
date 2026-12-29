@@ -286,7 +286,7 @@ if(LITENPU_BUILD_TESTS)
   endfunction()
 
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
-  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp)
+  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp src/core/quant.cpp)
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp src/core/quant.cpp)
 endif()
