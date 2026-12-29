@@ -10,6 +10,7 @@
 
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
+#include "llm/unicode_tables.hpp"
 #include "test_harness.hpp"
 
 using namespace litenpu;
@@ -1098,6 +1099,314 @@ TEST_CASE(GenerateStopsWhenContextIsFull) {
     uint32_t pos = 0;
     ASSERT_EQ(ctx->GetCurrentPosition(&pos), xpcom::Result::Ok);
     EXPECT_EQ(pos, 8u);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for re-review follow-up #1: SmolLM rules, deepseek-r1-qwen -> Qwen2,
+// explicit llama-v3, and rejecting unknown tokenizer.ggml.pre names.
+TEST_CASE(SmolLMPreTokenizerAndUnknownPreRejected) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    auto make_bpe_vocab = [](const std::vector<std::string>& raw_pieces,
+                             std::vector<std::string>& vocab,
+                             std::vector<std::string>& merges) {
+      std::unordered_map<std::string, bool> seen_v, seen_m;
+      auto add_v = [&](const std::string& t) {
+        if (seen_v.emplace(t, true).second) vocab.push_back(t);
+      };
+      add_v("<s>");
+      add_v("</s>");
+      for (int b = 0; b < 256; ++b) {
+        add_v(TestToGpt2Bpe(std::string(1, static_cast<char>(b))));
+      }
+      for (const std::string& raw : raw_pieces) {
+        if (raw.size() <= 1) continue;
+        std::string cur = TestToGpt2Bpe(std::string_view(raw.data(), 1));
+        for (size_t i = 1; i < raw.size(); ++i) {
+          std::string nb = TestToGpt2Bpe(std::string_view(raw.data() + i, 1));
+          std::string merged = cur + nb;
+          std::string rule = cur + " " + nb;
+          if (seen_m.emplace(rule, true).second) merges.push_back(std::move(rule));
+          add_v(merged);
+          cur = std::move(merged);
+        }
+      }
+    };
+
+    auto decode_pieces = [](IModel* model, const std::vector<int32_t>& ids) {
+      std::vector<std::string> pieces;
+      for (int32_t id : ids) {
+        xpcom::ComPtr<xpcom::IBuffer> buf;
+        if (xpcom::Succeeded(model->TokenToPiece(id, buf.Put())) && buf) {
+          pieces.emplace_back(reinterpret_cast<const char*>(buf->Data()), buf->Size());
+        }
+      }
+      return pieces;
+    };
+
+    // 1. SmolLM uses two-pass { \p{N}, gpt2 }: splits digits individually (even detaching
+    // leading space) and keeps GPT-2 punctuation splitting ("foo.bar" -> "foo", ".", "bar").
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "smollm";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      make_bpe_vocab({"foo", "bar", ".bar", " 2", "20", "2025"}, cfg.custom_vocab, cfg.custom_merges);
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "foo.bar 2025", false, toks)));
+      const auto got = decode_pieces(model.Get(), toks);
+      const std::vector<std::string> exp = {"foo", ".", "bar", " ", "2", "0", "2", "5"};
+      ASSERT_EQ(got.size(), exp.size());
+      for (size_t i = 0; i < exp.size(); ++i) EXPECT_EQ(got[i], exp[i]);
+    }
+
+    // 2. deepseek-r1-qwen uses Qwen2 rules (single-digit splitting).
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.architecture = "qwen2";
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "deepseek-r1-qwen";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      make_bpe_vocab({"202", "2025"}, cfg.custom_vocab, cfg.custom_merges);
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "2025", false, toks)));
+      const auto got = decode_pieces(model.Get(), toks);
+      ASSERT_EQ(got.size(), 4u);
+      EXPECT_EQ(got[0], "2");
+      EXPECT_EQ(got[1], "0");
+      EXPECT_EQ(got[2], "2");
+      EXPECT_EQ(got[3], "5");
+    }
+
+    // 3. llama-v3 is explicitly recognized and uses Llama 3 rules (3-digit grouping + ".bar").
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "llama-v3";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      make_bpe_vocab({"foo", ".bar", "202"}, cfg.custom_vocab, cfg.custom_merges);
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "foo.bar 2025", false, toks)));
+      const auto got = decode_pieces(model.Get(), toks);
+      const std::vector<std::string> exp = {"foo", ".bar", " ", "202", "5"};
+      ASSERT_EQ(got.size(), exp.size());
+      for (size_t i = 0; i < exp.size(); ++i) EXPECT_EQ(got[i], exp[i]);
+    }
+
+    // 4. Present but unrecognized tokenizer.ggml.pre must fail with ErrNotImplemented.
+    const char* bad_pres[] = {"tekken", "unknown_pre_name"};
+    for (const char* bad_pre : bad_pres) {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.architecture = "llama";
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = bad_pre;
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr);
+      EXPECT_TRUE(model == nullptr);
+      EXPECT_EQ(hr, xpcom::Result::ErrNotImplemented);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for re-review follow-up #2: full Unicode \p{L} and \p{N} tables
+// covering Thai letters, superscripts, fractions, and Latin-1 symbol letters.
+TEST_CASE(UnicodeCategoriesAndThaiSymbolsPreTokenizer) {
+  // Spot-check codepoints reported in review.
+  EXPECT_TRUE(llm::unicode::IsLetter(0x00B5u));   // 'µ' (Ll)
+  EXPECT_TRUE(llm::unicode::IsLetter(0x00AAu));   // 'ª' (Lo)
+  EXPECT_TRUE(llm::unicode::IsLetter(0x00BAu));   // 'º' (Lo)
+  EXPECT_TRUE(llm::unicode::IsLetter(0x0E40u));   // Thai 'เ' (Lo)
+  EXPECT_TRUE(llm::unicode::IsLetter(0x0E32u));   // Thai 'า' (Lo)
+  EXPECT_FALSE(llm::unicode::IsLetter(0x00D7u));  // '×' (Sm)
+  EXPECT_FALSE(llm::unicode::IsLetter(0x00F7u));  // '÷' (Sm)
+  EXPECT_FALSE(llm::unicode::IsLetter(0x0E48u));  // Thai tone mark '่' (Mn)
+
+  EXPECT_TRUE(llm::unicode::IsNumber(0x00B2u));   // '²' (No)
+  EXPECT_TRUE(llm::unicode::IsNumber(0x00BDu));   // '½' (No)
+  EXPECT_TRUE(llm::unicode::IsNumber(0x0E55u));   // Thai digit '๕' (Nd)
+  EXPECT_FALSE(llm::unicode::IsNumber(0x00B5u));  // 'µ'
+
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    // Expected Llama 3 pre-tokenizer chunks for the two strings from the review.
+    const std::vector<std::string> sym_chunks = {
+        "x", "\xC2\xB2", " +", " ", "\xC2\xBD", "y", " =", " ", "5",
+        "\xC2\xB5m", " at", " ", "20", "\xC2\xBA" "C",
+    };
+    const std::vector<std::string> thai_chunks = {
+        "\xE0\xB8\xA7",
+        "\xE0\xB8\xB1\xE0\xB8\x99\xE0\xB8\x99",
+        "\xE0\xB8\xB5\xE0\xB9\x89",
+        "\xE0\xB8\xAD\xE0\xB8\xB2\xE0\xB8\x81\xE0\xB8\xB2\xE0\xB8\xA8\xE0\xB8\x94",
+        "\xE0\xB8\xB5\xE0\xB8\xA1\xE0\xB8\xB2\xE0\xB8\x81",
+        " \xE0\xB9\x80\xE0\xB8\xA3\xE0\xB8\xB2\xE0\xB9\x84\xE0\xB8\x9B\xE0\xB9\x80\xE0\xB8\x97",
+        "\xE0\xB8\xB5\xE0\xB9\x88",
+        "\xE0\xB8\xA2\xE0\xB8\xA7\xE0\xB8\x97\xE0\xB8\xB0\xE0\xB9\x80\xE0\xB8\xA5\xE0\xB8\x81",
+        "\xE0\xB8\xB1\xE0\xB8\x99\xE0\xB9\x80\xE0\xB8\x96\xE0\xB8\xAD\xE0\xB8\xB0",
+    };
+
+    std::vector<std::string> all_pieces = sym_chunks;
+    all_pieces.insert(all_pieces.end(), thai_chunks.begin(), thai_chunks.end());
+    // Tempting cross-boundary merges that MUST NOT fire if \p{L}/\p{N} are accurate:
+    all_pieces.push_back("x\xC2\xB2");       // 'x' + '²'
+    all_pieces.push_back("\xC2\xBDy");       // '½' + 'y'
+    all_pieces.push_back("5\xC2\xB5m");      // '5' + 'µm'
+    all_pieces.push_back("20\xC2\xBA" "C");  // '20' + 'ºC'
+
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.n_layers = 1;
+    cfg.n_embd = 32;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.n_ff = 64;
+    cfg.weight_type = DataType::F32;
+    cfg.tokenizer_model = "gpt2";
+    cfg.tokenizer_pre = "llama3";
+    cfg.bos_token_id = 0;
+    cfg.eos_token_id = 1;
+
+    std::unordered_map<std::string, bool> seen_v, seen_m;
+    auto add_v = [&](const std::string& t) {
+      if (seen_v.emplace(t, true).second) cfg.custom_vocab.push_back(t);
+    };
+    add_v("<s>");
+    add_v("</s>");
+    for (int b = 0; b < 256; ++b) {
+      add_v(TestToGpt2Bpe(std::string(1, static_cast<char>(b))));
+    }
+    // First merge every multi-byte UTF-8 codepoint into a single token, then merge
+    // codepoints left-to-right into each target chunk (avoids shared 0xE0 0xB8 prefix races).
+    auto split_utf8 = [](const std::string& raw) {
+      std::vector<std::string> cps;
+      size_t i = 0;
+      while (i < raw.size()) {
+        const uint8_t b = static_cast<uint8_t>(raw[i]);
+        size_t len = 1;
+        if ((b & 0xE0u) == 0xC0u) len = 2;
+        else if ((b & 0xF0u) == 0xE0u) len = 3;
+        else if ((b & 0xF8u) == 0xF0u) len = 4;
+        if (i + len > raw.size()) len = raw.size() - i;
+        cps.push_back(raw.substr(i, len));
+        i += len;
+      }
+      return cps;
+    };
+
+    for (const std::string& raw : all_pieces) {
+      for (const std::string& cp : split_utf8(raw)) {
+        if (cp.size() <= 1) continue;
+        std::string cur = TestToGpt2Bpe(std::string_view(cp.data(), 1));
+        for (size_t i = 1; i < cp.size(); ++i) {
+          std::string nb = TestToGpt2Bpe(std::string_view(cp.data() + i, 1));
+          std::string merged = cur + nb;
+          std::string rule = cur + " " + nb;
+          if (seen_m.emplace(rule, true).second) cfg.custom_merges.push_back(std::move(rule));
+          add_v(merged);
+          cur = std::move(merged);
+        }
+      }
+    }
+    for (const std::string& raw : all_pieces) {
+      const auto cps = split_utf8(raw);
+      if (cps.size() <= 1) continue;
+      std::string cur = TestToGpt2Bpe(cps[0]);
+      for (size_t i = 1; i < cps.size(); ++i) {
+        std::string ncp = TestToGpt2Bpe(cps[i]);
+        std::string merged = cur + ncp;
+        std::string rule = cur + " " + ncp;
+        if (seen_m.emplace(rule, true).second) cfg.custom_merges.push_back(std::move(rule));
+        add_v(merged);
+        cur = std::move(merged);
+      }
+    }
+
+    auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+    auto model = sdk::LoadModelFromMemory(
+        rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    ASSERT_TRUE(model != nullptr);
+
+    auto check_chunks = [&](const std::string& input, const std::vector<std::string>& expected) {
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), input, false, toks)));
+      std::vector<std::string> got;
+      for (int32_t id : toks) {
+        xpcom::ComPtr<xpcom::IBuffer> buf;
+        ASSERT_TRUE(xpcom::Succeeded(model->TokenToPiece(id, buf.Put())));
+        got.emplace_back(reinterpret_cast<const char*>(buf->Data()), buf->Size());
+      }
+      ASSERT_EQ(got.size(), expected.size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(got[i], expected[i]);
+      }
+    };
+
+    check_chunks("x\xC2\xB2 + \xC2\xBDy = 5\xC2\xB5m at 20\xC2\xBA" "C", sym_chunks);
+    check_chunks(
+        "\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\x99\xE0\xB8\x99\xE0\xB8\xB5\xE0\xB9\x89"
+        "\xE0\xB8\xAD\xE0\xB8\xB2\xE0\xB8\x81\xE0\xB8\xB2\xE0\xB8\xA8\xE0\xB8\x94"
+        "\xE0\xB8\xB5\xE0\xB8\xA1\xE0\xB8\xB2\xE0\xB8\x81 "
+        "\xE0\xB9\x80\xE0\xB8\xA3\xE0\xB8\xB2\xE0\xB9\x84\xE0\xB8\x9B\xE0\xB9\x80"
+        "\xE0\xB8\x97\xE0\xB8\xB5\xE0\xB9\x88\xE0\xB8\xA2\xE0\xB8\xA7\xE0\xB8\x97"
+        "\xE0\xB8\xB0\xE0\xB9\x80\xE0\xB8\xA5\xE0\xB8\x81\xE0\xB8\xB1\xE0\xB8\x99"
+        "\xE0\xB9\x80\xE0\xB8\x96\xE0\xB8\xAD\xE0\xB8\xB0",
+        thai_chunks);
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }

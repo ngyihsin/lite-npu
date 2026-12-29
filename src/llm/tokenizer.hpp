@@ -23,15 +23,16 @@ enum class PreTokenizerKind {
   Gpt2 = 0,
   Llama3 = 1,
   Qwen2 = 2,
+  SmolLM = 3,
 };
 
 // GGUF-backed tokenizer supporting:
-// - Byte-level BPE ("gpt2": Llama 3, Qwen2/2.5/3, SmolLM2, GPT-2)
+// - Byte-level BPE ("gpt2": Llama 3, Qwen2/2.5/3, SmolLM/SmolLM2, GPT-2)
 // - SentencePiece ("llama": Llama 1/2, Mistral, TinyLlama)
 // - Legacy greedy prefix matching fallback for synthetic test GGUFs without merges/scores.
 class GgufTokenizer {
  public:
-  void InitFromGguf(const GgufFile& gguf);
+  bool InitFromGguf(const GgufFile& gguf);
 
   std::vector<int32_t> Encode(std::string_view text, bool add_bos) const;
   std::string Decode(const int32_t* tokens, size_t count, bool skip_special = false) const;

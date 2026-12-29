@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <queue>
 
+#include "llm/unicode_tables.hpp"
+
 namespace litenpu::llm {
 
 namespace {
@@ -94,47 +96,9 @@ bool IsUnicodeSpace(uint32_t cp) noexcept {
   return cp >= 0x2000u && cp <= 0x200Au;
 }
 
-bool IsUnicodeDigit(uint32_t cp) noexcept {
-  if (cp >= '0' && cp <= '9') return true;
-  if (cp >= 0x0660u && cp <= 0x0669u) return true;  // Arabic-Indic
-  if (cp >= 0x06F0u && cp <= 0x06F9u) return true;  // Extended Arabic-Indic
-  if (cp >= 0x0966u && cp <= 0x096Fu) return true;  // Devanagari
-  if (cp >= 0xFF10u && cp <= 0xFF19u) return true;  // Fullwidth digits
-  return false;
-}
+bool IsUnicodeDigit(uint32_t cp) noexcept { return unicode::IsNumber(cp); }
 
-bool IsUnicodeLetter(uint32_t cp) noexcept {
-  if (cp < 0x80u) {
-    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
-  }
-  if (cp >= 0x00C0u && cp <= 0x00FFu) {
-    return cp != 0x00D7u && cp != 0x00F7u;  // Latin-1 letters (exclude × and ÷)
-  }
-  if (cp >= 0x0100u && cp <= 0x02AFu) return true;  // Latin Extended & IPA
-  if (cp >= 0x0370u && cp <= 0x052Fu) return true;  // Greek, Cyrillic
-  if (cp >= 0x0531u && cp <= 0x0587u) return true;  // Armenian
-  if (cp >= 0x05D0u && cp <= 0x05EAu) return true;  // Hebrew
-  if (cp >= 0x0620u && cp <= 0x064Au) return true;  // Arabic
-  if (cp >= 0x066Eu && cp <= 0x06D5u) return true;  // Arabic Extended
-  if (cp >= 0x0904u && cp <= 0x0939u) return true;  // Devanagari
-  if (cp >= 0x0E01u && cp <= 0x0E30u) return true;  // Thai
-  if (cp >= 0x10A0u && cp <= 0x10FFu) return true;  // Georgian
-  if (cp >= 0x1100u && cp <= 0x11FFu) return true;  // Hangul Jamo
-  if (cp >= 0x1E00u && cp <= 0x1FFFu) return true;  // Latin / Greek Extended
-  if (cp >= 0x3041u && cp <= 0x3096u) return true;  // Hiragana
-  if (cp >= 0x30A1u && cp <= 0x30FAu) return true;  // Katakana
-  if (cp >= 0x3105u && cp <= 0x312Fu) return true;  // Bopomofo
-  if (cp >= 0x3131u && cp <= 0x318Eu) return true;  // Hangul Compatibility Jamo
-  if (cp >= 0x3400u && cp <= 0x4DBFu) return true;  // CJK Ext A
-  if (cp >= 0x4E00u && cp <= 0x9FFFu) return true;  // CJK Unified Ideographs
-  if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;  // Hangul Syllables
-  if (cp >= 0xF900u && cp <= 0xFAFFu) return true;  // CJK Compatibility Ideographs
-  if (cp >= 0xFF21u && cp <= 0xFF3Au) return true;  // Fullwidth A-Z
-  if (cp >= 0xFF41u && cp <= 0xFF5Au) return true;  // Fullwidth a-z
-  if (cp >= 0xFF66u && cp <= 0xFF9Du) return true;  // Halfwidth Katakana
-  if (cp >= 0x20000u && cp <= 0x2CEAFu) return true;  // CJK Ext B-E
-  return false;
-}
+bool IsUnicodeLetter(uint32_t cp) noexcept { return unicode::IsLetter(cp); }
 
 struct Gpt2ByteTables {
   std::array<std::string, 256> byte_to_utf8;
@@ -182,52 +146,32 @@ size_t MatchContraction(std::string_view s, size_t pos, bool case_insensitive) n
   return 0;
 }
 
-// Pre-tokenizer implementing the exact Llama 3, Qwen2, and GPT-2 regex patterns:
-// - Llama3: (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// - Qwen2:  (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// - Gpt2:   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-std::vector<std::string_view> PreTokenizeBpe(std::string_view text, PreTokenizerKind pre_kind) {
-  std::vector<std::string_view> chunks;
+// GPT-2 pattern: 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+void PreTokenizeGpt2Segment(std::string_view text, std::vector<std::string_view>& chunks) {
   const size_t n = text.size();
   size_t pos = 0;
+  while (pos < n) {
+    // 1. Case-sensitive contractions.
+    if (const size_t clen = MatchContraction(text, pos, false); clen > 0) {
+      chunks.push_back(text.substr(pos, clen));
+      pos += clen;
+      continue;
+    }
 
-  if (pre_kind == PreTokenizerKind::Gpt2) {
-    while (pos < n) {
-      // 1. Case-sensitive contractions.
-      if (const size_t clen = MatchContraction(text, pos, false); clen > 0) {
-        chunks.push_back(text.substr(pos, clen));
-        pos += clen;
-        continue;
-      }
+    uint32_t cp = 0;
+    size_t clen = 0;
+    DecodeUtf8(text, pos, cp, clen);
 
-      uint32_t cp = 0;
-      size_t clen = 0;
-      DecodeUtf8(text, pos, cp, clen);
-
-      // Helper for optional leading ' ' before a class.
-      auto try_opt_space_class = [&](auto pred) -> bool {
-        size_t p = pos;
-        if (cp == ' ' && p + clen < n) {
-          uint32_t ncp = 0;
-          size_t nlen = 0;
-          DecodeUtf8(text, p + clen, ncp, nlen);
-          if (pred(ncp)) {
-            p += clen;
-            while (p < n) {
-              DecodeUtf8(text, p, ncp, nlen);
-              if (!pred(ncp)) break;
-              p += nlen;
-            }
-            chunks.push_back(text.substr(pos, p - pos));
-            pos = p;
-            return true;
-          }
-        }
-        if (pred(cp)) {
+    // Helper for optional leading ' ' before a class.
+    auto try_opt_space_class = [&](auto pred) -> bool {
+      size_t p = pos;
+      if (cp == ' ' && p + clen < n) {
+        uint32_t ncp = 0;
+        size_t nlen = 0;
+        DecodeUtf8(text, p + clen, ncp, nlen);
+        if (pred(ncp)) {
           p += clen;
           while (p < n) {
-            uint32_t ncp = 0;
-            size_t nlen = 0;
             DecodeUtf8(text, p, ncp, nlen);
             if (!pred(ncp)) break;
             p += nlen;
@@ -236,38 +180,89 @@ std::vector<std::string_view> PreTokenizeBpe(std::string_view text, PreTokenizer
           pos = p;
           return true;
         }
-        return false;
-      };
+      }
+      if (pred(cp)) {
+        p += clen;
+        while (p < n) {
+          uint32_t ncp = 0;
+          size_t nlen = 0;
+          DecodeUtf8(text, p, ncp, nlen);
+          if (!pred(ncp)) break;
+          p += nlen;
+        }
+        chunks.push_back(text.substr(pos, p - pos));
+        pos = p;
+        return true;
+      }
+      return false;
+    };
 
-      // 2.  ?\p{L}+
-      if (try_opt_space_class(IsUnicodeLetter)) continue;
-      // 3.  ?\p{N}+
-      if (try_opt_space_class(IsUnicodeDigit)) continue;
-      // 4.  ?[^\s\p{L}\p{N}]+
-      if (try_opt_space_class([](uint32_t c) {
-            return !IsUnicodeSpace(c) && !IsUnicodeLetter(c) && !IsUnicodeDigit(c);
-          })) {
-        continue;
-      }
+    // 2.  ?\p{L}+
+    if (try_opt_space_class(IsUnicodeLetter)) continue;
+    // 3.  ?\p{N}+
+    if (try_opt_space_class(IsUnicodeDigit)) continue;
+    // 4.  ?[^\s\p{L}\p{N}]+
+    if (try_opt_space_class([](uint32_t c) {
+          return !IsUnicodeSpace(c) && !IsUnicodeLetter(c) && !IsUnicodeDigit(c);
+        })) {
+      continue;
+    }
 
-      // 5 & 6. \s+(?!\S) | \s+
-      size_t p = pos;
-      size_t last_ws_start = pos;
-      size_t ws_count = 0;
-      while (p < n) {
-        uint32_t wcp = 0;
-        size_t wlen = 0;
-        DecodeUtf8(text, p, wcp, wlen);
-        if (!IsUnicodeSpace(wcp)) break;
-        last_ws_start = p;
-        p += wlen;
-        ++ws_count;
+    // 5 & 6. \s+(?!\S) | \s+
+    size_t p = pos;
+    size_t last_ws_start = pos;
+    size_t ws_count = 0;
+    while (p < n) {
+      uint32_t wcp = 0;
+      size_t wlen = 0;
+      DecodeUtf8(text, p, wcp, wlen);
+      if (!IsUnicodeSpace(wcp)) break;
+      last_ws_start = p;
+      p += wlen;
+      ++ws_count;
+    }
+    if (p < n && ws_count > 1) {
+      p = last_ws_start;
+    }
+    chunks.push_back(text.substr(pos, p - pos));
+    pos = p;
+  }
+}
+
+// Pre-tokenizer implementing the exact Llama 3, Qwen2, SmolLM, and GPT-2 regex patterns:
+// - Llama3: (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// - Qwen2:  (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// - SmolLM: two-pass { \p{N}, gpt2 } (splits each number into its own chunk, then applies GPT-2)
+// - Gpt2:   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+std::vector<std::string_view> PreTokenizeBpe(std::string_view text, PreTokenizerKind pre_kind) {
+  std::vector<std::string_view> chunks;
+  const size_t n = text.size();
+  size_t pos = 0;
+
+  if (pre_kind == PreTokenizerKind::Gpt2) {
+    PreTokenizeGpt2Segment(text, chunks);
+    return chunks;
+  }
+
+  if (pre_kind == PreTokenizerKind::SmolLM) {
+    size_t span_start = 0;
+    while (pos < n) {
+      uint32_t cp = 0;
+      size_t clen = 0;
+      DecodeUtf8(text, pos, cp, clen);
+      if (IsUnicodeDigit(cp)) {
+        if (pos > span_start) {
+          PreTokenizeGpt2Segment(text.substr(span_start, pos - span_start), chunks);
+        }
+        chunks.push_back(text.substr(pos, clen));
+        pos += clen;
+        span_start = pos;
+      } else {
+        pos += clen;
       }
-      if (p < n && ws_count > 1) {
-        p = last_ws_start;
-      }
-      chunks.push_back(text.substr(pos, p - pos));
-      pos = p;
+    }
+    if (span_start < n) {
+      PreTokenizeGpt2Segment(text.substr(span_start, n - span_start), chunks);
     }
     return chunks;
   }
@@ -403,32 +398,49 @@ std::vector<std::string_view> PreTokenizeBpe(std::string_view text, PreTokenizer
   return chunks;
 }
 
-PreTokenizerKind ResolvePreTokenizerKind(const GgufFile& gguf) {
+bool ResolvePreTokenizerKind(const GgufFile& gguf, PreTokenizerKind& out_kind) {
   if (const auto* v = gguf.FindMeta("tokenizer.ggml.pre")) {
-    if (const auto* s = v->AsString()) {
-      if (*s == "qwen2") {
-        return PreTokenizerKind::Qwen2;
-      }
-      if (*s == "llama3" || *s == "llama-bpe" || *s == "smaug-bpe" ||
-          *s == "deepseek-r1-qwen" || *s == "falcon3") {
-        return PreTokenizerKind::Llama3;
-      }
-      if (*s == "default" || *s == "gpt-2" || *s == "mpt" || *s == "starcoder") {
-        return PreTokenizerKind::Gpt2;
-      }
+    const auto* s = v->AsString();
+    if (s == nullptr) {
+      return false;
     }
+    if (*s == "qwen2" || *s == "deepseek-r1-qwen" || *s == "stablelm2") {
+      out_kind = PreTokenizerKind::Qwen2;
+      return true;
+    }
+    if (*s == "llama3" || *s == "llama-v3" || *s == "llama-bpe" || *s == "smaug-bpe" ||
+        *s == "falcon3" || *s == "dbrx" || *s == "lfm2") {
+      out_kind = PreTokenizerKind::Llama3;
+      return true;
+    }
+    if (*s == "smollm" || *s == "starcoder" || *s == "refact" || *s == "command-r" ||
+        *s == "codeshell") {
+      out_kind = PreTokenizerKind::SmolLM;
+      return true;
+    }
+    if (*s == "default" || *s == "gpt-2" || *s == "mpt" || *s == "olmo") {
+      out_kind = PreTokenizerKind::Gpt2;
+      return true;
+    }
+    // Present but unrecognized pre-tokenizer name: fail rather than silently guessing.
+    return false;
   }
+
+  // Architecture fallback only when tokenizer.ggml.pre is absent.
   if (const auto* v = gguf.FindMeta("general.architecture")) {
     if (const auto* arch = v->AsString()) {
       if (*arch == "qwen2" || *arch == "qwen3") {
-        return PreTokenizerKind::Qwen2;
+        out_kind = PreTokenizerKind::Qwen2;
+        return true;
       }
       if (*arch == "llama") {
-        return PreTokenizerKind::Llama3;
+        out_kind = PreTokenizerKind::Llama3;
+        return true;
       }
     }
   }
-  return PreTokenizerKind::Gpt2;
+  out_kind = PreTokenizerKind::Gpt2;
+  return true;
 }
 
 bool ParseHexByteToken(std::string_view tok, uint8_t& out_byte) noexcept {
@@ -450,7 +462,7 @@ bool ParseHexByteToken(std::string_view tok, uint8_t& out_byte) noexcept {
 
 }  // namespace
 
-void GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
+bool GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
   kind_ = TokenizerKind::GreedyFallback;
   pre_kind_ = PreTokenizerKind::Gpt2;
   vocab_.clear();
@@ -517,9 +529,12 @@ void GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
     }
   }
 
+  if (!ResolvePreTokenizerKind(gguf, pre_kind_)) {
+    return false;
+  }
+
   if (model_type == "gpt2" || (!bpe_ranks_.empty() && model_type != "llama")) {
     kind_ = TokenizerKind::ByteLevelBpe;
-    pre_kind_ = ResolvePreTokenizerKind(gguf);
   } else if (model_type == "llama" || !scores_.empty()) {
     kind_ = TokenizerKind::SentencePiece;
   } else {
@@ -568,6 +583,7 @@ void GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
               if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
               return a.second < b.second;
             });
+  return true;
 }
 
 bool GgufTokenizer::IsSpecialToken(int32_t token_id) const noexcept {

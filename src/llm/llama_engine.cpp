@@ -681,7 +681,9 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       }
       data->rope_neox = ArchitectureUsesNeoxRope(arch);
 
-      data->tokenizer.InitFromGguf(gguf);
+      if (!data->tokenizer.InitFromGguf(gguf)) {
+        return xpcom::Result::ErrNotImplemented;
+      }
       data->info.bos_token_id = data->tokenizer.BosId();
       data->info.eos_token_id = data->tokenizer.EosId();
       data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
