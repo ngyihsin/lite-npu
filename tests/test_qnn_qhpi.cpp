@@ -125,10 +125,12 @@ class MockCooperativeFallbackKernel final
         return xpcom::Result::ErrFailure;
       }
     }
-    if (hits_ != nullptr) {
-      uint32_t slice_idx = 0;
-      (void)ctx->GetSliceIndex(&slice_idx);
-      if (slice_idx == 0) hits_->fetch_add(1, std::memory_order_relaxed);
+    uint32_t s_idx = 0;
+    uint32_t n_slices = 1;
+    (void)ctx->GetSliceIndex(&s_idx);
+    (void)ctx->GetNumSlices(&n_slices);
+    if (hits_ != nullptr && s_idx == 0) {
+      hits_->fetch_add(1, std::memory_order_relaxed);
     }
 
     QhpiTensorView in{}, out{};
@@ -137,7 +139,9 @@ class MockCooperativeFallbackKernel final
     const auto* pi = static_cast<const float*>(in.data);
     auto* po = static_cast<float*>(out.data);
     const uint64_t n = out.ne[0] * out.ne[1];
-    for (uint64_t i = 0; i < n; ++i) {
+    uint64_t begin = 0, end = 0;
+    qhpi::ComputeSliceRange(n, s_idx, n_slices, 1u, begin, end);
+    for (uint64_t i = begin; i < end; ++i) {
       po[i] = pi[i] * 3.0f;
     }
     return xpcom::Result::Ok;

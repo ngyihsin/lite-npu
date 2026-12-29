@@ -121,8 +121,28 @@ TEST_CASE(DynamicHexagonPluginAndFusion) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
+namespace {
+
+void SetEnvVar(const char* name, const char* value) {
+#if defined(_WIN32)
+  _putenv_s(name, value);
+#else
+  ::setenv(name, value, 1);
+#endif
+}
+
+void UnsetEnvVar(const char* name) {
+#if defined(_WIN32)
+  _putenv_s(name, "");
+#else
+  ::unsetenv(name);
+#endif
+}
+
+}  // namespace
+
 TEST_CASE(HardwareFastRpcTransportViaMockCdspRpc) {
-  ::setenv("LITENPU_CDSPRPC_LIB", LITENPU_MOCK_CDSPRPC_PATH, 1);
+  SetEnvVar("LITENPU_CDSPRPC_LIB", LITENPU_MOCK_CDSPRPC_PATH);
   {
     auto rt = sdk::AcquireRuntime();
     ASSERT_TRUE(rt != nullptr);
@@ -164,7 +184,7 @@ TEST_CASE(HardwareFastRpcTransportViaMockCdspRpc) {
     }
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
-  ::unsetenv("LITENPU_CDSPRPC_LIB");
+  UnsetEnvVar("LITENPU_CDSPRPC_LIB");
 }
 
 int main() { return litenpu_test::RunAll("test_abi_and_hexagon"); }
