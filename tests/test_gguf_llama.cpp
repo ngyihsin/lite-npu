@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -22,7 +23,8 @@ TEST_CASE(GgufRoundtripAndPrefillVsStepKvCacheEquivalence) {
     EXPECT_TRUE(gguf_bytes.size() > 1024u);
 
     // Save to temp file to verify LoadFromFile as well as LoadFromMemory.
-    const std::string tmp_path = "/tmp/litenpu_test_tinyllama.gguf";
+    const std::string tmp_path =
+        (std::filesystem::temp_directory_path() / "litenpu_test_tinyllama.gguf").string();
     {
       std::ofstream ofs(tmp_path, std::ios::binary);
       ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()),

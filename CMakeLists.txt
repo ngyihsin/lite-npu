@@ -15,6 +15,13 @@ option(LITENPU_BUILD_TESTS "Build lite-npu unit and integration tests" ${PROJECT
 option(LITENPU_BUILD_EXAMPLES "Build lite-npu CLI example" ${PROJECT_IS_TOP_LEVEL})
 option(LITENPU_BUILD_HEXAGON_SKEL "Build Hexagon DSP skeleton (requires HEXAGON_SDK_ROOT)" OFF)
 
+# On Windows, place all DLLs (including fetched xpcom.dll) and executables in one directory
+# so test binaries and the CLI find their shared dependencies without PATH tweaks.
+if(WIN32 AND PROJECT_IS_TOP_LEVEL)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
+
 # Ensure lite-com builds as a shared library so liblitenpu.so and dynamic plugins
 # share one unified COM runtime.
 set(XPCOM_BUILD_SHARED ON CACHE BOOL "Build lite-com shared library" FORCE)
@@ -275,10 +282,11 @@ if(LITENPU_BUILD_TESTS)
       target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
   endfunction()
 
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
-  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp)
+  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp src/core/quant.cpp)
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp src/core/quant.cpp)
 endif()

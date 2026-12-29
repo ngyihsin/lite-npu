@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux / ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC Debug
+            cxx: g++
+            build_type: Debug
+          - name: GCC Release
+            cxx: g++
+            build_type: Release
+            test_install: true
+          - name: GCC static library
+            cxx: g++
+            build_type: Release
+            cmake_args: -DLITENPU_BUILD_SHARED=OFF
+          - name: Clang Release
+            cxx: clang++
+            build_type: Release
+          - name: ASan + UBSan
+            cxx: g++
+            build_type: Debug
+            cxx_flags: -fsanitize=address,undefined -fno-sanitize-recover=all
+          - name: TSan
+            cxx: g++
+            build_type: Debug
+            cxx_flags: -fsanitize=thread
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          "-DCMAKE_CXX_FLAGS=${{ matrix.cxx_flags }}"
+          ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Run CLI demos
+        run: |
+          ./build/litenpu_cli --demo --backend hexagon
+          ./build/litenpu_cli --demo --backend cpu
+          ./build/litenpu_cli --qnn-demo
+      - name: Test install
+        if: matrix.test_install
+        run: cmake --install build --prefix build/install
+
+  windows:
+    name: Windows / ${{ matrix.name }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MSVC Debug
+            build_type: Debug
+          - name: MSVC Release
+            build_type: Release
+          - name: MSVC static library
+            build_type: Release
+            cmake_args: -DLITENPU_BUILD_SHARED=OFF
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -S . -B build -A x64 ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure --no-tests=error
+      - name: Run CLI demos
+        run: |
+          ./build/bin/${{ matrix.build_type }}/litenpu_cli.exe --demo --backend hexagon
+          ./build/bin/${{ matrix.build_type }}/litenpu_cli.exe --demo --backend cpu
+          ./build/bin/${{ matrix.build_type }}/litenpu_cli.exe --qnn-demo
