@@ -9,6 +9,11 @@ Checks:
    KV-cache logit parity (< 1e-3), with zero NaN/Inf logits (verified inside test_real_gguf).
 3. Greedy generation parity against `llama-completion`: requires an exact output text match by
    default, with an opt-in `--min-prefix-tokens` tolerance comparing re-tokenized output tokens.
+
+With `--reference-f32-dir`, the reference for step 3 is the same model with its weights expanded to
+F32. For quantized weights llama.cpp also rounds activations to 8 bits, which lite-npu does not do, so
+the two can pick different tokens when the top candidates are close. With F32 weights llama.cpp does
+no such rounding, which makes it the more exact reference of the two.
 """
 
 import argparse
@@ -66,6 +71,11 @@ def parse_llama_tokenize_ids(stdout: str) -> list[int]:
     raise RuntimeError(f"Could not parse token ID list from llama-tokenize output:\n{stdout}")
 
 
+def abbreviate(value: object, limit: int = 160) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else f"{text[:limit]}..."
+
+
 def llama_tokenize_prompt(
     llama_tokenize: Path,
     model: str,
@@ -92,7 +102,15 @@ def main() -> int:
     parser.add_argument("--litenpu-runner", required=True, help="Path to test_real_gguf binary")
     parser.add_argument("--llama-dir", required=True, help="Directory containing llama-tokenize and llama-completion")
     parser.add_argument("--model", required=True, help="Path to .gguf model file")
-    parser.add_argument("--prompt", required=True, help="Raw prompt string")
+    prompt_group = parser.add_mutually_exclusive_group(required=True)
+    prompt_group.add_argument("--prompt", help="Raw prompt string")
+    prompt_group.add_argument("--prompt-file", type=Path, help="UTF-8 file holding the raw prompt")
+    parser.add_argument(
+        "--min-prompt-tokens",
+        type=int,
+        default=1,
+        help="Fail if the prompt is shorter than this, so a long-context check cannot silently become a short one",
+    )
     parser.add_argument("--tokens", type=int, default=8, help="Number of greedy tokens to generate")
     parser.add_argument(
         "--min-prefix-tokens",
@@ -100,9 +118,16 @@ def main() -> int:
         default=None,
         help="Opt-in tolerance: minimum leading re-tokenized tokens that must match llama.cpp (default: require exact match)",
     )
+    parser.add_argument(
+        "--reference-f32-dir",
+        type=Path,
+        help="Compare greedy output with the model expanded to F32, written to (or reused from) this directory",
+    )
     parser.add_argument("--no-parity", action="store_true", help="Skip Hexagon vs CPU / step parity inside runner")
     parser.add_argument("--skip-tokenizer-stress", action="store_true", help="Skip the harder tokenizer stress prompts")
     args = parser.parse_args()
+    if args.prompt_file is not None:
+        args.prompt = args.prompt_file.read_bytes().decode("utf-8")
 
     llama_dir = Path(args.llama_dir).resolve()
     llama_tokenize = llama_dir / "llama-tokenize"
@@ -115,7 +140,7 @@ def main() -> int:
     env["LD_LIBRARY_PATH"] = f"{llama_dir}:{ld_path}" if ld_path else str(llama_dir)
 
     print(f"=== Real GGUF E2E: {Path(args.model).name} ===")
-    print(f"Prompt: {args.prompt!r} (tokens={args.tokens})")
+    print(f"Prompt: {abbreviate(args.prompt)} (tokens={args.tokens})")
 
     # 1. Run lite-npu E2E runner (loads via mmap on Hexagon & CPU, verifies parity, generates greedy tokens).
     runner_cmd = [
@@ -135,9 +160,12 @@ def main() -> int:
         f"weight={litenpu['dominant_weight_type']}, layers={litenpu['n_layers']}, "
         f"embd={litenpu['n_embd']}, add_bos={litenpu['add_bos_token']})"
     )
+    parity = "skipped" if args.no_parity else (
+        f"max_hex_cpu_diff={litenpu['max_hex_cpu_diff']:.6g}, "
+        f"max_prefill_step_diff={litenpu['max_prefill_step_diff']:.6g}"
+    )
     print(
-        f"  lite-npu parity: max_hex_cpu_diff={litenpu['max_hex_cpu_diff']:.6g}, "
-        f"max_prefill_step_diff={litenpu['max_prefill_step_diff']:.6g}, "
+        f"  lite-npu parity: {parity}, "
         f"prefill={litenpu['prefill_ms']:.1f}ms, decode={litenpu['decode_ms']:.1f}ms"
     )
 
@@ -145,14 +173,17 @@ def main() -> int:
     llama_prompt_ids = llama_tokenize_prompt(llama_tokenize, args.model, args.prompt, env)
     litenpu_prompt_ids = litenpu["prompt_tokens"]
 
-    print(f"  prompt tokens (lite-npu):  {litenpu_prompt_ids}")
-    print(f"  prompt tokens (llama.cpp): {llama_prompt_ids}")
+    print(f"  prompt tokens (lite-npu):  {len(litenpu_prompt_ids)} {abbreviate(litenpu_prompt_ids)}")
+    print(f"  prompt tokens (llama.cpp): {len(llama_prompt_ids)} {abbreviate(llama_prompt_ids)}")
     if litenpu_prompt_ids != llama_prompt_ids:
         raise AssertionError(
             f"Prompt tokenization mismatch!\n"
             f"  lite-npu:  {litenpu_prompt_ids}\n"
             f"  llama.cpp: {llama_prompt_ids}"
         )
+
+    if len(llama_prompt_ids) < args.min_prompt_tokens:
+        raise AssertionError(f"Prompt has {len(llama_prompt_ids)} tokens, expected at least {args.min_prompt_tokens}")
 
     # 2b. Verify harder tokenizer stress suite (fast single-load tokenize-only mode).
     if not args.skip_tokenizer_stress:
@@ -192,16 +223,27 @@ def main() -> int:
             f"hard prompts matched llama-tokenize 100%)"
         )
 
+    reference_model = args.model
+    if args.reference_f32_dir is not None:
+        args.reference_f32_dir.mkdir(parents=True, exist_ok=True)
+        f32_path = args.reference_f32_dir / f"{Path(args.model).stem}-f32.gguf"
+        if not f32_path.is_file():
+            partial = f32_path.with_suffix(".part")
+            run_cmd([str(llama_dir / "llama-quantize"), "--allow-requantize", args.model, str(partial), "F32"], env=env)
+            partial.rename(f32_path)
+        reference_model = str(f32_path)
+        print(f"  greedy reference: llama.cpp on {f32_path.name}")
+
     # 3. Run greedy completion with llama-completion.
     # Note: do NOT pass --log-disable to llama-completion, because in b13800+ completion text is emitted
     # via the logger to stdout while diagnostics go to stderr.
     llama_raw = run_cmd(
         [
             str(llama_completion),
-            "-m", args.model,
+            "-m", reference_model,
             "-p", args.prompt,
             "-n", str(args.tokens),
-            "-c", "128",
+            "-c", str(max(128, len(llama_prompt_ids) + args.tokens + 16)),
             "--temp", "0",
             "--top-k", "1",
             "--repeat-penalty", "1.0",
