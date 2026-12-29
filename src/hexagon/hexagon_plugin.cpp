@@ -973,6 +973,7 @@ class HexagonBackendImpl final
     } else {
       session->vtcm_size_bytes = session->simulator.VtcmSizeBytes();
     }
+    session->simulator.SetNumThreads(config.hvx_threads);
     session->hvx_count = (config.hvx_threads > 0) ? config.hvx_threads : session->simulator.HvxCount();
     session->hmx_count = config.enable_hmx ? session->simulator.HmxCount() : 0u;
 

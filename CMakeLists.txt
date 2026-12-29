@@ -59,9 +59,33 @@ else()
   set(_litenpu_lib_type STATIC)
 endif()
 
-add_library(litenpu ${_litenpu_lib_type}
+set(LITENPU_QUANT_SOURCES
   src/core/quant.cpp
+)
+set(LITENPU_KERNEL_SOURCES
   src/core/cpu_kernels.cpp
+  src/core/thread_pool.cpp
+)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  list(APPEND LITENPU_QUANT_SOURCES src/core/quant_simd_avx2.cpp)
+  set_source_files_properties(src/core/quant.cpp PROPERTIES
+    COMPILE_DEFINITIONS "LITENPU_HAS_AVX2_DISPATCH=1"
+  )
+  if(MSVC)
+    set_source_files_properties(src/core/quant_simd_avx2.cpp PROPERTIES
+      COMPILE_OPTIONS "/arch:AVX2"
+    )
+  else()
+    set_source_files_properties(src/core/quant_simd_avx2.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx2;-mfma;-mf16c"
+    )
+  endif()
+endif()
+
+add_library(litenpu ${_litenpu_lib_type}
+  ${LITENPU_QUANT_SOURCES}
+  ${LITENPU_KERNEL_SOURCES}
   src/core/cpu_backend.cpp
   src/core/runtime.cpp
   src/qnn/qnn_engine.cpp
@@ -119,8 +143,8 @@ add_library(litenpu_hexagon_plugin MODULE
   src/hexagon/htp_simulator.cpp
   src/hexagon/hexagon_plugin.cpp
   src/qnn/qnn_engine.cpp
-  src/core/quant.cpp
-  src/core/cpu_kernels.cpp
+  ${LITENPU_QUANT_SOURCES}
+  ${LITENPU_KERNEL_SOURCES}
 )
 
 target_compile_features(litenpu_hexagon_plugin PRIVATE cxx_std_17)
@@ -149,7 +173,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(litenpu_sample_qhpi_pkg MODULE
   examples/qhpi_custom_op/sample_qhpi_package.cpp
-  src/core/quant.cpp
+  ${LITENPU_QUANT_SOURCES}
 )
 target_compile_features(litenpu_sample_qhpi_pkg PRIVATE cxx_std_17)
 set_target_properties(litenpu_sample_qhpi_pkg PROPERTIES
@@ -226,7 +250,7 @@ install(FILES
 if(LITENPU_BUILD_EXAMPLES)
   add_executable(litenpu_cli
     examples/llama_npu_cli.cpp
-    src/core/quant.cpp
+    ${LITENPU_QUANT_SOURCES}
   )
   target_include_directories(litenpu_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(litenpu_cli PRIVATE litenpu::litenpu)
@@ -252,8 +276,8 @@ if(LITENPU_BUILD_TESTS)
   add_library(mock_cdsprpc SHARED
     tests/mock_cdsprpc.cpp
     src/hexagon/htp_simulator.cpp
-    src/core/quant.cpp
-    src/core/cpu_kernels.cpp
+    ${LITENPU_QUANT_SOURCES}
+    ${LITENPU_KERNEL_SOURCES}
   )
   target_compile_features(mock_cdsprpc PRIVATE cxx_std_17)
   target_include_directories(mock_cdsprpc PRIVATE
@@ -287,9 +311,9 @@ if(LITENPU_BUILD_TESTS)
   endfunction()
 
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
-  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp src/core/quant.cpp)
+  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} src/core/thread_pool.cpp)
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
-  litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp src/core/quant.cpp)
+  litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   # Opt-in real-model GGUF end-to-end runner (invoked by scripts/verify_real_gguf.py in CI).
   add_executable(test_real_gguf tests/test_real_gguf.cpp)

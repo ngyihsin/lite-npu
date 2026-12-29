@@ -44,12 +44,17 @@ struct KernelTensorView {
 int32_t PackFloatParam(float v) noexcept;
 float UnpackFloatParam(int32_t bits) noexcept;
 
+class ThreadPool;
+
 // Executes a single HtpOpDesc over resolved source/destination KernelTensorViews.
+// When pool != nullptr, compute-heavy ops (MulMat, FlashAttention, RmsNorm, SwiGlu, Binary)
+// are parallelized across worker threads.
 // Returns HtpStatus::HTP_STATUS_OK on success.
 HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                        const KernelTensorView* srcs,
                        uint32_t n_srcs,
                        const KernelTensorView* dsts,
-                       uint32_t n_dsts) noexcept;
+                       uint32_t n_dsts,
+                       ThreadPool* pool = nullptr) noexcept;
 
 }  // namespace litenpu::core

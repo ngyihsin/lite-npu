@@ -1,7 +1,10 @@
+#include <atomic>
 #include <cmath>
+#include <thread>
 #include <vector>
 
 #include "core/quant.hpp"
+#include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
 #include "test_harness.hpp"
 
@@ -444,6 +447,193 @@ TEST_CASE(RoPEWithFreqFactors) {
       EXPECT_NEAR(y_neox[2], x[0] * s0 + x[2] * c0, 1e-5);
       EXPECT_NEAR(y_neox[1], x[1] * c1 - x[3] * s1, 1e-5);
       EXPECT_NEAR(y_neox[3], x[1] * s1 + x[3] * c1, 1e-5);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(SimdVsScalarDotParity) {
+  const DataType kTypes[] = {
+      DataType::F32, DataType::F16, DataType::BF16,
+      DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0, DataType::Q5_1,
+      DataType::Q4_K, DataType::Q5_K, DataType::Q6_K,
+  };
+  const size_t kLengths[] = {17, 32, 37, 131, 256, 300, 512, 576};
+
+  for (DataType dt : kTypes) {
+    for (size_t k : kLengths) {
+      std::vector<float> w_f32(k);
+      std::vector<float> x_f32(k);
+      for (size_t i = 0; i < k; ++i) {
+        w_f32[i] = std::sin(static_cast<float>(i) * 0.173f + static_cast<float>(dt) * 0.31f) * 1.7f - 0.25f;
+        x_f32[i] = std::cos(static_cast<float>(i) * 0.119f - 0.4f) * 1.3f + 0.15f;
+      }
+      const size_t row_bytes = static_cast<size_t>(ComputeRowBytes(dt, k));
+      std::vector<uint8_t> w_q(row_bytes, 0);
+      ASSERT_TRUE(core::QuantizeRowFromF32(dt, w_f32.data(), w_q.data(), k));
+
+      const float ref = core::VecDotToF32Scalar(dt, w_q.data(), x_f32.data(), k);
+      const float got = core::VecDotToF32(dt, w_q.data(), x_f32.data(), k);
+      const float tol = std::max(1e-4f, std::fabs(ref) * 1e-5f);
+      EXPECT_NEAR(got, ref, tol);
+    }
+  }
+}
+
+TEST_CASE(ThreadPoolParallelAndReentrant) {
+  core::ThreadPool pool(4);
+  EXPECT_EQ(pool.NumThreads(), 4u);
+
+  constexpr size_t N = 2000;
+  std::vector<std::atomic<int>> hits(N);
+  for (size_t i = 0; i < N; ++i) hits[i].store(0, std::memory_order_relaxed);
+
+  pool.ParallelFor(N, 16, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) {
+      hits[i].fetch_add(1, std::memory_order_relaxed);
+    }
+    // Nested re-entrant call from worker must run inline without deadlocking.
+    int inner_sum = 0;
+    pool.ParallelFor(32, 4, [&](size_t ib, size_t ie) {
+      for (size_t j = ib; j < ie; ++j) inner_sum += 1;
+    });
+    EXPECT_EQ(inner_sum, 32);
+  });
+  for (size_t i = 0; i < N; ++i) {
+    EXPECT_EQ(hits[i].load(std::memory_order_relaxed), 1);
+  }
+
+  // Concurrent callers sharing one ThreadPool (TSan stress check).
+  std::vector<std::thread> callers;
+  for (int c = 0; c < 4; ++c) {
+    callers.emplace_back([&, c]() {
+      std::vector<int> out(512, 0);
+      for (int iter = 0; iter < 10; ++iter) {
+        pool.ParallelFor(out.size(), 16, [&](size_t b, size_t e) {
+          for (size_t i = b; i < e; ++i) out[i] = static_cast<int>(i) + c + iter;
+        });
+        for (size_t i = 0; i < out.size(); ++i) {
+          EXPECT_EQ(out[i], static_cast<int>(i) + c + iter);
+        }
+      }
+    });
+  }
+  for (auto& t : callers) t.join();
+
+  // Dynamic thread count update.
+  pool.SetNumThreads(2);
+  EXPECT_EQ(pool.NumThreads(), 2u);
+  int sum = 0;
+  std::atomic<int> asum{0};
+  pool.ParallelFor(100, 8, [&](size_t b, size_t e) {
+    int local = 0;
+    for (size_t i = b; i < e; ++i) local += static_cast<int>(i);
+    asum.fetch_add(local, std::memory_order_relaxed);
+  });
+  sum = asum.load(std::memory_order_relaxed);
+  EXPECT_EQ(sum, 4950);
+}
+
+TEST_CASE(MultiThreadVsSingleThreadBackendParity) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_TRUE(xpcom::Succeeded(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH)));
+
+    const BackendKind backends[] = {BackendKind::Cpu, BackendKind::HexagonHtp};
+    const DataType quant_types[] = {DataType::Q4_0, DataType::Q5_0, DataType::Q4_K, DataType::Q6_K};
+    constexpr uint32_t K = 512;
+    constexpr uint32_t N = 384;
+    constexpr uint32_t M_cases[] = {1, 11};
+
+    for (BackendKind kind : backends) {
+      DeviceConfig cfg1{};
+      cfg1.transport = HexagonTransportMode::Simulator;
+      cfg1.hvx_threads = 1;
+      auto dev1 = sdk::CreateDevice(rt.Get(), kind, cfg1);
+      ASSERT_TRUE(dev1 != nullptr);
+
+      DeviceConfig cfg4{};
+      cfg4.transport = HexagonTransportMode::Simulator;
+      cfg4.hvx_threads = 4;
+      auto dev4 = sdk::CreateDevice(rt.Get(), kind, cfg4);
+      ASSERT_TRUE(dev4 != nullptr);
+
+      for (DataType dt : quant_types) {
+        const size_t rb = static_cast<size_t>(ComputeRowBytes(dt, K));
+        std::vector<uint8_t> w_q(rb * N, 0);
+        std::vector<float> row_f32(K);
+        for (uint32_t n = 0; n < N; ++n) {
+          for (uint32_t k = 0; k < K; ++k) {
+            row_f32[k] = std::sin(static_cast<float>(n * 7 + k) * 0.037f) * 0.6f;
+          }
+          ASSERT_TRUE(core::QuantizeRowFromF32(dt, row_f32.data(), w_q.data() + n * rb, K));
+        }
+
+        for (uint32_t M : M_cases) {
+          std::vector<float> x(static_cast<size_t>(K) * M);
+          for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = std::cos(static_cast<float>(i) * 0.051f) * 0.9f;
+          }
+
+          auto run_mm = [&](INpuDevice* dev) -> std::vector<float> {
+            xpcom::ComPtr<IComputeGraph> g;
+            EXPECT_TRUE(xpcom::Succeeded(dev->CreateGraph(g.Put())));
+            xpcom::ComPtr<ITensor> tw, tx, ty;
+            EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make2D(dt, K, N), tw.Put())));
+            EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, K, M), tx.Put())));
+            EXPECT_TRUE(xpcom::Succeeded(tw->WriteData(xpcom::ByteSlice(w_q.data(), w_q.size()))));
+            EXPECT_TRUE(xpcom::Succeeded(tx->WriteData(AsBytes(x))));
+            EXPECT_TRUE(xpcom::Succeeded(g->MulMat(tw.Get(), tx.Get(), ty.Put())));
+            EXPECT_TRUE(xpcom::Succeeded(g->Compute()));
+            std::vector<float> out(static_cast<size_t>(N) * M, 0.0f);
+            EXPECT_TRUE(xpcom::Succeeded(ty->ReadData(AsMutBytes(out))));
+            return out;
+          };
+
+          const std::vector<float> y1 = run_mm(dev1.Get());
+          const std::vector<float> y4 = run_mm(dev4.Get());
+          ASSERT_EQ(y1.size(), y4.size());
+          for (size_t i = 0; i < y1.size(); ++i) {
+            EXPECT_NEAR(y4[i], y1[i], 1e-5);
+          }
+        }
+      }
+
+      // FlashAttention parallel vs single-thread parity (GQA 8:2, kv_len=64, n_tok=6).
+      constexpr uint32_t HD = 64, NH = 8, NKV = 2, KV = 64, NT = 6;
+      std::vector<float> q(HD * NH * NT), kc(HD * NKV * KV), vc(HD * NKV * KV);
+      for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin(static_cast<float>(i) * 0.07f);
+      for (size_t i = 0; i < kc.size(); ++i) kc[i] = std::cos(static_cast<float>(i) * 0.05f);
+      for (size_t i = 0; i < vc.size(); ++i) vc[i] = std::sin(static_cast<float>(i) * 0.03f + 0.5f);
+
+      auto run_fa = [&](INpuDevice* dev) -> std::vector<float> {
+        xpcom::ComPtr<IComputeGraph> g;
+        EXPECT_TRUE(xpcom::Succeeded(dev->CreateGraph(g.Put())));
+        xpcom::ComPtr<ITensor> tq, tk, tv, to;
+        EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, HD, NH, NT), tq.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, HD, NKV, KV), tk.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, HD, NKV, KV), tv.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(tq->WriteData(AsBytes(q))));
+        EXPECT_TRUE(xpcom::Succeeded(tk->WriteData(AsBytes(kc))));
+        EXPECT_TRUE(xpcom::Succeeded(tv->WriteData(AsBytes(vc))));
+        FlashAttnParams fp{};
+        fp.start_pos = 40;
+        fp.kv_len = KV;
+        fp.scale = 1.0f / std::sqrt(static_cast<float>(HD));
+        fp.causal = true;
+        EXPECT_TRUE(xpcom::Succeeded(g->FlashAttention(tq.Get(), tk.Get(), tv.Get(), fp, to.Put())));
+        EXPECT_TRUE(xpcom::Succeeded(g->Compute()));
+        std::vector<float> out(q.size(), 0.0f);
+        EXPECT_TRUE(xpcom::Succeeded(to->ReadData(AsMutBytes(out))));
+        return out;
+      };
+
+      const std::vector<float> fa1 = run_fa(dev1.Get());
+      const std::vector<float> fa4 = run_fa(dev4.Get());
+      for (size_t i = 0; i < fa1.size(); ++i) {
+        EXPECT_NEAR(fa4[i], fa1[i], 1e-5);
+      }
     }
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);

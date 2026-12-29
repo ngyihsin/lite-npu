@@ -2,8 +2,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "core/quant_simd_neon.hpp"
+#endif
 
 namespace litenpu::core {
 
@@ -763,10 +776,10 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
   return false;
 }
 
-float VecDotToF32(DataType weight_type,
-                  const void* weight_row,
-                  const float* act_row,
-                  size_t k_elems) noexcept {
+float VecDotToF32Scalar(DataType weight_type,
+                        const void* weight_row,
+                        const float* act_row,
+                        size_t k_elems) noexcept {
   double acc = 0.0;
   switch (weight_type) {
     case DataType::F32: {
@@ -1066,6 +1079,126 @@ float VecDotToF32(DataType weight_type,
       return 0.0f;
   }
   return 0.0f;
+}
+
+namespace {
+
+bool IsSimdDisabledByEnv() noexcept {
+#if defined(_MSC_VER)
+  char* env = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&env, &len, "LITENPU_DISABLE_SIMD") == 0 && env != nullptr) {
+    const bool disabled = (env[0] == '1');
+    std::free(env);
+    return disabled;
+  }
+  return false;
+#else
+  const char* env = std::getenv("LITENPU_DISABLE_SIMD");
+  return env != nullptr && env[0] == '1';
+#endif
+}
+
+enum class SimdKind : uint8_t {
+  Scalar = 0,
+  Avx2FmaF16c = 1,
+  Arm64Neon = 2,
+};
+
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+bool DetectAvx2FmaF16c() noexcept {
+  uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+  int regs[4] = {0, 0, 0, 0};
+  __cpuid(regs, 0);
+  if (regs[0] < 7) return false;
+  __cpuid(regs, 1);
+  eax = static_cast<uint32_t>(regs[0]);
+  ebx = static_cast<uint32_t>(regs[1]);
+  ecx = static_cast<uint32_t>(regs[2]);
+  edx = static_cast<uint32_t>(regs[3]);
+#else
+  const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
+  if (max_leaf < 7u) return false;
+  if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0) return false;
+#endif
+  (void)eax;
+  (void)ebx;
+  (void)edx;
+  // Require FMA (bit 12), OSXSAVE (bit 27), AVX (bit 28), F16C (bit 29).
+  constexpr uint32_t kNeedEcx = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29);
+  if ((ecx & kNeedEcx) != kNeedEcx) return false;
+
+  // Verify OS saves XMM (bit 1) and YMM (bit 2) state via XGETBV(0).
+#if defined(_MSC_VER)
+  const uint64_t xcr0 = _xgetbv(0);
+#else
+  uint32_t xlo = 0, xhi = 0;
+  __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xlo), "=d"(xhi) : "c"(0));
+  const uint64_t xcr0 = (static_cast<uint64_t>(xhi) << 32) | xlo;
+#endif
+  if ((xcr0 & 0x6u) != 0x6u) return false;
+
+#if defined(_MSC_VER)
+  __cpuidex(regs, 7, 0);
+  ebx = static_cast<uint32_t>(regs[1]);
+#else
+  if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) == 0) return false;
+#endif
+  // Require AVX2 (bit 5 of EBX in leaf 7 subleaf 0).
+  return (ebx & (1u << 5)) != 0u;
+}
+#endif
+
+SimdKind DetectSimdKind() noexcept {
+  if (IsSimdDisabledByEnv()) {
+    return SimdKind::Scalar;
+  }
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+  if (DetectAvx2FmaF16c()) {
+    return SimdKind::Avx2FmaF16c;
+  }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return SimdKind::Arm64Neon;
+#endif
+  return SimdKind::Scalar;
+}
+
+SimdKind ActiveSimdKind() noexcept {
+  static const SimdKind kActive = DetectSimdKind();
+  return kActive;
+}
+
+}  // namespace
+
+const char* ActiveSimdBackendName() noexcept {
+  switch (ActiveSimdKind()) {
+    case SimdKind::Avx2FmaF16c:
+      return "AVX2+FMA+F16C";
+    case SimdKind::Arm64Neon:
+      return "ARM64 NEON";
+    case SimdKind::Scalar:
+      return "Scalar";
+  }
+  return "Scalar";
+}
+
+float VecDotToF32(DataType weight_type,
+                  const void* weight_row,
+                  const float* act_row,
+                  size_t k_elems) noexcept {
+  switch (ActiveSimdKind()) {
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+    case SimdKind::Avx2FmaF16c:
+      return VecDotToF32Avx2(weight_type, weight_row, act_row, k_elems);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case SimdKind::Arm64Neon:
+      return detail::VecDotToF32Neon(weight_type, weight_row, act_row, k_elems);
+#endif
+    default:
+      return VecDotToF32Scalar(weight_type, weight_row, act_row, k_elems);
+  }
 }
 
 }  // namespace litenpu::core

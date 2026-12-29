@@ -5,6 +5,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "core/thread_pool.hpp"
 #include "litenpu/abi_types.hpp"
 #include "litenpu/htp_protocol.h"
 
@@ -24,6 +25,9 @@ class HtpSimulator {
   uint32_t HvxCount() const noexcept { return hvx_count_; }
   uint32_t HmxCount() const noexcept { return hmx_count_; }
   uint64_t VtcmSizeBytes() const noexcept { return vtcm_size_bytes_; }
+
+  void SetNumThreads(uint32_t num_threads) { pool_.SetNumThreads(num_threads); }
+  uint32_t NumThreads() const noexcept { return pool_.NumThreads(); }
 
   void* AllocRpcMem(size_t size, int32_t* out_fd);
   void FreeRpcMem(void* ptr);
@@ -56,6 +60,8 @@ class HtpSimulator {
   uint32_t hvx_count_ = 8u;
   uint32_t hmx_count_ = 1u;
   uint64_t vtcm_size_bytes_ = 8ull * 1024ull * 1024ull;
+
+  core::ThreadPool pool_;
 
   mutable std::mutex mutex_;
   int32_t next_fd_ = 1000;
