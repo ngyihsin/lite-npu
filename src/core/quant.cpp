@@ -162,6 +162,227 @@ void QuantizeF32ToQ4_0(const float* src, BlockQ4_0* dst, size_t n_elems) noexcep
   }
 }
 
+namespace {
+
+inline void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+  if (j < 4) {
+    d = static_cast<uint8_t>(q[j] & 63u);
+    m = static_cast<uint8_t>(q[j + 4] & 63u);
+  } else {
+    d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+    m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+  }
+}
+
+inline void PackScaleMinK4(const uint8_t sc[8], const uint8_t mn[8], uint8_t out[12]) noexcept {
+  for (int j = 0; j < 4; ++j) {
+    out[j] = static_cast<uint8_t>((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
+    out[j + 4] = static_cast<uint8_t>((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
+    out[j + 8] = static_cast<uint8_t>((sc[j + 4] & 0x0Fu) | ((mn[j + 4] & 0x0Fu) << 4));
+  }
+}
+
+}  // namespace
+
+void QuantizeF32ToQ4_K(const float* src, BlockQ4_K* dst, size_t n_elems) noexcept {
+  const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    BlockQ4_K& blk = dst[b];
+    std::memset(&blk, 0, sizeof(blk));
+    const size_t base = b * kQuantKBlockSize;
+
+    float sub_scales[8] = {};
+    float sub_mins[8] = {};
+    float max_scale = 0.0f;
+    float max_min = 0.0f;
+
+    for (int j = 0; j < 8; ++j) {
+      float vmin = 0.0f;
+      float vmax = 0.0f;
+      for (int l = 0; l < 32; ++l) {
+        const size_t idx = base + static_cast<size_t>(j * 32 + l);
+        const float v = (idx < n_elems) ? src[idx] : 0.0f;
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+      }
+      sub_scales[j] = (vmax - vmin) / 15.0f;
+      sub_mins[j] = -vmin;
+      if (sub_scales[j] > max_scale) max_scale = sub_scales[j];
+      if (sub_mins[j] > max_min) max_min = sub_mins[j];
+    }
+
+    const float d = max_scale / 63.0f;
+    const float dmin = max_min / 63.0f;
+    blk.d = Fp32ToFp16(d);
+    blk.dmin = Fp32ToFp16(dmin);
+    const float d_eff = Fp16ToFp32(blk.d);
+    const float dmin_eff = Fp16ToFp32(blk.dmin);
+
+    uint8_t sc[8] = {};
+    uint8_t mn[8] = {};
+    for (int j = 0; j < 8; ++j) {
+      const int32_t qs = (d_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_scales[j] / d_eff)) : 0;
+      const int32_t qm = (dmin_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_mins[j] / dmin_eff)) : 0;
+      sc[j] = static_cast<uint8_t>(std::clamp(qs, 0, 63));
+      mn[j] = static_cast<uint8_t>(std::clamp(qm, 0, 63));
+    }
+    PackScaleMinK4(sc, mn, blk.scales);
+
+    for (int chunk = 0; chunk < 4; ++chunk) {
+      const int is0 = chunk * 2;
+      const int is1 = chunk * 2 + 1;
+      const float d1 = d_eff * static_cast<float>(sc[is0]);
+      const float m1 = dmin_eff * static_cast<float>(mn[is0]);
+      const float d2 = d_eff * static_cast<float>(sc[is1]);
+      const float m2 = dmin_eff * static_cast<float>(mn[is1]);
+      const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+      const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+
+      for (int l = 0; l < 32; ++l) {
+        const size_t idx0 = base + static_cast<size_t>(chunk * 64 + l);
+        const size_t idx1 = base + static_cast<size_t>(chunk * 64 + 32 + l);
+        const float v0 = (idx0 < n_elems) ? src[idx0] : 0.0f;
+        const float v1 = (idx1 < n_elems) ? src[idx1] : 0.0f;
+        const int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint((v0 + m1) * id1)), 0, 15);
+        const int32_t q1 = std::clamp(static_cast<int32_t>(std::lrint((v1 + m2) * id2)), 0, 15);
+        blk.qs[chunk * 32 + l] = static_cast<uint8_t>(q0 | (q1 << 4));
+      }
+    }
+  }
+}
+
+void QuantizeF32ToQ5_K(const float* src, BlockQ5_K* dst, size_t n_elems) noexcept {
+  const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    BlockQ5_K& blk = dst[b];
+    std::memset(&blk, 0, sizeof(blk));
+    const size_t base = b * kQuantKBlockSize;
+
+    float sub_scales[8] = {};
+    float sub_mins[8] = {};
+    float max_scale = 0.0f;
+    float max_min = 0.0f;
+
+    for (int j = 0; j < 8; ++j) {
+      float vmin = 0.0f;
+      float vmax = 0.0f;
+      for (int l = 0; l < 32; ++l) {
+        const size_t idx = base + static_cast<size_t>(j * 32 + l);
+        const float v = (idx < n_elems) ? src[idx] : 0.0f;
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+      }
+      sub_scales[j] = (vmax - vmin) / 31.0f;
+      sub_mins[j] = -vmin;
+      if (sub_scales[j] > max_scale) max_scale = sub_scales[j];
+      if (sub_mins[j] > max_min) max_min = sub_mins[j];
+    }
+
+    const float d = max_scale / 63.0f;
+    const float dmin = max_min / 63.0f;
+    blk.d = Fp32ToFp16(d);
+    blk.dmin = Fp32ToFp16(dmin);
+    const float d_eff = Fp16ToFp32(blk.d);
+    const float dmin_eff = Fp16ToFp32(blk.dmin);
+
+    uint8_t sc[8] = {};
+    uint8_t mn[8] = {};
+    for (int j = 0; j < 8; ++j) {
+      const int32_t qs = (d_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_scales[j] / d_eff)) : 0;
+      const int32_t qm = (dmin_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_mins[j] / dmin_eff)) : 0;
+      sc[j] = static_cast<uint8_t>(std::clamp(qs, 0, 63));
+      mn[j] = static_cast<uint8_t>(std::clamp(qm, 0, 63));
+    }
+    PackScaleMinK4(sc, mn, blk.scales);
+
+    uint8_t u1 = 1u;
+    uint8_t u2 = 2u;
+    for (int chunk = 0; chunk < 4; ++chunk) {
+      const int is0 = chunk * 2;
+      const int is1 = chunk * 2 + 1;
+      const float d1 = d_eff * static_cast<float>(sc[is0]);
+      const float m1 = dmin_eff * static_cast<float>(mn[is0]);
+      const float d2 = d_eff * static_cast<float>(sc[is1]);
+      const float m2 = dmin_eff * static_cast<float>(mn[is1]);
+      const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+      const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+
+      for (int l = 0; l < 32; ++l) {
+        const size_t idx0 = base + static_cast<size_t>(chunk * 64 + l);
+        const size_t idx1 = base + static_cast<size_t>(chunk * 64 + 32 + l);
+        const float v0 = (idx0 < n_elems) ? src[idx0] : 0.0f;
+        const float v1 = (idx1 < n_elems) ? src[idx1] : 0.0f;
+        const int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint((v0 + m1) * id1)), 0, 31);
+        const int32_t q1 = std::clamp(static_cast<int32_t>(std::lrint((v1 + m2) * id2)), 0, 31);
+        blk.qs[chunk * 32 + l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+        if ((q0 & 0x10) != 0) blk.qh[l] |= u1;
+        if ((q1 & 0x10) != 0) blk.qh[l] |= u2;
+      }
+      u1 = static_cast<uint8_t>(u1 << 2);
+      u2 = static_cast<uint8_t>(u2 << 2);
+    }
+  }
+}
+
+void QuantizeF32ToQ6_K(const float* src, BlockQ6_K* dst, size_t n_elems) noexcept {
+  const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+  for (size_t b = 0; b < n_blocks; ++b) {
+    BlockQ6_K& blk = dst[b];
+    std::memset(&blk, 0, sizeof(blk));
+    const size_t base = b * kQuantKBlockSize;
+
+    float sub_scales[16] = {};
+    float max_scale = 0.0f;
+    for (int ib = 0; ib < 16; ++ib) {
+      float amax = 0.0f;
+      for (int l = 0; l < 16; ++l) {
+        const size_t idx = base + static_cast<size_t>(ib * 16 + l);
+        const float v = (idx < n_elems) ? src[idx] : 0.0f;
+        amax = std::max(amax, std::fabs(v));
+      }
+      sub_scales[ib] = amax / 31.0f;
+      if (sub_scales[ib] > max_scale) max_scale = sub_scales[ib];
+    }
+
+    const float d = max_scale / 127.0f;
+    blk.d = Fp32ToFp16(d);
+    const float d_eff = Fp16ToFp32(blk.d);
+
+    uint8_t q_arr[256] = {};
+    for (int ib = 0; ib < 16; ++ib) {
+      const int32_t isc = (d_eff > 0.0f)
+                              ? std::clamp(static_cast<int32_t>(std::lrint(sub_scales[ib] / d_eff)),
+                                           -127,
+                                           127)
+                              : 0;
+      blk.scales[ib] = static_cast<int8_t>(isc);
+      const float eff = d_eff * static_cast<float>(isc);
+      const float inv = (eff != 0.0f) ? (1.0f / eff) : 0.0f;
+      for (int l = 0; l < 16; ++l) {
+        const size_t idx = base + static_cast<size_t>(ib * 16 + l);
+        const float v = (idx < n_elems) ? src[idx] : 0.0f;
+        const int32_t q = std::clamp(static_cast<int32_t>(std::lrint(v * inv)) + 32, 0, 63);
+        q_arr[ib * 16 + l] = static_cast<uint8_t>(q);
+      }
+    }
+
+    for (int n = 0; n < 256; n += 128) {
+      uint8_t* ql = blk.ql + (n / 2);
+      uint8_t* qh = blk.qh + (n / 4);
+      for (int l = 0; l < 32; ++l) {
+        const uint8_t q1 = q_arr[n + l + 0];
+        const uint8_t q2 = q_arr[n + l + 32];
+        const uint8_t q3 = q_arr[n + l + 64];
+        const uint8_t q4 = q_arr[n + l + 96];
+        ql[l + 0] = static_cast<uint8_t>((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
+        ql[l + 32] = static_cast<uint8_t>((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
+        qh[l] = static_cast<uint8_t>(((q1 >> 4) & 3u) | (((q2 >> 4) & 3u) << 2) |
+                                     (((q3 >> 4) & 3u) << 4) | (((q4 >> 4) & 3u) << 6));
+      }
+    }
+  }
+}
+
 void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems) noexcept {
   switch (dt) {
     case DataType::F32: {
@@ -214,6 +435,124 @@ void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems
       }
       return;
     }
+    case DataType::Q4_K: {
+      const auto* blocks = static_cast<const BlockQ4_K*>(src);
+      const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ4_K& blk = blocks[b];
+        const float d = Fp16ToFp32(blk.d);
+        const float min = Fp16ToFp32(blk.dmin);
+        const uint8_t* q = blk.qs;
+        const size_t base = b * kQuantKBlockSize;
+        int is = 0;
+        for (size_t j = 0; j < kQuantKBlockSize; j += 64) {
+          uint8_t sc = 0;
+          uint8_t m = 0;
+          GetScaleMinK4(is + 0, blk.scales, sc, m);
+          const float d1 = d * static_cast<float>(sc);
+          const float m1 = min * static_cast<float>(m);
+          GetScaleMinK4(is + 1, blk.scales, sc, m);
+          const float d2 = d * static_cast<float>(sc);
+          const float m2 = min * static_cast<float>(m);
+          for (size_t l = 0; l < 32; ++l) {
+            if (base + j + l < n_elems) {
+              dst[base + j + l] = d1 * static_cast<float>(q[l] & 0x0Fu) - m1;
+            }
+          }
+          for (size_t l = 0; l < 32; ++l) {
+            if (base + j + 32 + l < n_elems) {
+              dst[base + j + 32 + l] = d2 * static_cast<float>(q[l] >> 4) - m2;
+            }
+          }
+          q += 32;
+          is += 2;
+        }
+      }
+      return;
+    }
+    case DataType::Q5_K: {
+      const auto* blocks = static_cast<const BlockQ5_K*>(src);
+      const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ5_K& blk = blocks[b];
+        const float d = Fp16ToFp32(blk.d);
+        const float min = Fp16ToFp32(blk.dmin);
+        const uint8_t* ql = blk.qs;
+        const uint8_t* qh = blk.qh;
+        const size_t base = b * kQuantKBlockSize;
+        int is = 0;
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        for (size_t j = 0; j < kQuantKBlockSize; j += 64) {
+          uint8_t sc = 0;
+          uint8_t m = 0;
+          GetScaleMinK4(is + 0, blk.scales, sc, m);
+          const float d1 = d * static_cast<float>(sc);
+          const float m1 = min * static_cast<float>(m);
+          GetScaleMinK4(is + 1, blk.scales, sc, m);
+          const float d2 = d * static_cast<float>(sc);
+          const float m2 = min * static_cast<float>(m);
+          for (size_t l = 0; l < 32; ++l) {
+            if (base + j + l < n_elems) {
+              const uint8_t qv = static_cast<uint8_t>((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+              dst[base + j + l] = d1 * static_cast<float>(qv) - m1;
+            }
+          }
+          for (size_t l = 0; l < 32; ++l) {
+            if (base + j + 32 + l < n_elems) {
+              const uint8_t qv = static_cast<uint8_t>((ql[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
+              dst[base + j + 32 + l] = d2 * static_cast<float>(qv) - m2;
+            }
+          }
+          ql += 32;
+          is += 2;
+          u1 = static_cast<uint8_t>(u1 << 2);
+          u2 = static_cast<uint8_t>(u2 << 2);
+        }
+      }
+      return;
+    }
+    case DataType::Q6_K: {
+      const auto* blocks = static_cast<const BlockQ6_K*>(src);
+      const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ6_K& blk = blocks[b];
+        const float d = Fp16ToFp32(blk.d);
+        const uint8_t* ql = blk.ql;
+        const uint8_t* qh = blk.qh;
+        const int8_t* sc = blk.scales;
+        const size_t base = b * kQuantKBlockSize;
+        for (size_t n = 0; n < kQuantKBlockSize; n += 128) {
+          for (size_t l = 0; l < 32; ++l) {
+            const size_t is = l / 16;
+            const int32_t q1 =
+                static_cast<int32_t>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int32_t q2 =
+                static_cast<int32_t>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int32_t q3 =
+                static_cast<int32_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int32_t q4 =
+                static_cast<int32_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            if (base + n + l + 0 < n_elems) {
+              dst[base + n + l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            }
+            if (base + n + l + 32 < n_elems) {
+              dst[base + n + l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            }
+            if (base + n + l + 64 < n_elems) {
+              dst[base + n + l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            }
+            if (base + n + l + 96 < n_elems) {
+              dst[base + n + l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+            }
+          }
+          ql += 64;
+          qh += 32;
+          sc += 8;
+        }
+      }
+      return;
+    }
     case DataType::I32: {
       const auto* s = static_cast<const int32_t*>(src);
       for (size_t i = 0; i < n_elems; ++i) {
@@ -240,6 +579,15 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
       return true;
     case DataType::Q4_0:
       QuantizeF32ToQ4_0(src, static_cast<BlockQ4_0*>(dst), n_elems);
+      return true;
+    case DataType::Q4_K:
+      QuantizeF32ToQ4_K(src, static_cast<BlockQ4_K*>(dst), n_elems);
+      return true;
+    case DataType::Q5_K:
+      QuantizeF32ToQ5_K(src, static_cast<BlockQ5_K*>(dst), n_elems);
+      return true;
+    case DataType::Q6_K:
+      QuantizeF32ToQ6_K(src, static_cast<BlockQ6_K*>(dst), n_elems);
       return true;
     case DataType::I32:
       return false;
@@ -307,6 +655,158 @@ float VecDotToF32(DataType weight_type,
           }
         }
         acc += static_cast<double>(d) * static_cast<double>(block_sum);
+      }
+      return static_cast<float>(acc);
+    }
+    case DataType::Q4_K: {
+      const auto* blocks = static_cast<const BlockQ4_K*>(weight_row);
+      const size_t n_blocks = (k_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ4_K& blk = blocks[b];
+        const float d = Fp16ToFp32(blk.d);
+        const float min = Fp16ToFp32(blk.dmin);
+        const uint8_t* q = blk.qs;
+        const size_t base = b * kQuantKBlockSize;
+        int is = 0;
+        for (size_t j = 0; j < kQuantKBlockSize; j += 64) {
+          uint8_t sc = 0;
+          uint8_t m = 0;
+          GetScaleMinK4(is + 0, blk.scales, sc, m);
+          const double d1 = static_cast<double>(d) * static_cast<double>(sc);
+          const double m1 = static_cast<double>(min) * static_cast<double>(m);
+          GetScaleMinK4(is + 1, blk.scales, sc, m);
+          const double d2 = static_cast<double>(d) * static_cast<double>(sc);
+          const double m2 = static_cast<double>(min) * static_cast<double>(m);
+
+          double sum_q1 = 0.0;
+          double sum_a1 = 0.0;
+          for (size_t l = 0; l < 32; ++l) {
+            const size_t idx = base + j + l;
+            if (idx < k_elems) {
+              const double a = static_cast<double>(act_row[idx]);
+              sum_q1 += static_cast<double>(q[l] & 0x0Fu) * a;
+              sum_a1 += a;
+            }
+          }
+          acc += d1 * sum_q1 - m1 * sum_a1;
+
+          double sum_q2 = 0.0;
+          double sum_a2 = 0.0;
+          for (size_t l = 0; l < 32; ++l) {
+            const size_t idx = base + j + 32 + l;
+            if (idx < k_elems) {
+              const double a = static_cast<double>(act_row[idx]);
+              sum_q2 += static_cast<double>(q[l] >> 4) * a;
+              sum_a2 += a;
+            }
+          }
+          acc += d2 * sum_q2 - m2 * sum_a2;
+
+          q += 32;
+          is += 2;
+        }
+      }
+      return static_cast<float>(acc);
+    }
+    case DataType::Q5_K: {
+      const auto* blocks = static_cast<const BlockQ5_K*>(weight_row);
+      const size_t n_blocks = (k_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ5_K& blk = blocks[b];
+        const float d = Fp16ToFp32(blk.d);
+        const float min = Fp16ToFp32(blk.dmin);
+        const uint8_t* ql = blk.qs;
+        const uint8_t* qh = blk.qh;
+        const size_t base = b * kQuantKBlockSize;
+        int is = 0;
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        for (size_t j = 0; j < kQuantKBlockSize; j += 64) {
+          uint8_t sc = 0;
+          uint8_t m = 0;
+          GetScaleMinK4(is + 0, blk.scales, sc, m);
+          const double d1 = static_cast<double>(d) * static_cast<double>(sc);
+          const double m1 = static_cast<double>(min) * static_cast<double>(m);
+          GetScaleMinK4(is + 1, blk.scales, sc, m);
+          const double d2 = static_cast<double>(d) * static_cast<double>(sc);
+          const double m2 = static_cast<double>(min) * static_cast<double>(m);
+
+          double sum_q1 = 0.0;
+          double sum_a1 = 0.0;
+          for (size_t l = 0; l < 32; ++l) {
+            const size_t idx = base + j + l;
+            if (idx < k_elems) {
+              const double a = static_cast<double>(act_row[idx]);
+              const uint8_t qv = static_cast<uint8_t>((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+              sum_q1 += static_cast<double>(qv) * a;
+              sum_a1 += a;
+            }
+          }
+          acc += d1 * sum_q1 - m1 * sum_a1;
+
+          double sum_q2 = 0.0;
+          double sum_a2 = 0.0;
+          for (size_t l = 0; l < 32; ++l) {
+            const size_t idx = base + j + 32 + l;
+            if (idx < k_elems) {
+              const double a = static_cast<double>(act_row[idx]);
+              const uint8_t qv = static_cast<uint8_t>((ql[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
+              sum_q2 += static_cast<double>(qv) * a;
+              sum_a2 += a;
+            }
+          }
+          acc += d2 * sum_q2 - m2 * sum_a2;
+
+          ql += 32;
+          is += 2;
+          u1 = static_cast<uint8_t>(u1 << 2);
+          u2 = static_cast<uint8_t>(u2 << 2);
+        }
+      }
+      return static_cast<float>(acc);
+    }
+    case DataType::Q6_K: {
+      const auto* blocks = static_cast<const BlockQ6_K*>(weight_row);
+      const size_t n_blocks = (k_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
+      for (size_t b = 0; b < n_blocks; ++b) {
+        const BlockQ6_K& blk = blocks[b];
+        const double d = static_cast<double>(Fp16ToFp32(blk.d));
+        const uint8_t* ql = blk.ql;
+        const uint8_t* qh = blk.qh;
+        const int8_t* sc = blk.scales;
+        const size_t base = b * kQuantKBlockSize;
+        for (size_t n = 0; n < kQuantKBlockSize; n += 128) {
+          for (size_t l = 0; l < 32; ++l) {
+            const size_t is = l / 16;
+            const int32_t q1 =
+                static_cast<int32_t>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int32_t q2 =
+                static_cast<int32_t>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int32_t q3 =
+                static_cast<int32_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int32_t q4 =
+                static_cast<int32_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            if (base + n + l + 0 < k_elems) {
+              acc += d * static_cast<double>(sc[is + 0]) * static_cast<double>(q1) *
+                     static_cast<double>(act_row[base + n + l + 0]);
+            }
+            if (base + n + l + 32 < k_elems) {
+              acc += d * static_cast<double>(sc[is + 2]) * static_cast<double>(q2) *
+                     static_cast<double>(act_row[base + n + l + 32]);
+            }
+            if (base + n + l + 64 < k_elems) {
+              acc += d * static_cast<double>(sc[is + 4]) * static_cast<double>(q3) *
+                     static_cast<double>(act_row[base + n + l + 64]);
+            }
+            if (base + n + l + 96 < k_elems) {
+              acc += d * static_cast<double>(sc[is + 6]) * static_cast<double>(q4) *
+                     static_cast<double>(act_row[base + n + l + 96]);
+            }
+          }
+          ql += 64;
+          qh += 32;
+          sc += 8;
+        }
       }
       return static_cast<float>(acc);
     }

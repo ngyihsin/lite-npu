@@ -43,8 +43,11 @@ struct GgufMetadataValue {
   uint32_t AsU32(uint32_t def = 0) const noexcept;
   int32_t AsI32(int32_t def = 0) const noexcept;
   float AsF32(float def = 0.0f) const noexcept;
+  bool AsBool(bool def = false) const noexcept;
   const std::string* AsString() const noexcept;
   const std::vector<std::string>* AsStringArray() const noexcept;
+  const std::vector<int32_t>* AsI32Array() const noexcept;
+  const std::vector<float>* AsF32Array() const noexcept;
 };
 
 struct GgufFile {
@@ -59,10 +62,39 @@ struct GgufFile {
   const GgufTensorInfo* FindTensor(const std::string& name) const;
 };
 
-// Parses a GGUF v3 binary buffer in memory (zero-copy tensor data_ptr views).
+// Cross-platform read-only memory-mapped file (POSIX mmap / Windows MapViewOfFile)
+// for zero-copy GGUF model loading without copying the full file into heap RAM.
+class MappedFile {
+ public:
+  MappedFile() noexcept = default;
+  ~MappedFile() noexcept;
+
+  MappedFile(const MappedFile&) = delete;
+  MappedFile& operator=(const MappedFile&) = delete;
+  MappedFile(MappedFile&& other) noexcept;
+  MappedFile& operator=(MappedFile&& other) noexcept;
+
+  xpcom::Result Open(const std::string& path) noexcept;
+  void Close() noexcept;
+
+  bool IsOpen() const noexcept { return data_ != nullptr; }
+  xpcom::ByteSlice Bytes() const noexcept { return xpcom::ByteSlice(data_, size_); }
+
+ private:
+  const uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+#if defined(_WIN32)
+  void* file_handle_ = nullptr;
+  void* mapping_handle_ = nullptr;
+#else
+  int fd_ = -1;
+#endif
+};
+
+// Parses a GGUF v2/v3 binary buffer in memory (zero-copy tensor data_ptr views).
 bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error = nullptr);
 
-// Spec parameters for generating a valid synthetic TinyLlama GGUF v3 binary.
+// Spec parameters for generating a valid synthetic GGUF v3 binary.
 struct SyntheticLlamaConfig {
   uint32_t vocab_size = 64;
   uint32_t n_layers = 2;
@@ -76,9 +108,22 @@ struct SyntheticLlamaConfig {
   DataType weight_type = DataType::Q4_0;
   uint64_t seed = 12345;
   std::string model_name = "TinyLlama-LiteNPU-Demo";
+
+  // Extended architecture / tokenizer options (defaults preserve legacy TinyLlama output).
+  std::string architecture = "llama";
+  bool tied_embeddings = false;
+  bool attention_biases = false;
+  bool qk_norm = false;
+  std::string tokenizer_model;
+  std::vector<std::string> custom_vocab;
+  std::vector<std::string> custom_merges;
+  std::vector<float> custom_scores;
+  std::vector<int32_t> custom_token_types;
+  int32_t bos_token_id = 1;
+  int32_t eos_token_id = 2;
 };
 
-// Builds a spec-compliant GGUF v3 Llama model in memory (exported via LITENPU_API
+// Builds a spec-compliant GGUF v3 model in memory (exported via LITENPU_API
 // so CLI demo and unit tests can construct test models directly).
 LITENPU_API std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg);
 

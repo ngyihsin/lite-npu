@@ -344,7 +344,8 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
                    int32_t start_pos,
                    float freq_base,
                    float freq_scale,
-                   uint32_t n_dims,
+                   uint32_t n_dims_raw,
+                   uint32_t mode,
                    const KernelTensorView& out) noexcept {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
@@ -353,6 +354,8 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   const uint32_t head_dim = x.ne[0];
   const uint32_t n_heads = x.ne[1];
   const uint32_t n_tok = x.ne[2];
+  const bool is_neox = (mode != 0u) || ((n_dims_raw & kRopeFlagNeox) != 0u);
+  uint32_t n_dims = n_dims_raw & ~kRopeFlagNeox;
   if (n_dims == 0 || n_dims > head_dim) {
     n_dims = head_dim;
   }
@@ -371,15 +374,34 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
       auto* dst = reinterpret_cast<float*>(
           MutBytePtr(out) + static_cast<size_t>(t) * out.nb[2] +
           static_cast<size_t>(h) * out.nb[1]);
-      for (uint32_t i = 0; i + 1 < n_dims; i += 2) {
-        const float freq = std::pow(freq_base, -static_cast<float>(i) / static_cast<float>(n_dims));
-        const float theta = pos * freq;
-        const float c = std::cos(theta);
-        const float s = std::sin(theta);
-        const float x0 = src[i];
-        const float x1 = src[i + 1];
-        dst[i] = x0 * c - x1 * s;
-        dst[i + 1] = x0 * s + x1 * c;
+      if (is_neox) {
+        const uint32_t half = n_dims / 2u;
+        for (uint32_t i = 0; i < half; ++i) {
+          const float freq =
+              std::pow(freq_base, -static_cast<float>(2u * i) / static_cast<float>(n_dims));
+          const float theta = pos * freq;
+          const float c = std::cos(theta);
+          const float s = std::sin(theta);
+          const float x0 = src[i];
+          const float x1 = src[i + half];
+          dst[i] = x0 * c - x1 * s;
+          dst[i + half] = x0 * s + x1 * c;
+        }
+        if ((n_dims & 1u) != 0u) {
+          dst[n_dims - 1u] = src[n_dims - 1u];
+        }
+      } else {
+        for (uint32_t i = 0; i + 1 < n_dims; i += 2) {
+          const float freq =
+              std::pow(freq_base, -static_cast<float>(i) / static_cast<float>(n_dims));
+          const float theta = pos * freq;
+          const float c = std::cos(theta);
+          const float s = std::sin(theta);
+          const float x0 = src[i];
+          const float x1 = src[i + 1];
+          dst[i] = x0 * c - x1 * s;
+          dst[i + 1] = x0 * s + x1 * c;
+        }
       }
       for (uint32_t i = n_dims; i < head_dim; ++i) {
         dst[i] = src[i];
@@ -558,6 +580,7 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                       UnpackFloatParam(op.params[1]),
                       UnpackFloatParam(op.params[2]),
                       static_cast<uint32_t>(op.params[3]),
+                      static_cast<uint32_t>(op.params[4]),
                       dsts[0]);
     case HTP_OP_SOFTMAX:
       if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;

@@ -66,6 +66,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/core/runtime.cpp
   src/qnn/qnn_engine.cpp
   src/llm/gguf.cpp
+  src/llm/tokenizer.cpp
   src/llm/llama_engine.cpp
 )
 add_library(litenpu::litenpu ALIAS litenpu)

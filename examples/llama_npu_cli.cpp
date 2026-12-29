@@ -15,6 +15,9 @@ litenpu::DataType ParseQuantArg(const char* s) {
   if (std::strcmp(s, "f16") == 0) return litenpu::DataType::F16;
   if (std::strcmp(s, "bf16") == 0) return litenpu::DataType::BF16;
   if (std::strcmp(s, "q8_0") == 0) return litenpu::DataType::Q8_0;
+  if (std::strcmp(s, "q4_k") == 0) return litenpu::DataType::Q4_K;
+  if (std::strcmp(s, "q5_k") == 0) return litenpu::DataType::Q5_K;
+  if (std::strcmp(s, "q6_k") == 0) return litenpu::DataType::Q6_K;
   return litenpu::DataType::Q4_0;
 }
 

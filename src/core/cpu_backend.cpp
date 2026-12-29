@@ -281,7 +281,8 @@ class CpuComputeGraph final : public xpcom::Implements<CpuComputeGraph, ICompute
     desc.params[0] = params.start_pos;
     desc.params[1] = PackFloatParam(params.freq_base);
     desc.params[2] = PackFloatParam(params.freq_scale);
-    desc.params[3] = static_cast<int32_t>(params.n_dims);
+    desc.params[3] = static_cast<int32_t>(params.Dims());
+    desc.params[4] = params.IsNeox() ? 1 : 0;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }

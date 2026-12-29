@@ -4,6 +4,19 @@
 #include <cstring>
 #include <random>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "core/quant.hpp"
 
 namespace litenpu::llm {
@@ -11,7 +24,8 @@ namespace litenpu::llm {
 namespace {
 
 constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF" little-endian
-constexpr uint32_t kGgufVersion = 3u;
+constexpr uint32_t kGgufVersionMin = 2u;
+constexpr uint32_t kGgufVersionMax = 3u;
 
 enum GgufValueType : uint32_t {
   GGUF_TYPE_UINT8 = 0,
@@ -34,6 +48,9 @@ enum GgmlTensorType : uint32_t {
   GGML_TYPE_F16 = 1,
   GGML_TYPE_Q4_0 = 2,
   GGML_TYPE_Q8_0 = 8,
+  GGML_TYPE_Q4_K = 12,
+  GGML_TYPE_Q5_K = 13,
+  GGML_TYPE_Q6_K = 14,
   GGML_TYPE_I32 = 26,
   GGML_TYPE_BF16 = 30,
 };
@@ -51,6 +68,15 @@ bool MapGgmlType(uint32_t t, DataType& out) noexcept {
       return true;
     case GGML_TYPE_Q8_0:
       out = DataType::Q8_0;
+      return true;
+    case GGML_TYPE_Q4_K:
+      out = DataType::Q4_K;
+      return true;
+    case GGML_TYPE_Q5_K:
+      out = DataType::Q5_K;
+      return true;
+    case GGML_TYPE_Q6_K:
+      out = DataType::Q6_K;
       return true;
     case GGML_TYPE_I32:
       out = DataType::I32;
@@ -73,6 +99,12 @@ uint32_t ToGgmlType(DataType dt) noexcept {
       return GGML_TYPE_Q4_0;
     case DataType::Q8_0:
       return GGML_TYPE_Q8_0;
+    case DataType::Q4_K:
+      return GGML_TYPE_Q4_K;
+    case DataType::Q5_K:
+      return GGML_TYPE_Q5_K;
+    case DataType::Q6_K:
+      return GGML_TYPE_Q6_K;
     case DataType::I32:
       return GGML_TYPE_I32;
     case DataType::BF16:
@@ -212,6 +244,26 @@ class Writer {
     }
   }
 
+  void WriteKvI32Array(const std::string& key, const std::vector<int32_t>& vals) {
+    WriteString(key);
+    Write<uint32_t>(GGUF_TYPE_ARRAY);
+    Write<uint32_t>(GGUF_TYPE_INT32);
+    Write<uint64_t>(static_cast<uint64_t>(vals.size()));
+    for (int32_t v : vals) {
+      Write<int32_t>(v);
+    }
+  }
+
+  void WriteKvF32Array(const std::string& key, const std::vector<float>& vals) {
+    WriteString(key);
+    Write<uint32_t>(GGUF_TYPE_ARRAY);
+    Write<uint32_t>(GGUF_TYPE_FLOAT32);
+    Write<uint64_t>(static_cast<uint64_t>(vals.size()));
+    for (float v : vals) {
+      Write<float>(v);
+    }
+  }
+
   void AlignTo(size_t alignment) {
     const size_t rem = buf_.size() % alignment;
     if (rem != 0) {
@@ -237,18 +289,29 @@ uint32_t GgufMetadataValue::AsU32(uint32_t def) const noexcept {
   if (const auto* p = std::get_if<uint32_t>(&value)) return *p;
   if (const auto* p = std::get_if<int32_t>(&value)) return static_cast<uint32_t>(*p);
   if (const auto* p = std::get_if<uint64_t>(&value)) return static_cast<uint32_t>(*p);
+  if (const auto* p = std::get_if<int64_t>(&value)) return static_cast<uint32_t>(*p);
   return def;
 }
 
 int32_t GgufMetadataValue::AsI32(int32_t def) const noexcept {
   if (const auto* p = std::get_if<int32_t>(&value)) return *p;
   if (const auto* p = std::get_if<uint32_t>(&value)) return static_cast<int32_t>(*p);
+  if (const auto* p = std::get_if<int64_t>(&value)) return static_cast<int32_t>(*p);
+  if (const auto* p = std::get_if<uint64_t>(&value)) return static_cast<int32_t>(*p);
   return def;
 }
 
 float GgufMetadataValue::AsF32(float def) const noexcept {
   if (const auto* p = std::get_if<float>(&value)) return *p;
   if (const auto* p = std::get_if<double>(&value)) return static_cast<float>(*p);
+  return def;
+}
+
+bool GgufMetadataValue::AsBool(bool def) const noexcept {
+  if (const auto* p = std::get_if<bool>(&value)) return *p;
+  if (const auto* p = std::get_if<uint8_t>(&value)) return *p != 0;
+  if (const auto* p = std::get_if<uint32_t>(&value)) return *p != 0;
+  if (const auto* p = std::get_if<int32_t>(&value)) return *p != 0;
   return def;
 }
 
@@ -260,6 +323,14 @@ const std::vector<std::string>* GgufMetadataValue::AsStringArray() const noexcep
   return std::get_if<std::vector<std::string>>(&value);
 }
 
+const std::vector<int32_t>* GgufMetadataValue::AsI32Array() const noexcept {
+  return std::get_if<std::vector<int32_t>>(&value);
+}
+
+const std::vector<float>* GgufMetadataValue::AsF32Array() const noexcept {
+  return std::get_if<std::vector<float>>(&value);
+}
+
 const GgufMetadataValue* GgufFile::FindMeta(const std::string& key) const {
   auto it = metadata.find(key);
   return it != metadata.end() ? &it->second : nullptr;
@@ -268,6 +339,138 @@ const GgufMetadataValue* GgufFile::FindMeta(const std::string& key) const {
 const GgufTensorInfo* GgufFile::FindTensor(const std::string& name) const {
   auto it = tensor_index.find(name);
   return it != tensor_index.end() ? &tensors[it->second] : nullptr;
+}
+
+MappedFile::~MappedFile() noexcept { Close(); }
+
+MappedFile::MappedFile(MappedFile&& other) noexcept
+    : data_(other.data_),
+      size_(other.size_),
+#if defined(_WIN32)
+      file_handle_(other.file_handle_),
+      mapping_handle_(other.mapping_handle_) {
+  other.file_handle_ = nullptr;
+  other.mapping_handle_ = nullptr;
+#else
+      fd_(other.fd_) {
+  other.fd_ = -1;
+#endif
+  other.data_ = nullptr;
+  other.size_ = 0;
+}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
+  if (this != &other) {
+    Close();
+    data_ = other.data_;
+    size_ = other.size_;
+#if defined(_WIN32)
+    file_handle_ = other.file_handle_;
+    mapping_handle_ = other.mapping_handle_;
+    other.file_handle_ = nullptr;
+    other.mapping_handle_ = nullptr;
+#else
+    fd_ = other.fd_;
+    other.fd_ = -1;
+#endif
+    other.data_ = nullptr;
+    other.size_ = 0;
+  }
+  return *this;
+}
+
+xpcom::Result MappedFile::Open(const std::string& path) noexcept {
+  Close();
+  if (path.empty()) {
+    return xpcom::Result::ErrInvalidArg;
+  }
+#if defined(_WIN32)
+  HANDLE fh = ::CreateFileA(path.c_str(),
+                            GENERIC_READ,
+                            FILE_SHARE_READ,
+                            nullptr,
+                            OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+  if (fh == INVALID_HANDLE_VALUE) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return xpcom::Result::ErrNotFound;
+    }
+    return xpcom::Result::ErrFailure;
+  }
+  LARGE_INTEGER sz{};
+  if (!::GetFileSizeEx(fh, &sz) || sz.QuadPart <= 0) {
+    ::CloseHandle(fh);
+    return xpcom::Result::ErrInvalidArg;
+  }
+  HANDLE mh = ::CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (mh == nullptr) {
+    ::CloseHandle(fh);
+    return xpcom::Result::ErrFailure;
+  }
+  void* view = ::MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+  if (view == nullptr) {
+    ::CloseHandle(mh);
+    ::CloseHandle(fh);
+    return xpcom::Result::ErrFailure;
+  }
+  file_handle_ = fh;
+  mapping_handle_ = mh;
+  data_ = static_cast<const uint8_t*>(view);
+  size_ = static_cast<size_t>(sz.QuadPart);
+  return xpcom::Result::Ok;
+#else
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return xpcom::Result::ErrNotFound;
+  }
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    ::close(fd);
+    return xpcom::Result::ErrInvalidArg;
+  }
+  const size_t sz = static_cast<size_t>(st.st_size);
+  void* view = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (view == MAP_FAILED) {
+    ::close(fd);
+    return xpcom::Result::ErrFailure;
+  }
+#if defined(MADV_SEQUENTIAL)
+  (void)::madvise(view, sz, MADV_SEQUENTIAL);
+#endif
+  fd_ = fd;
+  data_ = static_cast<const uint8_t*>(view);
+  size_ = sz;
+  return xpcom::Result::Ok;
+#endif
+}
+
+void MappedFile::Close() noexcept {
+#if defined(_WIN32)
+  if (data_ != nullptr) {
+    ::UnmapViewOfFile(data_);
+    data_ = nullptr;
+  }
+  if (mapping_handle_ != nullptr) {
+    ::CloseHandle(static_cast<HANDLE>(mapping_handle_));
+    mapping_handle_ = nullptr;
+  }
+  if (file_handle_ != nullptr) {
+    ::CloseHandle(static_cast<HANDLE>(file_handle_));
+    file_handle_ = nullptr;
+  }
+#else
+  if (data_ != nullptr && size_ > 0) {
+    ::munmap(const_cast<uint8_t*>(data_), size_);
+    data_ = nullptr;
+  }
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+#endif
+  size_ = 0;
 }
 
 bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
@@ -291,8 +494,8 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
   if (magic != kGgufMagic) {
     return fail("Invalid GGUF magic");
   }
-  if (version != kGgufVersion) {
-    return fail("Unsupported GGUF version (expected v3)");
+  if (version < kGgufVersionMin || version > kGgufVersionMax) {
+    return fail("Unsupported GGUF version (expected v2 or v3)");
   }
 
   out = GgufFile{};
@@ -395,7 +598,7 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
             arr.push_back(std::move(s));
           }
           mv.value = std::move(arr);
-        } else if (elem_type == GGUF_TYPE_INT32) {
+        } else if (elem_type == GGUF_TYPE_INT32 || elem_type == GGUF_TYPE_UINT32) {
           std::vector<int32_t> arr(static_cast<size_t>(count));
           for (uint64_t j = 0; j < count; ++j) {
             if (!r.Read(arr[static_cast<size_t>(j)])) return fail("Failed to read int32 array");
@@ -475,22 +678,27 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
 std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   std::mt19937 rng(static_cast<uint32_t>(cfg.seed));
 
-  // Build readable vocabulary tokens up to cfg.vocab_size.
-  const std::vector<std::string> base_vocab = {
-      "<unk>", "<s>", "</s>", " ", "Hello", " world", "!", ".", ",", "Qualcomm",
-      " Hexagon", " NPU", " accelerates", " lite", "-npu", "-com", " C++", " ABI",
-      " models", " fast", " on", " edge", " AI", " devices", " with", " HMX",
-      " HVX", " zero", "-copy", " rpcmem", " and", " fusion",
-  };
   std::vector<std::string> vocab;
-  vocab.reserve(cfg.vocab_size);
-  for (uint32_t i = 0; i < cfg.vocab_size; ++i) {
-    if (i < base_vocab.size()) {
-      vocab.push_back(base_vocab[i]);
-    } else {
-      vocab.push_back(" tok" + std::to_string(i));
+  if (!cfg.custom_vocab.empty()) {
+    vocab = cfg.custom_vocab;
+  } else {
+    // Build readable vocabulary tokens up to cfg.vocab_size.
+    const std::vector<std::string> base_vocab = {
+        "<unk>", "<s>", "</s>", " ", "Hello", " world", "!", ".", ",", "Qualcomm",
+        " Hexagon", " NPU", " accelerates", " lite", "-npu", "-com", " C++", " ABI",
+        " models", " fast", " on", " edge", " AI", " devices", " with", " HMX",
+        " HVX", " zero", "-copy", " rpcmem", " and", " fusion",
+    };
+    vocab.reserve(cfg.vocab_size);
+    for (uint32_t i = 0; i < cfg.vocab_size; ++i) {
+      if (i < base_vocab.size()) {
+        vocab.push_back(base_vocab[i]);
+      } else {
+        vocab.push_back(" tok" + std::to_string(i));
+      }
     }
   }
+  const uint32_t vocab_size = static_cast<uint32_t>(vocab.size());
 
   struct RawTensor {
     std::string name;
@@ -524,7 +732,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     return t;
   };
 
-  auto make_norm = [&](const std::string& name, uint32_t len) {
+  auto make_vec = [&](const std::string& name, uint32_t len, float value, bool random_bias) {
     RawTensor t;
     t.name = name;
     t.n_dims = 1;
@@ -532,31 +740,50 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     t.dtype = DataType::F32;
     t.bytes.resize(len * sizeof(float));
     auto* p = reinterpret_cast<float*>(t.bytes.data());
-    for (uint32_t i = 0; i < len; ++i) {
-      p[i] = 1.0f;
+    if (random_bias) {
+      std::normal_distribution<float> dist(0.0f, 0.05f);
+      for (uint32_t i = 0; i < len; ++i) {
+        p[i] = dist(rng);
+      }
+    } else {
+      for (uint32_t i = 0; i < len; ++i) {
+        p[i] = value;
+      }
     }
     return t;
   };
 
   const uint32_t head_dim = cfg.n_embd / cfg.n_heads;
   const uint32_t kv_dim = head_dim * cfg.n_kv_heads;
+  const std::string arch = cfg.architecture.empty() ? "llama" : cfg.architecture;
 
   std::vector<RawTensor> tensors;
-  tensors.push_back(make_matrix("token_embd.weight", cfg.n_embd, cfg.vocab_size, cfg.weight_type));
+  tensors.push_back(make_matrix("token_embd.weight", cfg.n_embd, vocab_size, cfg.weight_type));
   for (uint32_t l = 0; l < cfg.n_layers; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
-    tensors.push_back(make_norm(p + "attn_norm.weight", cfg.n_embd));
+    tensors.push_back(make_vec(p + "attn_norm.weight", cfg.n_embd, 1.0f, false));
     tensors.push_back(make_matrix(p + "attn_q.weight", cfg.n_embd, cfg.n_embd, cfg.weight_type));
     tensors.push_back(make_matrix(p + "attn_k.weight", cfg.n_embd, kv_dim, cfg.weight_type));
     tensors.push_back(make_matrix(p + "attn_v.weight", cfg.n_embd, kv_dim, cfg.weight_type));
+    if (cfg.attention_biases) {
+      tensors.push_back(make_vec(p + "attn_q.bias", cfg.n_embd, 0.0f, true));
+      tensors.push_back(make_vec(p + "attn_k.bias", kv_dim, 0.0f, true));
+      tensors.push_back(make_vec(p + "attn_v.bias", kv_dim, 0.0f, true));
+    }
+    if (cfg.qk_norm) {
+      tensors.push_back(make_vec(p + "attn_q_norm.weight", head_dim, 1.0f, false));
+      tensors.push_back(make_vec(p + "attn_k_norm.weight", head_dim, 1.0f, false));
+    }
     tensors.push_back(make_matrix(p + "attn_output.weight", cfg.n_embd, cfg.n_embd, cfg.weight_type));
-    tensors.push_back(make_norm(p + "ffn_norm.weight", cfg.n_embd));
+    tensors.push_back(make_vec(p + "ffn_norm.weight", cfg.n_embd, 1.0f, false));
     tensors.push_back(make_matrix(p + "ffn_gate.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
     tensors.push_back(make_matrix(p + "ffn_up.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
     tensors.push_back(make_matrix(p + "ffn_down.weight", cfg.n_ff, cfg.n_embd, cfg.weight_type));
   }
-  tensors.push_back(make_norm("output_norm.weight", cfg.n_embd));
-  tensors.push_back(make_matrix("output.weight", cfg.n_embd, cfg.vocab_size, cfg.weight_type));
+  tensors.push_back(make_vec("output_norm.weight", cfg.n_embd, 1.0f, false));
+  if (!cfg.tied_embeddings) {
+    tensors.push_back(make_matrix("output.weight", cfg.n_embd, vocab_size, cfg.weight_type));
+  }
 
   constexpr uint64_t kAlign = 32;
   uint64_t cur_off = 0;
@@ -567,25 +794,56 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
 
   Writer w;
   w.Write<uint32_t>(kGgufMagic);
-  w.Write<uint32_t>(kGgufVersion);
+  w.Write<uint32_t>(kGgufVersionMax);
   w.Write<uint64_t>(static_cast<uint64_t>(tensors.size()));
-  w.Write<uint64_t>(13u);  // number of metadata KV entries below
+  w.Write<uint64_t>(0u);  // Patched below with exact n_kv.
 
-  w.WriteKvString("general.architecture", "llama");
+  uint64_t n_kv = 0;
+  w.WriteKvString("general.architecture", arch);
+  ++n_kv;
   w.WriteKvString("general.name", cfg.model_name);
+  ++n_kv;
   w.WriteKvU32("general.alignment", static_cast<uint32_t>(kAlign));
-  w.WriteKvU32("llama.context_length", cfg.context_length);
-  w.WriteKvU32("llama.embedding_length", cfg.n_embd);
-  w.WriteKvU32("llama.block_count", cfg.n_layers);
-  w.WriteKvU32("llama.feed_forward_length", cfg.n_ff);
-  w.WriteKvU32("llama.attention.head_count", cfg.n_heads);
-  w.WriteKvU32("llama.attention.head_count_kv", cfg.n_kv_heads);
-  w.WriteKvF32("llama.attention.layer_norm_rms_epsilon", cfg.rms_norm_eps);
-  w.WriteKvF32("llama.rope.freq_base", cfg.rope_freq_base);
+  ++n_kv;
+  w.WriteKvU32(arch + ".context_length", cfg.context_length);
+  ++n_kv;
+  w.WriteKvU32(arch + ".embedding_length", cfg.n_embd);
+  ++n_kv;
+  w.WriteKvU32(arch + ".block_count", cfg.n_layers);
+  ++n_kv;
+  w.WriteKvU32(arch + ".feed_forward_length", cfg.n_ff);
+  ++n_kv;
+  w.WriteKvU32(arch + ".attention.head_count", cfg.n_heads);
+  ++n_kv;
+  w.WriteKvU32(arch + ".attention.head_count_kv", cfg.n_kv_heads);
+  ++n_kv;
+  w.WriteKvF32(arch + ".attention.layer_norm_rms_epsilon", cfg.rms_norm_eps);
+  ++n_kv;
+  w.WriteKvF32(arch + ".rope.freq_base", cfg.rope_freq_base);
+  ++n_kv;
   w.WriteKvStringArray("tokenizer.ggml.tokens", vocab);
-  w.WriteKvI32("tokenizer.ggml.bos_token_id", 1);
-  // Wait: recount KV entries above -> actually 13 + eos_token_id = 14! Let's fix header count cleanly.
-  w.WriteKvI32("tokenizer.ggml.eos_token_id", 2);
+  ++n_kv;
+  w.WriteKvI32("tokenizer.ggml.bos_token_id", cfg.bos_token_id);
+  ++n_kv;
+  w.WriteKvI32("tokenizer.ggml.eos_token_id", cfg.eos_token_id);
+  ++n_kv;
+
+  if (!cfg.tokenizer_model.empty()) {
+    w.WriteKvString("tokenizer.ggml.model", cfg.tokenizer_model);
+    ++n_kv;
+  }
+  if (!cfg.custom_merges.empty()) {
+    w.WriteKvStringArray("tokenizer.ggml.merges", cfg.custom_merges);
+    ++n_kv;
+  }
+  if (!cfg.custom_scores.empty()) {
+    w.WriteKvF32Array("tokenizer.ggml.scores", cfg.custom_scores);
+    ++n_kv;
+  }
+  if (!cfg.custom_token_types.empty()) {
+    w.WriteKvI32Array("tokenizer.ggml.token_type", cfg.custom_token_types);
+    ++n_kv;
+  }
 
   for (const auto& t : tensors) {
     w.WriteString(t.name);
@@ -608,9 +866,8 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   }
 
   std::vector<uint8_t> out = w.Take();
-  // Patch exact n_kv = 14 at byte offset 16 (magic:4, version:4, n_tensors:8, n_kv:8).
-  const uint64_t exact_n_kv = 14u;
-  std::memcpy(out.data() + 16, &exact_n_kv, sizeof(exact_n_kv));
+  // Patch exact n_kv at byte offset 16 (magic:4, version:4, n_tensors:8, n_kv:8).
+  std::memcpy(out.data() + 16, &n_kv, sizeof(n_kv));
   return out;
 }
 

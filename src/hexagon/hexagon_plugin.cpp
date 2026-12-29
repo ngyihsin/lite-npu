@@ -429,7 +429,8 @@ class HexagonComputeGraph final : public xpcom::Implements<HexagonComputeGraph, 
     desc.params[0] = params.start_pos;
     desc.params[1] = core::PackFloatParam(params.freq_base);
     desc.params[2] = core::PackFloatParam(params.freq_scale);
-    desc.params[3] = static_cast<int32_t>(params.n_dims);
+    desc.params[3] = static_cast<int32_t>(params.Dims());
+    desc.params[4] = params.IsNeox() ? 1 : 0;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }
