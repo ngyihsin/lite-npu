@@ -1,14 +1,32 @@
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <new>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
+#include "core/cpu_kernels.hpp"
 #include "core/quant.hpp"
 #include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
 #include "test_harness.hpp"
 
 using namespace litenpu;
+
+// Test-only allocator: while g_fail_alloc_bytes is non-zero, allocations of at least that size throw.
+static std::atomic<size_t> g_fail_alloc_bytes{0};
+
+void* operator new(size_t size) {
+  const size_t limit = g_fail_alloc_bytes.load(std::memory_order_relaxed);
+  if (limit != 0u && size >= limit) throw std::bad_alloc();
+  if (void* p = std::malloc(size != 0u ? size : 1u)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -532,6 +550,108 @@ TEST_CASE(ThreadPoolParallelAndReentrant) {
   });
   sum = asum.load(std::memory_order_relaxed);
   EXPECT_EQ(sum, 4950);
+}
+
+namespace {
+
+std::atomic<uint32_t> g_first_failing_worker{0};
+
+void FailWorkerStart(uint32_t worker_id) {
+  if (worker_id >= g_first_failing_worker.load()) {
+    throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+  }
+}
+
+size_t CountCovered(core::ThreadPool& pool, size_t n) {
+  std::vector<std::atomic<int>> hits(n);
+  for (auto& h : hits) h.store(0);
+  pool.ParallelFor(n, 1, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) hits[i].fetch_add(1);
+  });
+  size_t covered = 0;
+  for (auto& h : hits) covered += (h.load() == 1) ? 1u : 0u;
+  return covered;
+}
+
+}  // namespace
+
+TEST_CASE(ThreadPoolSurvivesThreadStartFailure) {
+  // Fail every worker, then only the last ones. Repeated dispatches must neither throw nor hang.
+  for (uint32_t first_failing : {1u, 2u, 3u}) {
+    core::ThreadPool pool(4);
+    g_first_failing_worker = first_failing;
+    core::ThreadPool::SetThreadStartHookForTesting(&FailWorkerStart);
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(CountCovered(pool, 100), 100u);
+    core::ThreadPool::SetThreadStartHookForTesting(nullptr);
+    EXPECT_EQ(CountCovered(pool, 100), 100u);
+  }
+}
+
+TEST_CASE(ThreadPoolPropagatesExceptions) {
+  core::ThreadPool pool(4);
+  // total == threads, so index 0 runs on the caller and index 3 on a worker.
+  for (size_t throwing_index : {size_t{0}, size_t{3}}) {
+    std::atomic<int> running{0};
+    bool caught = false;
+    try {
+      pool.ParallelFor(4, 1, [&](size_t b, size_t) {
+        running.fetch_add(1);
+        if (b != throwing_index) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        running.fetch_sub(1);
+        if (b == throwing_index) throw std::runtime_error("chunk failed");
+      });
+    } catch (const std::runtime_error&) {
+      caught = true;
+      EXPECT_EQ(running.load(), 0);  // Every chunk finished before the exception reached us.
+    }
+    EXPECT_TRUE(caught);
+    EXPECT_EQ(CountCovered(pool, 100), 100u);
+  }
+}
+
+TEST_CASE(KernelAllocationFailureReturnsError) {
+  constexpr uint32_t HD = 1024, NH = 8, KV = 64;  // head_dim > 256 needs heap scratch buffers.
+  std::vector<float> q(HD * NH, 0.1f), k(HD * NH * KV, 0.2f), v(HD * NH * KV, 0.3f), out(HD * NH);
+  auto view = [](std::vector<float>& data, uint32_t n0, uint32_t n1, uint32_t n2) {
+    return core::KernelTensorView::FromDesc(data.data(), TensorDesc::Make3D(DataType::F32, n0, n1, n2));
+  };
+  const core::KernelTensorView attn_srcs[] = {view(q, HD, NH, 1), view(k, HD, NH, KV), view(v, HD, NH, KV)};
+  const core::KernelTensorView dst = view(out, HD, NH, 1);
+
+  HtpOpDesc attn{};
+  attn.opcode = HTP_OP_FLASH_ATTN;
+  attn.params[1] = KV;
+  attn.params[2] = core::PackFloatParam(1.0f);
+  HtpOpDesc rope{};
+  rope.opcode = HTP_OP_ROPE;
+  rope.params[1] = core::PackFloatParam(10000.0f);
+  rope.params[2] = core::PackFloatParam(1.0f);
+
+  core::ThreadPool pool(4);
+  EXPECT_EQ(CountCovered(pool, 100), 100u);  // Start the workers first.
+  g_fail_alloc_bytes = 1024;
+  const HtpStatus attn_failed = core::ExecuteHtpOp(attn, attn_srcs, 3, &dst, 1, &pool);
+  const HtpStatus rope_failed = core::ExecuteHtpOp(rope, attn_srcs, 1, &dst, 1, &pool);
+  g_fail_alloc_bytes = 0;
+  EXPECT_EQ(attn_failed, HTP_STATUS_INTERNAL_ERR);
+  EXPECT_EQ(rope_failed, HTP_STATUS_INTERNAL_ERR);
+  EXPECT_EQ(core::ExecuteHtpOp(attn, attn_srcs, 3, &dst, 1, &pool), HTP_STATUS_OK);
+  EXPECT_EQ(core::ExecuteHtpOp(rope, attn_srcs, 1, &dst, 1, &pool), HTP_STATUS_OK);
+}
+
+TEST_CASE(CpuDeviceReportsNoHvxUnits) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    DeviceConfig cfg{};
+    cfg.hvx_threads = 4;
+    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cfg);
+    ASSERT_TRUE(dev != nullptr);
+    DeviceInfo info{};
+    EXPECT_EQ(dev->GetDeviceInfo(&info), xpcom::Result::Ok);
+    EXPECT_EQ(info.hvx_count, 0u);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
 TEST_CASE(MultiThreadVsSingleThreadBackendParity) {

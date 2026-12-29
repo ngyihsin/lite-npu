@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "core/quant.hpp"
+#include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 
@@ -309,11 +310,17 @@ int main(int argc, char** argv) {
     DeviceInfo dev_info{};
     (void)dev->GetDeviceInfo(&dev_info);
     std::cout << "=== lite-npu Device ===\n"
-              << "  Name:      " << dev_info.name << "\n"
-              << "  Arch:      Hexagon v" << dev_info.arch_version
-              << " (HVX=" << dev_info.hvx_count << ", HMX=" << dev_info.hmx_count
-              << ", VTCM=" << (dev_info.vtcm_size_bytes / (1024 * 1024)) << " MB)\n"
-              << "  SIMD:      " << core::ActiveSimdBackendName() << "\n"
+              << "  Name:      " << dev_info.name << "\n";
+    if (dev_info.kind != BackendKind::Cpu) {
+      std::cout << "  Arch:      Hexagon v" << dev_info.arch_version
+                << " (HVX=" << dev_info.hvx_count << ", HMX=" << dev_info.hmx_count
+                << ", VTCM=" << (dev_info.vtcm_size_bytes / (1024 * 1024)) << " MB)\n";
+    }
+    if (!dev_info.using_hardware_fastrpc) {
+      std::cout << "  Threads:   " << core::ThreadPool::ResolveThreadCount(num_threads) << "\n"
+                << "  SIMD:      " << core::ActiveSimdBackendName() << "\n";
+    }
+    std::cout
               << "  Transport: " << (dev_info.kind == BackendKind::Cpu
                                          ? "Host CPU"
                                          : (dev_info.using_hardware_fastrpc ? "FastRPC" : "HTP Simulator"))

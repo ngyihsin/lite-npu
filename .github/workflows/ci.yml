@@ -15,7 +15,7 @@ concurrency:
 jobs:
   linux:
     name: Linux / ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -28,10 +28,15 @@ jobs:
             cxx: g++
             build_type: Release
             test_install: true
+            test_scalar: true
           - name: GCC static library
             cxx: g++
             build_type: Release
             cmake_args: -DLITENPU_BUILD_SHARED=OFF
+          - name: ARM64 GCC Release
+            os: ubuntu-24.04-arm
+            cxx: g++
+            build_type: Release
           - name: Clang Release
             cxx: clang++
             build_type: Release
@@ -55,6 +60,11 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
       - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Test without SIMD
+        if: matrix.test_scalar
+        env:
+          LITENPU_DISABLE_SIMD: "1"
         run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Run CLI demos
         run: |

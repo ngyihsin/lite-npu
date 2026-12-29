@@ -1,13 +1,45 @@
 #include "core/thread_pool.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace litenpu::core {
 
 namespace {
 
 thread_local const ThreadPool* t_active_pool = nullptr;
+
+std::atomic<ThreadPool::ThreadStartHook> g_thread_start_hook{nullptr};
+
+// A model step is a long run of short ops, so the next dispatch usually arrives within a few
+// microseconds. Polling this long avoids a sleep/wake round trip (tens of microseconds) per op.
+constexpr std::chrono::microseconds kSpinTime{50};
+
+inline void CpuRelax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+  __asm__ __volatile__("yield");
+#else
+  std::this_thread::yield();
+#endif
+}
+
+template <typename Ready>
+inline void SpinUntil(Ready&& ready) noexcept {
+  const auto deadline = std::chrono::steady_clock::now() + kSpinTime;
+  do {
+    for (int i = 0; i < 32; ++i) {
+      if (ready()) return;
+      CpuRelax();
+    }
+  } while (std::chrono::steady_clock::now() < deadline);
+}
 
 inline void ComputeChunkRange(size_t total,
                               size_t n_chunks,
@@ -72,7 +104,11 @@ void ThreadPool::SetNumThreads(uint32_t num_threads) {
   num_threads_.store(resolved, std::memory_order_relaxed);
 }
 
-void ThreadPool::EnsureWorkersStartedLocked() {
+void ThreadPool::SetThreadStartHookForTesting(ThreadStartHook hook) noexcept {
+  g_thread_start_hook.store(hook);
+}
+
+void ThreadPool::EnsureWorkersStartedLocked() noexcept {
   const uint32_t n = num_threads_.load(std::memory_order_relaxed);
   if (n <= 1u || !workers_.empty()) {
     return;
@@ -83,9 +119,17 @@ void ThreadPool::EnsureWorkersStartedLocked() {
     stop_ = false;
     init_gen = generation_;
   }
-  workers_.reserve(n - 1u);
-  for (uint32_t id = 1u; id < n; ++id) {
-    workers_.emplace_back(&ThreadPool::WorkerLoop, this, id, init_gen);
+  // Spinning only helps when every thread can have its own core.
+  spin_before_sleep_ = n <= std::thread::hardware_concurrency();
+  try {
+    workers_.reserve(n - 1u);
+    for (uint32_t id = 1u; id < n; ++id) {
+      if (const ThreadStartHook hook = g_thread_start_hook.load()) hook(id);
+      workers_.emplace_back(&ThreadPool::WorkerLoop, this, id, init_gen);
+    }
+  } catch (...) {
+    // Thread or memory limit reached. Workers 1..workers_.size() are running; the caller sizes the
+    // dispatch from that count, so continue with fewer threads instead of failing the op.
   }
 }
 
@@ -106,6 +150,11 @@ void ThreadPool::StopWorkersLocked() {
   workers_.clear();
 }
 
+void ThreadPool::RecordException() noexcept {
+  std::lock_guard<std::mutex> lk(work_mutex_);
+  if (!first_exception_) first_exception_ = std::current_exception();
+}
+
 void ThreadPool::WorkerLoop(uint32_t worker_id, uint64_t initial_gen) {
   const ThreadPool* prev_pool = t_active_pool;
   t_active_pool = this;
@@ -118,6 +167,9 @@ void ThreadPool::WorkerLoop(uint32_t worker_id, uint64_t initial_gen) {
     size_t end = 0;
     bool has_work = false;
 
+    if (spin_before_sleep_) {
+      SpinUntil([&]() { return stop_.load() || generation_.load() != seen_gen; });
+    }
     {
       std::unique_lock<std::mutex> lk(work_mutex_);
       work_cv_.wait(lk, [&]() { return stop_ || generation_ != seen_gen; });
@@ -134,7 +186,11 @@ void ThreadPool::WorkerLoop(uint32_t worker_id, uint64_t initial_gen) {
     }
 
     if (has_work) {
-      fn(ctx, begin, end);
+      try {
+        fn(ctx, begin, end);
+      } catch (...) {
+        RecordException();
+      }
       std::lock_guard<std::mutex> lk(work_mutex_);
       --pending_workers_;
       if (pending_workers_ == 0u) {
@@ -167,13 +223,15 @@ void ThreadPool::ParallelForRaw(size_t total,
   }
 
   const size_t max_chunks = (total + safe_min_chunk - 1u) / safe_min_chunk;
-  const size_t n_chunks = std::min<size_t>(n, max_chunks);
+  if (max_chunks > 1u) {
+    EnsureWorkersStartedLocked();
+  }
+  // Count the workers that really exist: fewer than NumThreads() - 1 if some failed to start.
+  const size_t n_chunks = std::min<size_t>(workers_.size() + 1u, max_chunks);
   if (n_chunks <= 1u) {
     fn(ctx, 0u, total);
     return;
   }
-
-  EnsureWorkersStartedLocked();
 
   {
     std::lock_guard<std::mutex> lk(work_mutex_);
@@ -182,6 +240,7 @@ void ThreadPool::ParallelForRaw(size_t total,
     task_total_ = total;
     task_chunks_ = n_chunks;
     pending_workers_ = n_chunks - 1u;
+    first_exception_ = nullptr;
     ++generation_;
   }
   work_cv_.notify_all();
@@ -198,12 +257,25 @@ void ThreadPool::ParallelForRaw(size_t total,
   };
   {
     ActivePoolGuard guard(this);
-    fn(ctx, begin0, end0);
+    try {
+      fn(ctx, begin0, end0);
+    } catch (...) {
+      RecordException();
+    }
   }
 
+  // Workers use ctx, which lives on the caller's stack: always wait before returning or throwing.
+  if (spin_before_sleep_) {
+    SpinUntil([&]() { return pending_workers_.load() == 0u; });
+  }
+  std::exception_ptr error;
   {
     std::unique_lock<std::mutex> lk(work_mutex_);
     done_cv_.wait(lk, [&]() { return pending_workers_ == 0u; });
+    error = std::exchange(first_exception_, nullptr);
+  }
+  if (error) {
+    std::rethrow_exception(error);
   }
 }
 

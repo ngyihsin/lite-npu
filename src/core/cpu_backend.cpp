@@ -443,7 +443,7 @@ class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
     DeviceInfo info{};
     info.kind = BackendKind::Cpu;
     info.arch_version = 0;
-    info.hvx_count = pool_.NumThreads();
+    info.hvx_count = 0;
     info.hmx_count = 0;
     info.vtcm_size_bytes = 0;
     info.using_hardware_fastrpc = false;

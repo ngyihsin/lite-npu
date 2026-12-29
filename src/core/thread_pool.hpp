@@ -4,9 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace litenpu::core {
@@ -14,6 +16,10 @@ namespace litenpu::core {
 // Lightweight, reusable worker thread pool owned by each backend device/simulator instance.
 // Lazily spawns worker threads on the first multi-threaded dispatch and joins them deterministically
 // in ~ThreadPool() so dynamic backend plugins unload cleanly without static-destructor deadlocks.
+//
+// If the OS refuses to start some (or all) workers, dispatches run on the threads that did start,
+// down to the calling thread alone. An exception thrown by any chunk is rethrown on the calling
+// thread after every chunk has finished, so the callable never outlives the dispatch.
 class ThreadPool {
  public:
   // num_threads == 0 uses LITENPU_THREADS env var if valid, else hardware_concurrency().
@@ -31,6 +37,11 @@ class ThreadPool {
 
   // Changes the configured thread count (restarts workers lazily on next parallel dispatch).
   void SetNumThreads(uint32_t num_threads);
+
+  // Called before each worker thread is started; may throw to simulate thread creation failure.
+  // Pass nullptr to remove it. Tests only.
+  using ThreadStartHook = void (*)(uint32_t worker_id);
+  static void SetThreadStartHookForTesting(ThreadStartHook hook) noexcept;
 
   using ParallelForFn = void (*)(void* ctx, size_t begin, size_t end);
 
@@ -53,9 +64,10 @@ class ThreadPool {
   }
 
  private:
-  void EnsureWorkersStartedLocked();
+  void EnsureWorkersStartedLocked() noexcept;
   void StopWorkersLocked();
   void WorkerLoop(uint32_t worker_id, uint64_t initial_gen);
+  void RecordException() noexcept;
 
   std::atomic<uint32_t> num_threads_{1u};
 
@@ -64,13 +76,17 @@ class ThreadPool {
   std::condition_variable work_cv_;
   std::condition_variable done_cv_;
 
-  bool stop_ = false;
-  uint64_t generation_ = 0;
+  // stop_, generation_ and pending_workers_ are written under work_mutex_. They are atomic so that
+  // waiting threads can poll them briefly before sleeping on a condition variable.
+  std::atomic<bool> stop_{false};
+  std::atomic<uint64_t> generation_{0};
+  bool spin_before_sleep_ = false;
   ParallelForFn task_fn_ = nullptr;
   void* task_ctx_ = nullptr;
   size_t task_total_ = 0;
   size_t task_chunks_ = 0;
-  size_t pending_workers_ = 0;
+  std::atomic<size_t> pending_workers_{0};
+  std::exception_ptr first_exception_;
 
   std::vector<std::thread> workers_;
 };

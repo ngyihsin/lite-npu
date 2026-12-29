@@ -251,6 +251,7 @@ if(LITENPU_BUILD_EXAMPLES)
   add_executable(litenpu_cli
     examples/llama_npu_cli.cpp
     ${LITENPU_QUANT_SOURCES}
+    src/core/thread_pool.cpp
   )
   target_include_directories(litenpu_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(litenpu_cli PRIVATE litenpu::litenpu)
@@ -311,7 +312,7 @@ if(LITENPU_BUILD_TESTS)
   endfunction()
 
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
-  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} src/core/thread_pool.cpp)
+  litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} ${LITENPU_KERNEL_SOURCES})
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 

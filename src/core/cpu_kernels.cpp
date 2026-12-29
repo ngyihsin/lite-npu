@@ -38,6 +38,21 @@ inline uint8_t* MutBytePtr(const KernelTensorView& t) noexcept {
   return static_cast<uint8_t*>(t.data);
 }
 
+// Smallest piece of work worth handing to another thread. Waking a worker costs microseconds when it
+// is still polling and tens of microseconds when it is asleep.
+constexpr double kMinChunkNs = 5000.0;
+
+// Rough single-thread cost of one multiply-add in VecDotToF32.
+inline double DotNsPerElem() noexcept {
+  static const double kNs = (std::strcmp(ActiveSimdBackendName(), "Scalar") == 0) ? 1.0 : 0.1;
+  return kNs;
+}
+
+// Items per chunk needed to reach kMinChunkNs when one item costs about ns_per_item.
+inline size_t MinChunkItems(double ns_per_item) noexcept {
+  return static_cast<size_t>(kMinChunkNs / std::max(ns_per_item, 1e-3)) + 1u;
+}
+
 inline bool IsContiguousF32(const KernelTensorView& t) noexcept {
   if (t.dtype != DataType::F32) return false;
   const uint64_t s1 = static_cast<uint64_t>(t.ne[0]) * sizeof(float);
@@ -94,7 +109,7 @@ HtpStatus ExecBinary(const KernelTensorView& a,
                      const KernelTensorView& b,
                      const KernelTensorView& out,
                      bool is_mul,
-                     ThreadPool* pool) noexcept {
+                     ThreadPool* pool) {
   if (a.data == nullptr || b.data == nullptr || out.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -107,7 +122,7 @@ HtpStatus ExecBinary(const KernelTensorView& a,
     const auto* pa = static_cast<const float*>(a.data);
     const auto* pb = static_cast<const float*>(b.data);
     auto* po = static_cast<float*>(out.data);
-    ParallelFor(pool, n, 16384u, [&](size_t begin, size_t end) {
+    ParallelFor(pool, n, MinChunkItems(0.2), [&](size_t begin, size_t end) {
       if (is_mul) {
         for (size_t i = begin; i < end; ++i) po[i] = pa[i] * pb[i];
       } else {
@@ -158,7 +173,7 @@ HtpStatus ExecBinary(const KernelTensorView& a,
 
 HtpStatus ExecScale(const KernelTensorView& a,
                     float factor,
-                    const KernelTensorView& out) noexcept {
+                    const KernelTensorView& out) {
   if (a.data == nullptr || out.data == nullptr || a.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -172,7 +187,7 @@ HtpStatus ExecScale(const KernelTensorView& a,
   return HTP_STATUS_OK;
 }
 
-HtpStatus ExecCopy(const KernelTensorView& src, const KernelTensorView& dst) noexcept {
+HtpStatus ExecCopy(const KernelTensorView& src, const KernelTensorView& dst) {
   if (src.data == nullptr || dst.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -196,7 +211,7 @@ HtpStatus ExecCopy(const KernelTensorView& src, const KernelTensorView& dst) noe
 
 HtpStatus ExecGetRows(const KernelTensorView& w,
                       const KernelTensorView& indices,
-                      const KernelTensorView& out) noexcept {
+                      const KernelTensorView& out) {
   if (w.data == nullptr || indices.data == nullptr || out.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -225,7 +240,7 @@ HtpStatus ExecGetRows(const KernelTensorView& w,
 
 HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
                       const KernelTensorView& src_rows,
-                      int32_t start_row) noexcept {
+                      int32_t start_row) {
   if (dst_cache.data == nullptr || src_rows.data == nullptr || start_row < 0) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -291,7 +306,7 @@ HtpStatus ExecRmsNorm(const KernelTensorView& x,
                       const KernelTensorView* gamma,
                       float eps,
                       const KernelTensorView& out,
-                      ThreadPool* pool) noexcept {
+                      ThreadPool* pool) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -307,7 +322,7 @@ HtpStatus ExecRmsNorm(const KernelTensorView& x,
       (gamma != nullptr && gamma->dtype == DataType::F32 && gamma->ne[0] == cols);
   const float* gamma_f32 = fast_gamma_f32 ? static_cast<const float*>(gamma->data) : nullptr;
 
-  const size_t min_rows = std::max<size_t>(1u, 4096u / std::max<size_t>(cols, 1u));
+  const size_t min_rows = MinChunkItems(static_cast<double>(cols));
   ParallelFor(pool, rows, min_rows, [&](size_t r_begin, size_t r_end) {
     for (size_t r = r_begin; r < r_end; ++r) {
       const float* xr = px + r * cols;
@@ -342,7 +357,7 @@ inline float SiLUFunc(float v) noexcept {
   return v / (1.0f + std::exp(-v));
 }
 
-HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) noexcept {
+HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -359,7 +374,7 @@ HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) noexc
 HtpStatus ExecSwiGlu(const KernelTensorView& gate,
                      const KernelTensorView& up,
                      const KernelTensorView& out,
-                     ThreadPool* pool) noexcept {
+                     ThreadPool* pool) {
   if (gate.data == nullptr || up.data == nullptr || out.data == nullptr ||
       gate.dtype != DataType::F32 || up.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
@@ -369,7 +384,7 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
   const auto* pg = static_cast<const float*>(gate.data);
   const auto* pu = static_cast<const float*>(up.data);
   auto* po = static_cast<float*>(out.data);
-  ParallelFor(pool, n, 4096u, [&](size_t begin, size_t end) {
+  ParallelFor(pool, n, MinChunkItems(4.0), [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
       po[i] = SiLUFunc(pg[i]) * pu[i];
     }
@@ -380,7 +395,7 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
 HtpStatus ExecMulMat(const KernelTensorView& w,
                      const KernelTensorView& x,
                      const KernelTensorView& out,
-                     ThreadPool* pool) noexcept {
+                     ThreadPool* pool) {
   if (w.data == nullptr || x.data == nullptr || out.data == nullptr) {
     return HTP_STATUS_INVAL_PARAMS;
   }
@@ -402,8 +417,8 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
   const auto* x_base = reinterpret_cast<const float*>(BytePtr(x));
   auto* y_base = reinterpret_cast<float*>(MutBytePtr(out));
 
-  // Avoid thread-dispatch overhead on tiny matmuls while keeping large layers evenly balanced.
-  const size_t min_n_chunk = std::max<size_t>(16u, 8192u / std::max<size_t>(static_cast<size_t>(k) * m, 1u));
+  const double dot_ns = DotNsPerElem() * static_cast<double>(k);
+  const size_t min_n_chunk = MinChunkItems(dot_ns * static_cast<double>(m));
 
   if (m == 1u) {
     ParallelFor(pool, n, min_n_chunk, [&](size_t n_begin, size_t n_end) {
@@ -434,7 +449,7 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
     });
   } else {
     // Tall/narrow case (large m, small n): parallelize across m rows.
-    ParallelFor(pool, m, 2u, [&](size_t m_begin, size_t m_end) {
+    ParallelFor(pool, m, MinChunkItems(dot_ns * static_cast<double>(n)), [&](size_t m_begin, size_t m_end) {
       for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
         const float* x_row = x_base + row_m * k;
         float* y_row = y_base + row_m * n;
@@ -455,7 +470,7 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
                    float freq_scale,
                    uint32_t n_dims_raw,
                    uint32_t mode,
-                   const KernelTensorView& out) noexcept {
+                   const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -561,7 +576,7 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   return HTP_STATUS_OK;
 }
 
-HtpStatus ExecSoftmax(const KernelTensorView& x, const KernelTensorView& out) noexcept {
+HtpStatus ExecSoftmax(const KernelTensorView& x, const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
       out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -603,7 +618,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
                              float scale,
                              uint32_t causal,
                              const KernelTensorView& out,
-                             ThreadPool* pool) noexcept {
+                             ThreadPool* pool) {
   if (q.data == nullptr || k_cache.data == nullptr || v_cache.data == nullptr ||
       out.data == nullptr || q.dtype != DataType::F32 || out.dtype != DataType::F32) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -632,7 +647,9 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
   const bool fast_f32_kv =
       (k_cache.dtype == DataType::F32 && v_cache.dtype == DataType::F32);
   const size_t total_jobs = static_cast<size_t>(n_tok) * n_heads;
-  const size_t min_jobs = (kv_len >= 32) ? 1u : std::max<size_t>(2u, 64u / std::max<int32_t>(kv_len, 1));
+  // Each job visits up to kv_len entries: one dot product, one scaled add and two exp() calls.
+  const double entry_ns = 15.0 + (fast_f32_kv ? 3.0 * DotNsPerElem() : 10.0) * head_dim;
+  const size_t min_jobs = MinChunkItems(entry_ns * static_cast<double>(std::max<int32_t>(kv_len, 1)));
 
   ParallelFor(pool, total_jobs, min_jobs, [&](size_t job_begin, size_t job_end) {
     float acc_stack[256];
