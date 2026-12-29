@@ -341,6 +341,7 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
 }
 
 HtpStatus ExecRoPE(const KernelTensorView& x,
+                   const KernelTensorView* freq_factors,
                    int32_t start_pos,
                    float freq_base,
                    float freq_scale,
@@ -358,6 +359,15 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   uint32_t n_dims = n_dims_raw & ~kRopeFlagNeox;
   if (n_dims == 0 || n_dims > head_dim) {
     n_dims = head_dim;
+  }
+  if (freq_factors != nullptr) {
+    if (freq_factors->data == nullptr || freq_factors->ne[0] < (n_dims / 2u)) {
+      return HTP_STATUS_INVAL_PARAMS;
+    }
+    if (freq_factors->dtype != DataType::F32 && freq_factors->dtype != DataType::F16 &&
+        freq_factors->dtype != DataType::BF16) {
+      return HTP_STATUS_NO_SUPPORT;
+    }
   }
   if (freq_base <= 0.0f) {
     freq_base = 10000.0f;
@@ -377,8 +387,14 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
       if (is_neox) {
         const uint32_t half = n_dims / 2u;
         for (uint32_t i = 0; i < half; ++i) {
-          const float freq =
+          float freq =
               std::pow(freq_base, -static_cast<float>(2u * i) / static_cast<float>(n_dims));
+          if (freq_factors != nullptr) {
+            const float f = ReadElemF32(*freq_factors, i, 0, 0, 0);
+            if (f != 0.0f) {
+              freq /= f;
+            }
+          }
           const float theta = pos * freq;
           const float c = std::cos(theta);
           const float s = std::sin(theta);
@@ -392,8 +408,14 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
         }
       } else {
         for (uint32_t i = 0; i + 1 < n_dims; i += 2) {
-          const float freq =
+          float freq =
               std::pow(freq_base, -static_cast<float>(i) / static_cast<float>(n_dims));
+          if (freq_factors != nullptr) {
+            const float f = ReadElemF32(*freq_factors, i / 2u, 0, 0, 0);
+            if (f != 0.0f) {
+              freq /= f;
+            }
+          }
           const float theta = pos * freq;
           const float c = std::cos(theta);
           const float s = std::sin(theta);
@@ -576,6 +598,7 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
     case HTP_OP_ROPE:
       if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
       return ExecRoPE(srcs[0],
+                      (n_srcs >= 2) ? &srcs[1] : nullptr,
                       op.params[0],
                       UnpackFloatParam(op.params[1]),
                       UnpackFloatParam(op.params[2]),

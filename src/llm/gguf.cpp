@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 
 #if defined(_WIN32)
@@ -26,6 +27,7 @@ namespace {
 constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF" little-endian
 constexpr uint32_t kGgufVersionMin = 2u;
 constexpr uint32_t kGgufVersionMax = 3u;
+constexpr uint32_t kMaxArrayNestingDepth = 16u;
 
 enum GgufValueType : uint32_t {
   GGUF_TYPE_UINT8 = 0,
@@ -54,6 +56,31 @@ enum GgmlTensorType : uint32_t {
   GGML_TYPE_I32 = 26,
   GGML_TYPE_BF16 = 30,
 };
+
+size_t MinValueWireBytes(uint32_t vtype) noexcept {
+  switch (vtype) {
+    case GGUF_TYPE_UINT8:
+    case GGUF_TYPE_INT8:
+    case GGUF_TYPE_BOOL:
+      return 1u;
+    case GGUF_TYPE_UINT16:
+    case GGUF_TYPE_INT16:
+      return 2u;
+    case GGUF_TYPE_UINT32:
+    case GGUF_TYPE_INT32:
+    case GGUF_TYPE_FLOAT32:
+      return 4u;
+    case GGUF_TYPE_UINT64:
+    case GGUF_TYPE_INT64:
+    case GGUF_TYPE_FLOAT64:
+    case GGUF_TYPE_STRING:
+      return 8u;
+    case GGUF_TYPE_ARRAY:
+      return 12u;
+    default:
+      return 0u;
+  }
+}
 
 bool MapGgmlType(uint32_t t, DataType& out) noexcept {
   switch (t) {
@@ -118,6 +145,7 @@ class Reader {
   Reader(const uint8_t* data, size_t size) : data_(data), size_(size) {}
 
   size_t Pos() const noexcept { return pos_; }
+  size_t Remaining() const noexcept { return size_ - pos_; }
 
   bool ReadBytes(void* out, size_t n) noexcept {
     if (n > size_ - pos_) return false;
@@ -135,7 +163,7 @@ class Reader {
 
   bool ReadString(std::string& out) {
     uint64_t len = 0;
-    if (!Read(len) || len > size_ - pos_) return false;
+    if (!Read(len) || len > Remaining()) return false;
     out.resize(static_cast<size_t>(len));
     if (len > 0) {
       std::memcpy(out.data(), data_ + pos_, static_cast<size_t>(len));
@@ -144,7 +172,10 @@ class Reader {
     return true;
   }
 
-  bool SkipValue(uint32_t vtype) {
+  bool SkipValue(uint32_t vtype, uint32_t depth = 0) {
+    if (depth > kMaxArrayNestingDepth) {
+      return false;
+    }
     switch (vtype) {
       case GGUF_TYPE_UINT8:
       case GGUF_TYPE_INT8:
@@ -163,14 +194,19 @@ class Reader {
         return Skip(8);
       case GGUF_TYPE_STRING: {
         uint64_t len = 0;
-        return Read(len) && Skip(static_cast<size_t>(len));
+        if (!Read(len) || len > Remaining()) return false;
+        return Skip(static_cast<size_t>(len));
       }
       case GGUF_TYPE_ARRAY: {
         uint32_t elem_type = 0;
         uint64_t count = 0;
         if (!Read(elem_type) || !Read(count)) return false;
+        const size_t min_elem = MinValueWireBytes(elem_type);
+        if (min_elem == 0 || count > Remaining() / min_elem) {
+          return false;
+        }
         for (uint64_t i = 0; i < count; ++i) {
-          if (!SkipValue(elem_type)) return false;
+          if (!SkipValue(elem_type, depth + 1u)) return false;
         }
         return true;
       }
@@ -228,6 +264,12 @@ class Writer {
     Write<float>(val);
   }
 
+  void WriteKvBool(const std::string& key, bool val) {
+    WriteString(key);
+    Write<uint32_t>(GGUF_TYPE_BOOL);
+    Write<uint8_t>(val ? 1u : 0u);
+  }
+
   void WriteKvString(const std::string& key, const std::string& val) {
     WriteString(key);
     Write<uint32_t>(GGUF_TYPE_STRING);
@@ -278,9 +320,73 @@ class Writer {
   std::vector<uint8_t> buf_;
 };
 
+bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+  if (a > std::numeric_limits<uint64_t>::max() - b) {
+    return false;
+  }
+  out = a + b;
+  return true;
+}
+
+bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+  if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+    return false;
+  }
+  out = a * b;
+  return true;
+}
+
+bool CheckedAlignUpU64(uint64_t value, uint64_t align, uint64_t& out) noexcept {
+  if (align <= 1) {
+    out = value;
+    return true;
+  }
+  const uint64_t rem = value % align;
+  if (rem == 0) {
+    out = value;
+    return true;
+  }
+  return CheckedAddU64(value, align - rem, out);
+}
+
+bool CheckedComputeRowBytes(DataType dt, uint64_t n_cols, uint64_t& out) noexcept {
+  const uint64_t blk = DataTypeBlockSize(dt);
+  const uint64_t blk_bytes = DataTypeBlockBytes(dt);
+  if (blk == 0 || blk_bytes == 0) {
+    return false;
+  }
+  uint64_t padded = 0;
+  if (!CheckedAddU64(n_cols, blk - 1u, padded)) {
+    return false;
+  }
+  return CheckedMulU64(padded / blk, blk_bytes, out);
+}
+
+bool CheckedComputeTensorBytes(DataType dt, const uint64_t ne[4], uint64_t& out) noexcept {
+  uint64_t row_bytes = 0;
+  if (!CheckedComputeRowBytes(dt, ne[0], row_bytes)) {
+    return false;
+  }
+  if (row_bytes > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  uint64_t acc = row_bytes;
+  for (int d = 1; d < 4; ++d) {
+    if (!CheckedMulU64(acc, ne[d], acc)) {
+      return false;
+    }
+  }
+  if (acc > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  out = acc;
+  return true;
+}
+
 uint64_t AlignUpU64(uint64_t value, uint64_t align) noexcept {
-  if (align <= 1) return value;
-  return ((value + align - 1u) / align) * align;
+  uint64_t out = value;
+  (void)CheckedAlignUpU64(value, align, out);
+  return out;
 }
 
 }  // namespace
@@ -498,6 +604,10 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
     return fail("Unsupported GGUF version (expected v2 or v3)");
   }
 
+  if (n_kv > r.Remaining() / 12u) {
+    return fail("GGUF metadata count exceeds buffer size");
+  }
+
   out = GgufFile{};
   out.version = version;
 
@@ -589,6 +699,10 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
         if (!r.Read(elem_type) || !r.Read(count)) {
           return fail("Failed to read GGUF array header");
         }
+        const size_t min_elem = MinValueWireBytes(elem_type);
+        if (min_elem == 0 || count > r.Remaining() / min_elem) {
+          return fail("GGUF array count exceeds remaining buffer");
+        }
         if (elem_type == GGUF_TYPE_STRING) {
           std::vector<std::string> arr;
           arr.reserve(static_cast<size_t>(count));
@@ -612,7 +726,7 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
           mv.value = std::move(arr);
         } else {
           for (uint64_t j = 0; j < count; ++j) {
-            if (!r.SkipValue(elem_type)) return fail("Failed to skip GGUF array element");
+            if (!r.SkipValue(elem_type, 1u)) return fail("Failed to skip GGUF array element");
           }
           continue;
         }
@@ -633,6 +747,10 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
     if (a > 0) out.alignment = a;
   }
 
+  if (n_tensors > r.Remaining() / 24u) {
+    return fail("GGUF tensor count exceeds buffer size");
+  }
+
   out.tensors.reserve(static_cast<size_t>(n_tensors));
   for (uint64_t i = 0; i < n_tensors; ++i) {
     GgufTensorInfo ti{};
@@ -646,6 +764,9 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
       if (!r.Read(ti.ne[d])) {
         return fail("Failed to read GGUF tensor dim");
       }
+      if (ti.ne[d] == 0 || ti.ne[d] > std::numeric_limits<uint32_t>::max()) {
+        return fail("Invalid GGUF tensor dimension");
+      }
     }
     uint32_t ggml_type = 0;
     if (!r.Read(ggml_type) || !r.Read(ti.relative_offset)) {
@@ -654,19 +775,22 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
     if (!MapGgmlType(ggml_type, ti.dtype)) {
       return fail("Unsupported GGUF tensor quantization type");
     }
-    ti.byte_size = ComputeTensorBytes(ti.dtype, ti.ne);
+    if (!CheckedComputeTensorBytes(ti.dtype, ti.ne, ti.byte_size)) {
+      return fail("GGUF tensor size overflow or exceeds 4 GiB limit");
+    }
     out.tensor_index[ti.name] = out.tensors.size();
     out.tensors.push_back(std::move(ti));
   }
 
-  out.data_offset = AlignUpU64(static_cast<uint64_t>(r.Pos()), out.alignment);
-  if (out.data_offset > bytes.length) {
+  if (!CheckedAlignUpU64(static_cast<uint64_t>(r.Pos()), out.alignment, out.data_offset) ||
+      out.data_offset > bytes.length) {
     return fail("GGUF data section out of bounds");
   }
 
   for (auto& ti : out.tensors) {
-    const uint64_t abs_off = out.data_offset + ti.relative_offset;
-    if (abs_off > bytes.length || ti.byte_size > bytes.length - abs_off) {
+    uint64_t abs_off = 0;
+    if (!CheckedAddU64(out.data_offset, ti.relative_offset, abs_off) ||
+        abs_off > bytes.length || ti.byte_size > bytes.length - abs_off) {
       return fail("GGUF tensor payload out of bounds");
     }
     ti.data_ptr = bytes.data + abs_off;
@@ -759,6 +883,16 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
 
   std::vector<RawTensor> tensors;
   tensors.push_back(make_matrix("token_embd.weight", cfg.n_embd, vocab_size, cfg.weight_type));
+  if (!cfg.rope_freqs.empty()) {
+    RawTensor rf;
+    rf.name = "rope_freqs.weight";
+    rf.n_dims = 1;
+    rf.ne[0] = cfg.rope_freqs.size();
+    rf.dtype = DataType::F32;
+    rf.bytes.resize(cfg.rope_freqs.size() * sizeof(float));
+    std::memcpy(rf.bytes.data(), cfg.rope_freqs.data(), rf.bytes.size());
+    tensors.push_back(std::move(rf));
+  }
   for (uint32_t l = 0; l < cfg.n_layers; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     tensors.push_back(make_vec(p + "attn_norm.weight", cfg.n_embd, 1.0f, false));
@@ -821,6 +955,10 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   ++n_kv;
   w.WriteKvF32(arch + ".rope.freq_base", cfg.rope_freq_base);
   ++n_kv;
+  if (!cfg.rope_scaling_type.empty()) {
+    w.WriteKvString(arch + ".rope.scaling.type", cfg.rope_scaling_type);
+    ++n_kv;
+  }
   w.WriteKvStringArray("tokenizer.ggml.tokens", vocab);
   ++n_kv;
   w.WriteKvI32("tokenizer.ggml.bos_token_id", cfg.bos_token_id);
@@ -830,6 +968,14 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
 
   if (!cfg.tokenizer_model.empty()) {
     w.WriteKvString("tokenizer.ggml.model", cfg.tokenizer_model);
+    ++n_kv;
+  }
+  if (!cfg.tokenizer_pre.empty()) {
+    w.WriteKvString("tokenizer.ggml.pre", cfg.tokenizer_pre);
+    ++n_kv;
+  }
+  if (cfg.add_bos_token >= 0) {
+    w.WriteKvBool("tokenizer.ggml.add_bos_token", cfg.add_bos_token != 0);
     ++n_kv;
   }
   if (!cfg.custom_merges.empty()) {

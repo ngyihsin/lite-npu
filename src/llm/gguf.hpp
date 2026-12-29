@@ -63,7 +63,7 @@ struct GgufFile {
 };
 
 // Cross-platform read-only memory-mapped file (POSIX mmap / Windows MapViewOfFile)
-// for zero-copy GGUF model loading without copying the full file into heap RAM.
+// for GGUF model loading without copying the full file into an extra heap buffer.
 class MappedFile {
  public:
   MappedFile() noexcept = default;
@@ -91,7 +91,7 @@ class MappedFile {
 #endif
 };
 
-// Parses a GGUF v2/v3 binary buffer in memory (zero-copy tensor data_ptr views).
+// Parses a GGUF v2/v3 binary buffer in memory (non-owning tensor data_ptr views).
 bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error = nullptr);
 
 // Spec parameters for generating a valid synthetic GGUF v3 binary.
@@ -115,6 +115,10 @@ struct SyntheticLlamaConfig {
   bool attention_biases = false;
   bool qk_norm = false;
   std::string tokenizer_model;
+  std::string tokenizer_pre;
+  int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
+  std::string rope_scaling_type;
+  std::vector<float> rope_freqs;
   std::vector<std::string> custom_vocab;
   std::vector<std::string> custom_merges;
   std::vector<float> custom_scores;

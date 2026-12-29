@@ -371,4 +371,76 @@ TEST_CASE(RoPENeoxVsNormal) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
+TEST_CASE(RoPEWithFreqFactors) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_TRUE(xpcom::Succeeded(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH)));
+
+    const BackendKind backends[] = {BackendKind::Cpu, BackendKind::HexagonHtp};
+    for (BackendKind kind : backends) {
+      auto dev = sdk::CreateDevice(rt.Get(), kind);
+      ASSERT_TRUE(dev != nullptr);
+
+      const std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+      const std::vector<float> freqs = {2.0f, 8.0f};
+
+      xpcom::ComPtr<IComputeGraph> g;
+      ASSERT_TRUE(xpcom::Succeeded(dev->CreateGraph(g.Put())));
+
+      xpcom::ComPtr<ITensor> tx, tf;
+      ASSERT_TRUE(xpcom::Succeeded(
+          g->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, 4, 1, 1), tx.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(
+          g->CreateNodeTensor(TensorDesc::Make1D(DataType::F32, 2), tf.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(tx->WriteData(AsBytes(x))));
+      ASSERT_TRUE(xpcom::Succeeded(tf->WriteData(AsBytes(freqs))));
+
+      RoPEParams rp_norm{};
+      rp_norm.start_pos = 3;
+      rp_norm.freq_base = 10000.0f;
+      rp_norm.freq_scale = 1.0f;
+      rp_norm.n_dims = 4;
+
+      RoPEParams rp_neox = rp_norm;
+      rp_neox.SetNeox(true);
+
+      xpcom::ComPtr<IRoPEFreqExt> ext;
+      ASSERT_TRUE(xpcom::Succeeded(
+          g->QueryInterface(xpcom::InterfaceId<IRoPEFreqExt>(),
+                            reinterpret_cast<void**>(ext.Put()))));
+      ASSERT_TRUE(ext != nullptr);
+
+      xpcom::ComPtr<ITensor> out_norm, out_neox;
+      ASSERT_TRUE(xpcom::Succeeded(ext->RoPEWithFreqs(tx.Get(), tf.Get(), rp_norm, out_norm.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(ext->RoPEWithFreqs(tx.Get(), tf.Get(), rp_neox, out_neox.Put())));
+      ASSERT_TRUE(xpcom::Succeeded(g->Compile()));
+      ASSERT_TRUE(xpcom::Succeeded(g->Compute()));
+
+      std::vector<float> y_norm(4, 0.0f);
+      std::vector<float> y_neox(4, 0.0f);
+      ASSERT_TRUE(xpcom::Succeeded(out_norm->ReadData(AsMutBytes(y_norm))));
+      ASSERT_TRUE(xpcom::Succeeded(out_neox->ReadData(AsMutBytes(y_neox))));
+
+      // i=0 -> freq = 1.0 / 2.0 = 0.5, theta0 = 1.5
+      // i=1 -> freq = 0.01 / 8.0 = 0.00125, theta1 = 0.00375
+      const float c0 = std::cos(1.5f);
+      const float s0 = std::sin(1.5f);
+      const float c1 = std::cos(0.00375f);
+      const float s1 = std::sin(0.00375f);
+
+      EXPECT_NEAR(y_norm[0], x[0] * c0 - x[1] * s0, 1e-5);
+      EXPECT_NEAR(y_norm[1], x[0] * s0 + x[1] * c0, 1e-5);
+      EXPECT_NEAR(y_norm[2], x[2] * c1 - x[3] * s1, 1e-5);
+      EXPECT_NEAR(y_norm[3], x[2] * s1 + x[3] * c1, 1e-5);
+
+      EXPECT_NEAR(y_neox[0], x[0] * c0 - x[2] * s0, 1e-5);
+      EXPECT_NEAR(y_neox[2], x[0] * s0 + x[2] * c0, 1e-5);
+      EXPECT_NEAR(y_neox[1], x[1] * c1 - x[3] * s1, 1e-5);
+      EXPECT_NEAR(y_neox[3], x[1] * s1 + x[3] * c1, 1e-5);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
 int main() { return litenpu_test::RunAll("test_npu_ops"); }

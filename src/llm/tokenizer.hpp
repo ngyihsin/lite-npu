@@ -19,9 +19,15 @@ enum class TokenizerKind {
   SentencePiece = 2,
 };
 
+enum class PreTokenizerKind {
+  Gpt2 = 0,
+  Llama3 = 1,
+  Qwen2 = 2,
+};
+
 // GGUF-backed tokenizer supporting:
 // - Byte-level BPE ("gpt2": Llama 3, Qwen2/2.5/3, SmolLM2, GPT-2)
-// - SentencePiece ("llama": Llama 1/2, Mistral, Gemma, TinyLlama)
+// - SentencePiece ("llama": Llama 1/2, Mistral, TinyLlama)
 // - Legacy greedy prefix matching fallback for synthetic test GGUFs without merges/scores.
 class GgufTokenizer {
  public:
@@ -35,6 +41,7 @@ class GgufTokenizer {
   bool IsEndOfGeneration(int32_t token_id) const noexcept;
 
   TokenizerKind Kind() const noexcept { return kind_; }
+  PreTokenizerKind PreKind() const noexcept { return pre_kind_; }
   int32_t BosId() const noexcept { return bos_id_; }
   int32_t EosId() const noexcept { return eos_id_; }
   int32_t UnkId() const noexcept { return unk_id_; }
@@ -49,6 +56,7 @@ class GgufTokenizer {
   void EncodeGreedySegment(std::string_view segment, std::vector<int32_t>& out) const;
 
   TokenizerKind kind_ = TokenizerKind::GreedyFallback;
+  PreTokenizerKind pre_kind_ = PreTokenizerKind::Gpt2;
   std::vector<std::string> vocab_;
   std::vector<float> scores_;
   std::vector<int32_t> token_types_;

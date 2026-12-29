@@ -365,6 +365,7 @@ struct ModelInfo {
   int32_t eos_token_id = 2;
   char architecture[32] = {};
   char model_name[64] = {};
+  bool add_bos_token = true;
 };
 
 struct ContextParams {

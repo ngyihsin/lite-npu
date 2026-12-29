@@ -1,8 +1,11 @@
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "litenpu/sdk.hpp"
@@ -420,6 +423,681 @@ TEST_CASE(Qwen2AndQwen3WithKQuantsTiedWeightsAndMmap) {
 
       std::remove(tmp_path.c_str());
     }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+namespace {
+
+std::string TestToGpt2Bpe(std::string_view raw) {
+  std::string out;
+  auto encode_cp = [&](uint32_t cp) {
+    if (cp < 0x80u) {
+      out.push_back(static_cast<char>(cp));
+    } else {
+      out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  };
+  auto map_byte = [](uint8_t b) -> uint32_t {
+    if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174) return b;
+    uint32_t idx = 0;
+    for (uint32_t c = 0; c < b; ++c) {
+      const bool direct = (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || c >= 174;
+      if (!direct) ++idx;
+    }
+    return 256u + idx;
+  };
+  for (unsigned char ch : raw) {
+    encode_cp(map_byte(ch));
+  }
+  return out;
+}
+
+// Helper for crafting minimal raw GGUF buffers for malformed-input regression tests.
+struct RawGgufBuf {
+  std::vector<uint8_t> data;
+
+  template <typename T>
+  void Push(T v) {
+    const size_t off = data.size();
+    data.resize(off + sizeof(T));
+    std::memcpy(data.data() + off, &v, sizeof(T));
+  }
+
+  void PushStr(const std::string& s) {
+    Push<uint64_t>(static_cast<uint64_t>(s.size()));
+    data.insert(data.end(), s.begin(), s.end());
+  }
+};
+
+}  // namespace
+
+// Regression test for review item #1: stale priority-queue merges in both BPE and SPM.
+TEST_CASE(BpeAndSpmStaleMergeRegression) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    // 1. BPE stale merge: "b c" (rank 0) merges before "a b" (rank 1).
+    // Once node 1 grows from "b" to "bc", the queued candidate (0,1) must be rejected
+    // as stale rather than merging "a" + "bc" into "abc" (which has NO merge rule!).
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "gpt-2";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      cfg.custom_vocab = {
+          "<s>", "</s>", "a", "b", "c", "ab", "bc", "abc",
+      };
+      cfg.custom_merges = {
+          "b c",  // rank 0
+          "a b",  // rank 1 (NO "a bc" merge!)
+      };
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "abc", false, toks)));
+      // Must be ["a" (2), "bc" (6)], NOT ["abc" (7)].
+      ASSERT_EQ(toks.size(), 2u);
+      EXPECT_EQ(toks[0], 2);
+      EXPECT_EQ(toks[1], 6);
+    }
+
+    // 2. SentencePiece stale merge: "b"+"c" (-1.0) merges before "a"+"b" (-2.0).
+    // Stale (a, b) with score -2.0 must NOT beat ("▁", "a") (-3.0) to form "abc" (-50.0).
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "llama";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      cfg.custom_vocab = {
+          "<s>", "</s>", "\xE2\x96\x81", "a", "b", "c", "ab", "bc", "abc", "\xE2\x96\x81" "a",
+      };
+      cfg.custom_scores = {
+          0.0f, 0.0f, -10.0f, -10.0f, -10.0f, -10.0f, -2.0f, -1.0f, -50.0f, -3.0f,
+      };
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "abc", false, toks)));
+      // Must be ["▁a" (9), "bc" (7)], NOT ["▁" (2), "abc" (8)].
+      ASSERT_EQ(toks.size(), 2u);
+      EXPECT_EQ(toks[0], 9);
+      EXPECT_EQ(toks[1], 7);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for review item #2: Llama 3 / Qwen2 / GPT-2 pre-tokenizer rules & UTF-8 classes.
+TEST_CASE(PreTokenizerLlama3Qwen2Gpt2AndUtf8) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    auto make_bpe_vocab_with_pieces = [](const std::vector<std::string>& raw_pieces,
+                                         std::vector<std::string>& vocab,
+                                         std::vector<std::string>& merges) {
+      std::unordered_map<std::string, bool> seen_vocab;
+      std::unordered_map<std::string, bool> seen_merge;
+      auto add_vocab = [&](const std::string& tok) {
+        if (seen_vocab.emplace(tok, true).second) {
+          vocab.push_back(tok);
+        }
+      };
+      add_vocab("<|begin_of_text|>");
+      add_vocab("<|end_of_text|>");
+      // Add all 256 byte tokens first so any raw byte is representable.
+      for (int b = 0; b < 256; ++b) {
+        std::string raw(1, static_cast<char>(b));
+        add_vocab(TestToGpt2Bpe(raw));
+      }
+      // Build full-piece merges left-to-right so each piece merges cleanly if kept in one chunk.
+      for (const std::string& raw : raw_pieces) {
+        if (raw.size() <= 1) continue;
+        std::string cur = TestToGpt2Bpe(std::string_view(raw.data(), 1));
+        for (size_t i = 1; i < raw.size(); ++i) {
+          std::string next_b = TestToGpt2Bpe(std::string_view(raw.data() + i, 1));
+          std::string merged = cur + next_b;
+          std::string rule = cur + " " + next_b;
+          if (seen_merge.emplace(rule, true).second) {
+            merges.push_back(std::move(rule));
+          }
+          add_vocab(merged);
+          cur = std::move(merged);
+        }
+      }
+    };
+
+    auto decode_pieces = [](IModel* model, const std::vector<int32_t>& ids) {
+      std::vector<std::string> pieces;
+      for (int32_t id : ids) {
+        xpcom::ComPtr<xpcom::IBuffer> buf;
+        if (xpcom::Succeeded(model->TokenToPiece(id, buf.Put())) && buf) {
+          pieces.emplace_back(reinterpret_cast<const char*>(buf->Data()), buf->Size());
+        }
+      }
+      return pieces;
+    };
+
+    // 1. Llama 3 pre-tokenizer on punctuation/newline/code/CJK strings.
+    {
+      const std::vector<std::string> pieces = {
+          "Line", " one", ".\n\n", " two", "!\n",
+          "def", " main", "(self", "):\n", "   ", " return", " self", ".value", "\n",
+          "foo", "_bar", "(baz", ").", "get", "(\"", "key", "\")",
+          "\xE4\xBD\xA0\xE5\xA5\xBD",                        // 你好
+          "\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C",            // ，世界
+          "\xEF\xBC\x81",                                    // ！ (CJK exclamation)
+          // Tempting cross-boundary piece that MUST NOT merge because ， is punctuation:
+          "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C",
+      };
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "llama3";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      make_bpe_vocab_with_pieces(pieces, cfg.custom_vocab, cfg.custom_merges);
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      auto check_chunks = [&](const std::string& input, const std::vector<std::string>& expected) {
+        std::vector<int32_t> toks;
+        ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), input, false, toks)));
+        const auto got = decode_pieces(model.Get(), toks);
+        ASSERT_EQ(got.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+          EXPECT_EQ(got[i], expected[i]);
+        }
+      };
+
+      check_chunks("Line one.\n\nLine two!\n",
+                   {"Line", " one", ".\n\n", "Line", " two", "!\n"});
+      check_chunks("def main(self):\n    return self.value\n",
+                   {"def", " main", "(self", "):\n", "   ", " return", " self", ".value", "\n"});
+      check_chunks("foo_bar(baz).get(\"key\")",
+                   {"foo", "_bar", "(baz", ").", "get", "(\"", "key", "\")"});
+      // Note: in Llama 3, [^\r\n\p{L}\p{N}]?\p{L}+ attaches leading '，' onto '世界',
+      // while '你好' stays separate from '，' (proving UTF-8 CJK letters vs punctuation works).
+      check_chunks("\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\xEF\xBC\x81",
+                   {"\xE4\xBD\xA0\xE5\xA5\xBD",
+                    "\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C",
+                    "\xEF\xBC\x81"});
+    }
+
+    // 2. Qwen2 pre-tokenizer splits every digit individually (\p{N}), even when "20" is mergeable.
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.architecture = "qwen2";
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "qwen2";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      make_bpe_vocab_with_pieces({"20", "25", "2025"}, cfg.custom_vocab, cfg.custom_merges);
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "2025", false, toks)));
+      const auto got = decode_pieces(model.Get(), toks);
+      ASSERT_EQ(got.size(), 4u);
+      EXPECT_EQ(got[0], "2");
+      EXPECT_EQ(got[1], "0");
+      EXPECT_EQ(got[2], "2");
+      EXPECT_EQ(got[3], "5");
+    }
+
+    // 3. GPT-2 pre-tokenizer does NOT attach '.' onto following letters ("foo.bar" -> "foo",".","bar").
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      cfg.tokenizer_model = "gpt2";
+      cfg.tokenizer_pre = "gpt-2";
+      cfg.bos_token_id = 0;
+      cfg.eos_token_id = 1;
+      make_bpe_vocab_with_pieces({"foo", "bar", ".bar"}, cfg.custom_vocab, cfg.custom_merges);
+
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      std::vector<int32_t> toks;
+      ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "foo.bar", false, toks)));
+      const auto got = decode_pieces(model.Get(), toks);
+      ASSERT_EQ(got.size(), 3u);
+      EXPECT_EQ(got[0], "foo");
+      EXPECT_EQ(got[1], ".");
+      EXPECT_EQ(got[2], "bar");
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for review items #3 and #4: reject unsupported architectures and RoPE scaling types.
+TEST_CASE(UnsupportedArchitectureAndRopeScalingRejected) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    const char* bad_archs[] = {"gemma", "gemma2", "phi3", "unknown_arch"};
+    for (const char* arch : bad_archs) {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.architecture = arch;
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr);
+      EXPECT_TRUE(model == nullptr);
+      EXPECT_EQ(hr, xpcom::Result::ErrNotImplemented);
+    }
+
+    const char* bad_scaling[] = {"yarn", "longrope"};
+    for (const char* st : bad_scaling) {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.architecture = "llama";
+      cfg.rope_scaling_type = st;
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr);
+      EXPECT_TRUE(model == nullptr);
+      EXPECT_EQ(hr, xpcom::Result::ErrNotImplemented);
+    }
+
+    // "linear" scaling is supported and must load cleanly.
+    {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.architecture = "llama";
+      cfg.rope_scaling_type = "linear";
+      cfg.n_layers = 1;
+      cfg.n_embd = 32;
+      cfg.n_heads = 2;
+      cfg.n_kv_heads = 2;
+      cfg.n_ff = 64;
+      cfg.weight_type = DataType::F32;
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto model = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr);
+      EXPECT_EQ(hr, xpcom::Result::Ok);
+      ASSERT_TRUE(model != nullptr);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for review item #4: Llama 3.1/3.2 rope_freqs.weight end-to-end on CPU & Hexagon.
+TEST_CASE(Llama3RopeFreqsWeightEndToEnd) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+
+    DeviceConfig hex_cfg{};
+    hex_cfg.transport = HexagonTransportMode::Simulator;
+    hex_cfg.enable_fusion = true;
+    auto hex_dev = sdk::CreateBestDevice(rt.Get(), hex_cfg);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(hex_dev != nullptr);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    llm::SyntheticLlamaConfig base_cfg{};
+    base_cfg.architecture = "llama";
+    base_cfg.vocab_size = 32;
+    base_cfg.n_layers = 1;
+    base_cfg.n_embd = 64;
+    base_cfg.n_heads = 4;  // head_dim = 16 -> head_dim/2 = 8
+    base_cfg.n_kv_heads = 2;
+    base_cfg.n_ff = 128;
+    base_cfg.weight_type = DataType::F32;
+    base_cfg.seed = 999;
+
+    llm::SyntheticLlamaConfig scaled_cfg = base_cfg;
+    scaled_cfg.rope_freqs = {1.0f, 1.0f, 2.0f, 4.0f, 8.0f, 8.0f, 16.0f, 32.0f};
+
+    auto base_gguf = llm::BuildSyntheticLlamaGguf(base_cfg);
+    auto scaled_gguf = llm::BuildSyntheticLlamaGguf(scaled_cfg);
+
+    auto base_cpu = sdk::LoadModelFromMemory(
+        rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(base_gguf.data(), base_gguf.size()));
+    auto scaled_cpu = sdk::LoadModelFromMemory(
+        rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(scaled_gguf.data(), scaled_gguf.size()));
+    auto scaled_hex = sdk::LoadModelFromMemory(
+        rt.Get(), hex_dev.Get(), xpcom::ByteSlice(scaled_gguf.data(), scaled_gguf.size()));
+    ASSERT_TRUE(base_cpu != nullptr);
+    ASSERT_TRUE(scaled_cpu != nullptr);
+    ASSERT_TRUE(scaled_hex != nullptr);
+
+    const std::vector<int32_t> prompt = {1, 4, 5, 9, 10};
+    ContextParams cparams{};
+    cparams.max_seq_len = 32;
+
+    auto eval_logits = [&](IModel* m) {
+      xpcom::ComPtr<IInferenceContext> ctx;
+      EXPECT_EQ(m->CreateContext(cparams, ctx.Put()), xpcom::Result::Ok);
+      EXPECT_EQ(ctx->EvalTokens(Int32Slice(prompt.data(), prompt.size())), xpcom::Result::Ok);
+      std::vector<float> logits(base_cfg.vocab_size, 0.0f);
+      EXPECT_EQ(ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())), xpcom::Result::Ok);
+      return logits;
+    };
+
+    const auto logits_base = eval_logits(base_cpu.Get());
+    const auto logits_scaled_cpu = eval_logits(scaled_cpu.Get());
+    const auto logits_scaled_hex = eval_logits(scaled_hex.Get());
+
+    float max_diff_from_base = 0.0f;
+    for (uint32_t i = 0; i < base_cfg.vocab_size; ++i) {
+      EXPECT_NEAR(logits_scaled_cpu[i], logits_scaled_hex[i], 1e-4);
+      max_diff_from_base =
+          std::max(max_diff_from_base, std::fabs(logits_scaled_cpu[i] - logits_base[i]));
+    }
+    EXPECT_TRUE(max_diff_from_base > 1e-4f);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for review items #5 and #6: malformed GGUF counts, overflows, nesting, block_count.
+TEST_CASE(MalformedGgufRejectedSafely) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    auto expect_reject = [&](const std::vector<uint8_t>& buf) {
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto m = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(buf.data(), buf.size()), {}, &hr);
+      EXPECT_TRUE(m == nullptr);
+      EXPECT_TRUE(xpcom::Failed(hr));
+    };
+
+    // 1. Tensor dimension product overflow (2^32 * 2^32 would wrap to 0 in unchecked uint64).
+    {
+      RawGgufBuf b;
+      b.Push<uint32_t>(0x46554747u);
+      b.Push<uint32_t>(3u);
+      b.Push<uint64_t>(1u);  // n_tensors
+      b.Push<uint64_t>(0u);  // n_kv
+      b.PushStr("t");
+      b.Push<uint32_t>(2u);
+      b.Push<uint64_t>(0x100000000ULL);
+      b.Push<uint64_t>(0x100000000ULL);
+      b.Push<uint32_t>(0u);  // F32
+      b.Push<uint64_t>(0u);
+      b.data.resize(b.data.size() + 64, 0);
+      expect_reject(b.data);
+    }
+
+    // 2. Zero tensor dimension.
+    {
+      RawGgufBuf b;
+      b.Push<uint32_t>(0x46554747u);
+      b.Push<uint32_t>(3u);
+      b.Push<uint64_t>(1u);
+      b.Push<uint64_t>(0u);
+      b.PushStr("z");
+      b.Push<uint32_t>(2u);
+      b.Push<uint64_t>(0u);
+      b.Push<uint64_t>(4u);
+      b.Push<uint32_t>(0u);
+      b.Push<uint64_t>(0u);
+      b.data.resize(b.data.size() + 64, 0);
+      expect_reject(b.data);
+    }
+
+    // 3. Huge int32 array count (0x100000000) in tiny buffer -> must NOT OOM/throw.
+    {
+      RawGgufBuf b;
+      b.Push<uint32_t>(0x46554747u);
+      b.Push<uint32_t>(3u);
+      b.Push<uint64_t>(0u);  // n_tensors
+      b.Push<uint64_t>(1u);  // n_kv
+      b.PushStr("arr");
+      b.Push<uint32_t>(9u);  // GGUF_TYPE_ARRAY
+      b.Push<uint32_t>(5u);  // GGUF_TYPE_INT32
+      b.Push<uint64_t>(0x100000000ULL);
+      expect_reject(b.data);
+    }
+
+    // 4. Huge n_tensors in tiny buffer.
+    {
+      RawGgufBuf b;
+      b.Push<uint32_t>(0x46554747u);
+      b.Push<uint32_t>(3u);
+      b.Push<uint64_t>(0x100000000ULL);
+      b.Push<uint64_t>(0u);
+      expect_reject(b.data);
+    }
+
+    // 5. Deeply nested arrays (depth 32) -> rejected cleanly without stack overflow.
+    {
+      RawGgufBuf b;
+      b.Push<uint32_t>(0x46554747u);
+      b.Push<uint32_t>(3u);
+      b.Push<uint64_t>(0u);  // n_tensors
+      b.Push<uint64_t>(1u);  // n_kv
+      b.PushStr("nest");
+      b.Push<uint32_t>(9u);  // GGUF_TYPE_ARRAY
+      for (int d = 0; d < 32; ++d) {
+        b.Push<uint32_t>(9u);  // elem_type = ARRAY
+        b.Push<uint64_t>(1u);  // count = 1
+      }
+      b.Push<uint32_t>(0u);  // UINT8
+      b.Push<uint64_t>(1u);
+      b.Push<uint8_t>(42u);
+      expect_reject(b.data);
+    }
+
+    // 6. Huge llama.block_count = 0xffffffffu in a valid small GGUF -> must NOT try to alloc 515 GiB.
+    {
+      RawGgufBuf b;
+      b.Push<uint32_t>(0x46554747u);
+      b.Push<uint32_t>(3u);
+      b.Push<uint64_t>(1u);  // 1 tensor (token_embd.weight)
+      b.Push<uint64_t>(4u);  // n_kv
+      // general.architecture = "llama"
+      b.PushStr("general.architecture");
+      b.Push<uint32_t>(8u);
+      b.PushStr("llama");
+      // llama.block_count = 0xffffffff
+      b.PushStr("llama.block_count");
+      b.Push<uint32_t>(4u);
+      b.Push<uint32_t>(0xffffffffu);
+      // llama.attention.head_count = 2
+      b.PushStr("llama.attention.head_count");
+      b.Push<uint32_t>(4u);
+      b.Push<uint32_t>(2u);
+      // llama.embedding_length = 4
+      b.PushStr("llama.embedding_length");
+      b.Push<uint32_t>(4u);
+      b.Push<uint32_t>(4u);
+      // token_embd.weight [4, 2] F32 = 32 bytes
+      b.PushStr("token_embd.weight");
+      b.Push<uint32_t>(2u);
+      b.Push<uint64_t>(4u);
+      b.Push<uint64_t>(2u);
+      b.Push<uint32_t>(0u);  // F32
+      b.Push<uint64_t>(0u);
+      b.data.resize(((b.data.size() + 31u) / 32u) * 32u + 32u, 0);
+      expect_reject(b.data);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for review item #7: tokenizer.ggml.add_bos_token & versioned ModelInfo::struct_size.
+TEST_CASE(AddBosTokenAndVersionedModelInfo) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    auto load_info = [&](const llm::SyntheticLlamaConfig& cfg) {
+      auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto m = sdk::LoadModelFromMemory(
+          rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      EXPECT_TRUE(m != nullptr);
+      ModelInfo mi{};
+      EXPECT_EQ(m->GetModelInfo(&mi), xpcom::Result::Ok);
+      return mi;
+    };
+
+    // Llama defaults to add_bos_token = true, unless overridden to false.
+    llm::SyntheticLlamaConfig llama_default{};
+    llama_default.n_layers = 1;
+    llama_default.n_embd = 32;
+    llama_default.n_heads = 2;
+    llama_default.n_kv_heads = 2;
+    llama_default.n_ff = 64;
+    llama_default.weight_type = DataType::F32;
+    EXPECT_TRUE(load_info(llama_default).add_bos_token);
+
+    llm::SyntheticLlamaConfig llama_nobos = llama_default;
+    llama_nobos.add_bos_token = 0;
+    EXPECT_FALSE(load_info(llama_nobos).add_bos_token);
+
+    // Qwen2 defaults to add_bos_token = false when omitted.
+    llm::SyntheticLlamaConfig qwen_default = llama_default;
+    qwen_default.architecture = "qwen2";
+    EXPECT_FALSE(load_info(qwen_default).add_bos_token);
+
+    // Versioned struct_size backwards compatibility: older caller passing smaller struct_size
+    // must not have bytes past caller_size overwritten.
+    auto gguf = llm::BuildSyntheticLlamaGguf(llama_nobos);
+    auto model = sdk::LoadModelFromMemory(
+        rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    ASSERT_TRUE(model != nullptr);
+
+    ModelInfo old_caller{};
+    const uint32_t old_size = static_cast<uint32_t>(offsetof(ModelInfo, add_bos_token));
+    old_caller.struct_size = old_size;
+    old_caller.add_bos_token = true;  // sentinel (model has false; must remain untouched!)
+    ASSERT_EQ(model->GetModelInfo(&old_caller), xpcom::Result::Ok);
+    EXPECT_EQ(old_caller.struct_size, old_size);
+    EXPECT_EQ(old_caller.n_embd, 32u);
+    EXPECT_TRUE(old_caller.add_bos_token);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+// Regression test for review item #8: Generate stops cleanly when KV context is full.
+TEST_CASE(GenerateStopsWhenContextIsFull) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu_dev != nullptr);
+
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.n_layers = 1;
+    cfg.n_embd = 32;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.n_ff = 64;
+    cfg.weight_type = DataType::F32;
+
+    auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+    auto model = sdk::LoadModelFromMemory(
+        rt.Get(), cpu_dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    ASSERT_TRUE(model != nullptr);
+
+    ContextParams cparams{};
+    cparams.max_seq_len = 8;
+    xpcom::ComPtr<IInferenceContext> ctx;
+    ASSERT_EQ(model->CreateContext(cparams, ctx.Put()), xpcom::Result::Ok);
+
+    const std::vector<int32_t> prompt = {1, 4, 5};  // 3 prompt tokens -> 5 KV slots left -> 6 tokens generated
+    GenerationParams gparams{};
+    gparams.max_new_tokens = 20;
+    gparams.stop_token_id = 999999;  // never stop on EOS
+    gparams.sampling.temperature = 0.0f;
+
+    std::string generated;
+    GenerationStats stats{};
+    uint32_t streamed = 0;
+    ASSERT_EQ(sdk::GenerateWithCallback(
+                  ctx.Get(),
+                  prompt,
+                  gparams,
+                  [&](int32_t /*id*/, xpcom::StringView /*piece*/) {
+                    ++streamed;
+                    return true;
+                  },
+                  generated,
+                  &stats),
+              xpcom::Result::Ok);
+
+    EXPECT_EQ(stats.generated_tokens, 6u);
+    EXPECT_EQ(streamed, 6u);
+    uint32_t pos = 0;
+    ASSERT_EQ(ctx->GetCurrentPosition(&pos), xpcom::Result::Ok);
+    EXPECT_EQ(pos, 8u);
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }

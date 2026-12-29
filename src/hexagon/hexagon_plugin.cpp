@@ -273,7 +273,8 @@ class HexagonTensor final : public xpcom::Implements<HexagonTensor, ITensor> {
   xpcom::ComPtr<IDeviceBuffer> buffer_;
 };
 
-class HexagonComputeGraph final : public xpcom::Implements<HexagonComputeGraph, IComputeGraph> {
+class HexagonComputeGraph final
+    : public xpcom::Implements<HexagonComputeGraph, IComputeGraph, IRoPEFreqExt> {
  public:
   HexagonComputeGraph(xpcom::ComPtr<INpuDevice> device,
                       std::shared_ptr<HexagonSession> session)
@@ -418,6 +419,13 @@ class HexagonComputeGraph final : public xpcom::Implements<HexagonComputeGraph, 
   XPCOM_METHOD_IMPL(xpcom::Result) RoPE(ITensor* x,
                                         RoPEParams params,
                                         ITensor** out_tensor) override {
+    return RoPEWithFreqs(x, nullptr, params, out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) RoPEWithFreqs(ITensor* x,
+                                                 ITensor* freq_factors,
+                                                 RoPEParams params,
+                                                 ITensor** out_tensor) override {
     XPCOM_ENSURE_ARG_POINTER(x);
     XPCOM_ENSURE_ARG_POINTER(out_tensor);
     TensorDesc xd{};
@@ -431,7 +439,11 @@ class HexagonComputeGraph final : public xpcom::Implements<HexagonComputeGraph, 
     desc.params[2] = core::PackFloatParam(params.freq_scale);
     desc.params[3] = static_cast<int32_t>(params.Dims());
     desc.params[4] = params.IsNeox() ? 1 : 0;
-    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    if (freq_factors != nullptr) {
+      RecordOpWithDesc(desc, {x, freq_factors}, {*out_tensor});
+    } else {
+      RecordOpWithDesc(desc, {x}, {*out_tensor});
+    }
     return xpcom::Result::Ok;
   }
 
