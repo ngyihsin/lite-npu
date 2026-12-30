@@ -219,6 +219,7 @@ struct AvxTraits {
   static constexpr int kMax = kMaxValue;
   static constexpr bool kSigned = kIsSigned;             // otherwise the format has mins
   static constexpr size_t kWeightsPerScale = kPerScale;  // 16 or 32, also for the mins
+  static constexpr bool kPer16 = kPerScale == 16u;
 };
 
 // Products of 32 weights and activations, added in pairs. They fit in 16 bits: 2 * 128 * 127 < 32768.
@@ -273,7 +274,6 @@ inline void ForEach256(const void* row, size_t k, Fn&& fn) noexcept {
 
 template <typename Block, typename Traits>
 inline float DotRow(const void* row, const Int8Row& act, size_t k) noexcept {
-  constexpr bool kPer16 = Traits::kWeightsPerScale == 16u;
   __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};  // lanes as in SumGroups, or one per group of 32
   ForEach256<Block>(row, k, [&](AvxWeights256& u, size_t first, size_t groups) {
     const float* act_scales = act.scales + first;
@@ -300,7 +300,7 @@ inline float DotRow(const void* row, const Int8Row& act, size_t k) noexcept {
     }
     __m256i sum[2];
     SumGroups<Traits::kMax>(pairs, sum);
-    if constexpr (kPer16) {
+    if constexpr (Traits::kPer16) {
       const __m256i order = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
       __m256i act_sum[2];
       if constexpr (!Traits::kSigned) {
@@ -326,7 +326,7 @@ inline float DotRow(const void* row, const Int8Row& act, size_t k) noexcept {
       }
     }
   });
-  return HsumPs8(kPer16 ? _mm256_add_ps(acc[0], acc[1]) : acc[0]);
+  return HsumPs8(Traits::kPer16 ? _mm256_add_ps(acc[0], acc[1]) : acc[0]);
 }
 
 template <typename Block, typename Traits>

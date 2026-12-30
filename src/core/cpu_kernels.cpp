@@ -399,6 +399,11 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
   return HTP_STATUS_OK;
 }
 
+// MulMat handles prompt tokens in tiles of this many.
+constexpr size_t kTile = kInt8PanelRows;
+// With fewer tokens than this in a tile, one at a time is faster than a panel.
+constexpr size_t kMinPanelTokens = 4;
+
 HtpStatus ExecMulMat(const KernelTensorView& w,
                      const KernelTensorView& x,
                      const KernelTensorView& out,
@@ -426,8 +431,6 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
 
   // Tokens are handled in tiles of up to 8, so that a weight row is only read, and in int8 panels only unpacked, once
   // for all of them.
-  constexpr size_t kTile = kInt8PanelRows;
-  constexpr size_t kMinPanelTokens = 4;  // below this, one token at a time is faster
   const size_t tiles = (m + kTile - 1u) / kTile;
   const auto tile_tokens = [&](size_t t) noexcept { return std::min<size_t>(m - t * kTile, kTile); };
 
