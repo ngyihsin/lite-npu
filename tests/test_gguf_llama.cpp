@@ -1469,6 +1469,251 @@ TEST_CASE(SmallKvCachesStayCloseToF32) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
+namespace {
+
+xpcom::ComPtr<IInferenceContext> MakeKvContext(IModel* model, DataType k, DataType v, uint32_t len = 32) {
+  ContextExParams p{};
+  p.max_seq_len = len;
+  p.k_cache_type = k;
+  p.v_cache_type = v;
+  return sdk::CreateContextEx(model, p);
+}
+
+std::vector<float> EvalForLogits(IInferenceContext* ctx, const std::vector<int32_t>& tokens, size_t vocab) {
+  std::vector<float> logits(vocab);
+  EXPECT_EQ(ctx->EvalTokens(Int32Slice(tokens.data(), tokens.size())), xpcom::Result::Ok);
+  EXPECT_EQ(ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())), xpcom::Result::Ok);
+  return logits;
+}
+
+double WorstDifference(const std::vector<float>& a, const std::vector<float>& b) {
+  double worst = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(double{a[i]} - b[i]));
+  return worst;
+}
+
+KvCacheStats KvStats(IInferenceContext* ctx) {
+  KvCacheStats s{};
+  EXPECT_EQ(xpcom::QueryInterface<IKvCacheExt>(ctx)->GetKvCacheStats(&s), xpcom::Result::Ok);
+  return s;
+}
+
+}  // namespace
+
+// With one layer, a token's key and value depend only on the token and its position. So here, unlike in a
+// real model, a shifted cache must equal the cache of the shorter text.
+TEST_CASE(ShiftedKvCacheMatchesShorterText) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      auto dev = sdk::CreateDevice(rt.Get(), backend);
+      ASSERT_TRUE(dev != nullptr);
+      for (int variant = 0; variant < 3; ++variant) {
+        llm::SyntheticLlamaConfig cfg{};
+        cfg.n_layers = 1;
+        cfg.n_embd = 128;  // head size 32
+        cfg.weight_type = DataType::F32;
+        if (variant == 1) {
+          cfg.rope_freqs.assign(16, 1.0f);
+          for (size_t i = 8; i < 16; ++i) cfg.rope_freqs[i] = 4.0f;
+        }
+        if (variant == 2) cfg.architecture = "qwen2";  // the other RoPE layout
+        const auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+        auto model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+        ASSERT_TRUE(model != nullptr);
+
+        const std::vector<int32_t> text = {1, 5, 9, 13, 4, 8, 22, 31, 17, 40, 3, 11};
+        const std::vector<int32_t> shorter = {1, 5, 8, 22, 31, 17, 40, 3, 11};  // without 9, 13, 4
+        const std::vector<int32_t> next = {7, 19};
+        const auto shifted = [&](DataType k, DataType v) {
+          auto ctx = MakeKvContext(model.Get(), k, v);
+          (void)EvalForLogits(ctx.Get(), text, cfg.vocab_size);
+          EXPECT_EQ(xpcom::QueryInterface<IKvCacheExt>(ctx.Get())->ShiftKvCache(2, 3), xpcom::Result::Ok);
+          EXPECT_EQ(KvStats(ctx.Get()).current_pos, 9u);
+          return EvalForLogits(ctx.Get(), next, cfg.vocab_size);
+        };
+        const auto fresh = [&](DataType k, DataType v, const std::vector<int32_t>& tokens) {
+          auto ctx = MakeKvContext(model.Get(), k, v);
+          (void)EvalForLogits(ctx.Get(), tokens, cfg.vocab_size);
+          return EvalForLogits(ctx.Get(), next, cfg.vocab_size);
+        };
+        const auto diff = [&](DataType k, DataType v) {
+          return WorstDifference(shifted(k, v), fresh(k, v, shorter));
+        };
+        const double exact = diff(DataType::F32, DataType::F32);
+        const double effect = WorstDifference(fresh(DataType::F32, DataType::F32, text),
+                                              fresh(DataType::F32, DataType::F32, shorter));
+        EXPECT_TRUE(exact < 1e-4);
+        EXPECT_TRUE(effect > 100.0 * exact && effect > 0.01);
+        EXPECT_TRUE(diff(DataType::F32, DataType::Q4_0) < 1e-4);  // values are only copied
+        EXPECT_TRUE(diff(DataType::F16, DataType::F16) < 0.01);
+        EXPECT_TRUE(diff(DataType::Q8_0, DataType::Q8_0) < 0.25 * effect);
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(TruncateSaveAndLoadKvCache) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      auto dev = sdk::CreateDevice(rt.Get(), backend);
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_embd = 128;
+      const auto load = [&](const llm::SyntheticLlamaConfig& c) {
+        const auto gguf = llm::BuildSyntheticLlamaGguf(c);
+        return sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      };
+      auto model = load(cfg);
+      llm::SyntheticLlamaConfig other_cfg = cfg;
+      other_cfg.seed = 777;
+      auto other_model = load(other_cfg);
+      ASSERT_TRUE(model != nullptr && other_model != nullptr);
+
+      const std::vector<int32_t> start = {1, 5, 9, 13, 4};
+      const std::vector<int32_t> next = {7, 19, 2};
+      const DataType q8 = DataType::Q8_0;
+      const DataType f16 = DataType::F16;
+      auto ctx = MakeKvContext(model.Get(), q8, f16);
+      auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx.Get());
+      ASSERT_TRUE(cache != nullptr);
+      const auto start_logits = EvalForLogits(ctx.Get(), start, cfg.vocab_size);
+      xpcom::ComPtr<xpcom::IBuffer> state;
+      ASSERT_EQ(cache->SaveState(state.Put()), xpcom::Result::Ok);
+      const auto expected = EvalForLogits(ctx.Get(), next, cfg.vocab_size);
+
+      // Truncating brings back the earlier position exactly.
+      EXPECT_EQ(cache->TruncateKvCache(9), xpcom::Result::ErrOutOfRange);
+      EXPECT_EQ(cache->TruncateKvCache(5), xpcom::Result::Ok);
+      EXPECT_TRUE(EvalForLogits(ctx.Get(), next, cfg.vocab_size) == expected);
+
+      // So does loading, also into a context of another length, and right away for the logits.
+      auto longer = MakeKvContext(model.Get(), q8, f16, 50);
+      auto longer_cache = xpcom::QueryInterface<IKvCacheExt>(longer.Get());
+      EXPECT_EQ(longer_cache->LoadState(state->AsByteSlice()), xpcom::Result::Ok);
+      std::vector<float> logits(cfg.vocab_size);
+      EXPECT_EQ(longer->GetLogits(MutableFloatSlice(logits.data(), logits.size())), xpcom::Result::Ok);
+      EXPECT_TRUE(logits == start_logits);
+      EXPECT_TRUE(EvalForLogits(longer.Get(), next, cfg.vocab_size) == expected);
+
+      const auto try_load = [&](IModel* m, DataType k, DataType v, uint32_t len) {
+        auto c = MakeKvContext(m, k, v, len);
+        return xpcom::QueryInterface<IKvCacheExt>(c.Get())->LoadState(state->AsByteSlice());
+      };
+      EXPECT_EQ(try_load(model.Get(), q8, f16, 5), xpcom::Result::Ok);
+      EXPECT_EQ(try_load(model.Get(), q8, f16, 4), xpcom::Result::ErrOutOfRange);
+      EXPECT_EQ(try_load(model.Get(), f16, f16, 32), xpcom::Result::ErrInvalidArg);
+      EXPECT_EQ(try_load(model.Get(), q8, q8, 32), xpcom::Result::ErrInvalidArg);
+      EXPECT_EQ(try_load(other_model.Get(), q8, f16, 32), xpcom::Result::ErrInvalidArg);
+
+      // Damaged data is rejected, and leaves the context as it was.
+      const std::vector<uint8_t> good(state->Data(), state->Data() + state->Size());
+      const auto rejected = [&](const std::vector<uint8_t>& bytes) {
+        return cache->LoadState(xpcom::ByteSlice(bytes.data(), bytes.size())) == xpcom::Result::ErrInvalidArg;
+      };
+      for (size_t size : {size_t{0}, size_t{47}, size_t{48}, size_t{60}, good.size() - 1u}) {
+        EXPECT_TRUE(rejected(std::vector<uint8_t>(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(size))));
+      }
+      auto bad = good;
+      bad.push_back(0);
+      EXPECT_TRUE(rejected(bad));
+      for (size_t i = 0; i < 48u; ++i) {  // every header byte
+        bad = good;
+        bad[i] ^= 0x01u;
+        EXPECT_TRUE(rejected(bad) || i / 4u == 10u);  // a wrong token count may be ErrOutOfRange instead
+        bad[i] ^= 0x81u;
+        EXPECT_TRUE(cache->LoadState(xpcom::ByteSlice(bad.data(), bad.size())) != xpcom::Result::Ok);
+      }
+      bad = good;
+      bad[48 + 3] = 0x80;  // a negative token ID
+      EXPECT_TRUE(rejected(bad));
+      bad = good;
+      bad[48] = 64;  // the first ID past the vocabulary
+      EXPECT_TRUE(rejected(bad));
+      const float nan = std::nanf("");
+      bad = good;
+      std::memcpy(bad.data() + 48 + 5 * 4, &nan, sizeof(nan));  // the first logit
+      EXPECT_TRUE(rejected(bad));
+      EXPECT_EQ(KvStats(ctx.Get()).current_pos, 8u);
+      EXPECT_EQ(cache->TruncateKvCache(5), xpcom::Result::Ok);
+      EXPECT_TRUE(EvalForLogits(ctx.Get(), next, cfg.vocab_size) == expected);
+
+      // An empty cache can be saved too.
+      EXPECT_EQ(cache->TruncateKvCache(0), xpcom::Result::Ok);
+      EXPECT_EQ(cache->SaveState(state.Put()), xpcom::Result::Ok);
+      EXPECT_EQ(cache->LoadState(state->AsByteSlice()), xpcom::Result::Ok);
+      EXPECT_EQ(KvStats(ctx.Get()).current_pos, 0u);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(ContextShiftAndKvCacheStats) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.n_embd = 128;
+    const auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+    auto model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    ASSERT_TRUE(model != nullptr);
+    auto ctx = MakeKvContext(model.Get(), DataType::Q8_0, DataType::F16, 16);
+    auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx.Get());
+
+    const std::vector<int32_t> prompt = {1, 5, 9, 13, 4, 8, 22, 31, 17, 40};
+    const auto generate = [&](uint32_t shift, uint32_t keep) {
+      GenerationExParams p{};
+      p.max_new_tokens = 60;
+      p.temperature = 0.0f;
+      p.stop_token_id = 1 << 20;  // never
+      p.context_shift = shift;
+      p.context_keep = keep;
+      std::string text;
+      GenerationStats stats{};
+      EXPECT_EQ(sdk::GenerateExWithCallback(
+                    ctx.Get(), prompt, p, [](int32_t, xpcom::StringView) { return true; }, text, &stats),
+                xpcom::Result::Ok);
+      return stats.generated_tokens;
+    };
+    EXPECT_EQ(generate(0, 0), 7u);  // six more fit, and one is sampled after the last
+    KvCacheStats s = KvStats(ctx.Get());
+    EXPECT_EQ(s.current_pos, 16u);
+    EXPECT_EQ(s.last_reused_tokens, 0u);
+    EXPECT_EQ(generate(1, 3), 60u);
+    EXPECT_EQ(KvStats(ctx.Get()).last_reused_tokens, 9u);
+    EXPECT_EQ(generate(1, 3), 60u);
+    s = KvStats(ctx.Get());
+    EXPECT_TRUE(s.last_reused_tokens >= 3u);  // the kept tokens are still there
+    EXPECT_EQ(s.total_reused_tokens, uint64_t{9} + s.last_reused_tokens);
+    EXPECT_EQ(generate(1, 16), 7u);  // everything is kept, so nothing can be dropped
+    EXPECT_EQ(generate(1, 0), 60u);
+
+    EXPECT_TRUE(s.k_cache_type == DataType::Q8_0 && s.v_cache_type == DataType::F16);
+    EXPECT_EQ(s.max_seq_len, 16u);
+    // 2 layers * 2 KV heads * 16 positions * (34 + 64) bytes per row of 32
+    EXPECT_EQ(s.allocated_bytes, uint64_t{2 * 2 * 16 * (34 + 64)});
+
+    KvCacheStats partial{};
+    partial.struct_size = offsetof(KvCacheStats, current_pos);
+    partial.current_pos = 12345u;
+    EXPECT_EQ(cache->GetKvCacheStats(&partial), xpcom::Result::Ok);
+    EXPECT_EQ(partial.max_seq_len, 16u);
+    EXPECT_EQ(partial.current_pos, 12345u);
+    EXPECT_EQ(cache->GetKvCacheStats(nullptr), xpcom::Result::ErrInvalidPointer);
+
+    const uint32_t pos = KvStats(ctx.Get()).current_pos;
+    EXPECT_EQ(cache->ShiftKvCache(pos + 1u, 0), xpcom::Result::ErrOutOfRange);
+    EXPECT_EQ(cache->ShiftKvCache(1, pos), xpcom::Result::ErrOutOfRange);
+    EXPECT_EQ(cache->ShiftKvCache(1, 0xFFFFFFFFu), xpcom::Result::ErrOutOfRange);
+    EXPECT_EQ(cache->ShiftKvCache(1, pos - 1u), xpcom::Result::Ok);  // drops all after the first
+    EXPECT_EQ(KvStats(ctx.Get()).current_pos, 1u);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
 TEST_CASE(CreateContextExChecksItsArguments) {
   {
     auto rt = sdk::AcquireRuntime();

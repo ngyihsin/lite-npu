@@ -464,9 +464,23 @@ struct GenerationExParams {
   float frequency_penalty = 0.0f;   // subtracted once per earlier occurrence
   float presence_penalty = 0.0f;    // subtracted once if the token occurred at all
   uint32_t repeat_last_n = 64;      // how many tokens the three penalties look back, prompt included
-  uint32_t reuse_kv_prefix = 1;     // 0 = evaluate the whole prompt again
+  uint32_t reuse_kv_prefix = 1;     // 0 = evaluate the whole prompt again, for example after a context shift
   uint64_t seed = 42;
   StringViewSlice stop_strings{};   // generation ends before the first of these; none may be empty
+  uint32_t context_shift = 0;       // 1 = when the context is full, drop older tokens and go on
+  uint32_t context_keep = 0;        // how many tokens at the start are never dropped by that
+};
+
+// Filled in by IKvCacheExt::GetKvCacheStats. Passed by pointer; the caller sets struct_size.
+struct KvCacheStats {
+  uint32_t struct_size = sizeof(KvCacheStats);
+  DataType k_cache_type = DataType::F32;
+  DataType v_cache_type = DataType::F32;
+  uint32_t max_seq_len = 0;
+  uint32_t current_pos = 0;
+  uint32_t last_reused_tokens = 0;  // by the last GenerateEx call
+  uint64_t total_reused_tokens = 0;
+  uint64_t allocated_bytes = 0;
 };
 
 struct GenerationStats {
@@ -712,6 +726,8 @@ static_assert(std::is_standard_layout_v<ContextParams>);
 static_assert(std::is_standard_layout_v<SamplingParams>);
 static_assert(std::is_standard_layout_v<GenerationParams>);
 static_assert(std::is_standard_layout_v<GenerationStats>);
+static_assert(std::is_standard_layout_v<KvCacheStats>);
+static_assert(std::is_trivially_copyable_v<KvCacheStats>);
 static_assert(std::is_standard_layout_v<ContextExParams>);
 static_assert(std::is_trivially_copyable_v<ContextExParams>);
 static_assert(std::is_standard_layout_v<ChatMessage>);

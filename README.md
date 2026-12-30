@@ -159,7 +159,16 @@ The KV cache holds keys and values as `F32` by default. `--kv-type`, or `Context
 
 The error is measured against the same model with `F32` weights, so it includes the weights' own rounding; differences of about 0.02 are noise. `q4_0` clearly costs accuracy: 0.34 instead of 0.07 on SmolLM2-135M. `q8_0` and `q4_0` need a head size that is a multiple of 32. `--cache-type-k` and `--cache-type-v` set keys and values separately.
 
-These use the `IModelContextExt`, `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+### Saving and shifting the KV cache
+
+`IKvCacheExt`, queried from an `IInferenceContext`, truncates, shifts, saves and restores the cache.
+
+- **`--prompt-cache <file>`** loads the cache at the start and saves it at the end, so a long prompt is processed only once. The file must come from the same model and cache types; otherwise it is ignored with a warning, and replaced at the end. It contains the text of the conversation as token IDs, so treat it as private.
+- **`--context-shift`** lets generation go on when the context is full: it drops the older half of the tokens, except the first `--keep <n>`. `--chat` always does this and keeps the system message. If a new message does not fit, it forgets the oldest turns.
+
+After a shift, the remaining tokens still carry some influence of the dropped ones, so the output can differ from that of the shorter text.
+
+These use the `IModelContextExt`, `IKvCacheExt`, `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 
