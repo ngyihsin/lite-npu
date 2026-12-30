@@ -46,34 +46,46 @@ int CharSize(std::string_view s) {
   return size;
 }
 
-// Types of JSON values, as bits.
-constexpr unsigned kNull = 1, kBool = 2, kNumber = 4, kString = 8, kArray = 16, kObject = 32, kAnyType = 63;
-
 unsigned TypeOf(const Json& value) {
   switch (value.type) {
-    case Json::Type::Null: return kNull;
-    case Json::Type::Bool: return kBool;
+    case Json::Type::Null: return kNullValue;
+    case Json::Type::Bool: return kBoolValue;
     case Json::Type::Int:
-    case Json::Type::Float: return kNumber;
-    case Json::Type::String: return kString;
-    case Json::Type::Array: return kArray;
-    case Json::Type::Object: return kObject;
+    case Json::Type::Float: return kNumberValue;
+    case Json::Type::String: return kStringValue;
+    case Json::Type::Array: return kArrayValue;
+    case Json::Type::Object: return kObjectValue;
   }
-  return kAnyType;
+  return kAnyValue;
+}
+
+// What a reference such as #/$defs/name points to, or null. Names with ~ or % are left out.
+const Json* FindReference(const Json& root, std::string_view ref) {
+  if (ref.substr(0, 2) != "#/" || ref.find_first_of("~%") != std::string_view::npos) return nullptr;
+  const Json* at = &root;
+  for (ref.remove_prefix(1); at != nullptr && !ref.empty();) {
+    const size_t end = std::min(ref.find('/', 1), ref.size());
+    at = at->Find(std::string(ref.substr(1, end - 1u)));
+    ref.remove_prefix(end);
+  }
+  return at;
 }
 
 // The types that a JSON schema allows. Any, if it does not say so in a simple way.
-unsigned SchemaTypes(const Json* schema, int depth = 0) {
-  if (schema == nullptr || depth > 8) return kAnyType;
+unsigned SchemaTypes(const Json& root, const Json* schema, int depth = 0) {
+  if (schema == nullptr || depth > 8) return kAnyValue;
   const auto named = [](const std::string& name) {
-    return name == "null"                          ? kNull
-           : name == "boolean"                     ? kBool
-           : name == "integer" || name == "number" ? kNumber
-           : name == "string"                      ? kString
-           : name == "array"                       ? kArray
-           : name == "object"                      ? kObject
-                                                   : kAnyType;
+    return name == "null"                          ? kNullValue
+           : name == "boolean"                     ? kBoolValue
+           : name == "integer" || name == "number" ? kNumberValue
+           : name == "string"                      ? kStringValue
+           : name == "array"                       ? kArrayValue
+           : name == "object"                      ? kObjectValue
+                                                   : kAnyValue;
   };
+  if (const Json* ref = schema->Find("$ref"); ref != nullptr) {
+    return SchemaTypes(root, FindReference(root, ref->string), depth + 1);
+  }
   unsigned types = 0;
   if (const Json* type = schema->Find("type"); type != nullptr) {
     if (type->IsString()) return named(type->string);
@@ -86,28 +98,11 @@ unsigned SchemaTypes(const Json* schema, int depth = 0) {
     for (const char* key : {"anyOf", "oneOf"}) {
       const Json* options = schema->Find(key);
       for (size_t i = 0; options != nullptr && i < options->array.size(); ++i) {
-        types |= SchemaTypes(&options->array[i], depth + 1);
+        types |= SchemaTypes(root, &options->array[i], depth + 1);
       }
     }
   }
-  return types != 0 ? types : kAnyType;
-}
-
-// Turns the text of a value into JSON. What does not fit the types stays a string.
-std::string ValueToJson(std::string_view text, unsigned types) {
-  std::string_view word = text;
-  word.remove_prefix(CountSpaces(word));
-  while (!word.empty() && IsSpace(word.back())) word.remove_suffix(1);
-  // Templates write these the way Python does.
-  if ((types & kBool) != 0 && word == "True") return "true";
-  if ((types & kBool) != 0 && word == "False") return "false";
-  if ((types & kNull) != 0 && word == "None") return "null";
-  Json value;
-  std::string error;
-  if (ParseJson(word, value, error) && ((types & kString) == 0 || (!value.IsString() && (types & TypeOf(value)) != 0))) {
-    return std::string(word);
-  }
-  return JsonToString(Json::String(text));
+  return types != 0 ? types : kAnyValue;
 }
 
 Json CallJson(const ReplyCall& call, bool whole) {
@@ -124,6 +119,28 @@ Json CallJson(const ReplyCall& call, bool whole) {
 }
 
 }  // namespace
+
+unsigned XmlValueTypes(const Json& parameters, const std::string& name) {
+  const Json* properties = parameters.Find("properties");
+  return SchemaTypes(parameters, properties != nullptr ? properties->Find(name) : nullptr);
+}
+
+// Turns the text of a value into JSON. What does not fit the types stays a string.
+std::string XmlValueToJson(std::string_view text, unsigned types) {
+  std::string_view word = text;
+  word.remove_prefix(CountSpaces(word));
+  while (!word.empty() && IsSpace(word.back())) word.remove_suffix(1);
+  // Templates write these the way Python does.
+  if ((types & kBoolValue) != 0 && word == "True") return "true";
+  if ((types & kBoolValue) != 0 && word == "False") return "false";
+  if ((types & kNullValue) != 0 && word == "None") return "null";
+  Json value;
+  std::string error;
+  if (ParseJson(word, value, error) && ((types & kStringValue) == 0 || (!value.IsString() && (types & TypeOf(value)) != 0))) {
+    return std::string(word);
+  }
+  return JsonToString(Json::String(text));
+}
 
 bool IsPlainToolName(std::string_view name) {
   return !name.empty() && std::all_of(name.begin(), name.end(), IsNameChar);
@@ -846,6 +863,7 @@ bool ChatReply::NextPythonCall(Cursor& c) {
   scan_ = c.at;
   open_.clear();
   quote_char_ = 0;
+  in_marked_text_ = false;
   python_ = true;
   state_ = State::Whole;
   return true;
@@ -902,6 +920,7 @@ bool ChatReply::StepHeader() {
       scan_ = c.at;
       open_.clear();
       quote_char_ = 0;
+      in_marked_text_ = false;
       python_ = true;
       state_ = State::Whole;
       ok = true;
@@ -1011,12 +1030,13 @@ bool ChatReply::StepWhole() {
     const Match quote = quote_ != nullptr ? Test(scan_, *quote_) : Match::No;
     if (quote == Match::Partial) return false;
     if (quote == Match::Yes) {
-      quote_char_ = quote_char_ == 0 ? 'q' : quote_char_ == 'q' ? '\0' : quote_char_;
+      in_marked_text_ = !in_marked_text_;
       scan_ += quote_->text.size() - 1u;
       continue;
     }
+    if (in_marked_text_) continue;
     if (quote_char_ != 0) {
-      if (quote_char_ != 'q' && c == '\\') {
+      if (c == '\\') {
         if (scan_ + 1u >= buffer_.size()) break;
         ++scan_;
       } else if (c == quote_char_) {
@@ -1142,8 +1162,7 @@ bool ChatReply::StepXml() {
       at_ = parameter.at;
       const ReplyCall& call = calls_.back();
       const auto tool = std::find_if(tools_.begin(), tools_.end(), [&](const ReplyTool& t) { return t.name == call.name; });
-      const Json* properties = tool != tools_.end() ? tool->parameters.Find("properties") : nullptr;
-      value_types_ = SchemaTypes(properties != nullptr ? properties->Find(name) : nullptr);
+      value_types_ = tool != tools_.end() ? XmlValueTypes(tool->parameters, name) : kAnyValue;
       value_begins_ = true;
       EmitArguments((call.arguments.size() > 1u ? ", " : "") + JsonToString(Json::String(name)) + ": ");
       state_ = State::XmlValue;
@@ -1170,7 +1189,7 @@ bool ChatReply::StepXml() {
 
 // Reads a value up to its closing tag. A string is passed on while it arrives.
 bool ChatReply::StepXmlValue() {
-  const bool is_string = value_types_ == kString;
+  const bool is_string = value_types_ == kStringValue;
   if (value_begins_) {
     if (at_ == buffer_.size()) return false;
     value_begins_ = false;
@@ -1207,7 +1226,7 @@ bool ChatReply::StepXmlValue() {
       EmitArguments("\"");
     } else {
       const size_t size = scan_ > at_ ? scan_ - at_ : 0u;
-      EmitArguments(ValueToJson(std::string_view(buffer_).substr(at_, size), value_types_));
+      EmitArguments(XmlValueToJson(std::string_view(buffer_).substr(at_, size), value_types_));
     }
     at_ = scan_ + close.size();
     state_ = State::Xml;

@@ -30,6 +30,16 @@ enum class ReasoningFormat { None, Think, MistralThink, Gemma4, Harmony };
 // Finds out both from the markers in a chat template.
 std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view template_source);
 
+// Types of JSON values, as bits.
+constexpr unsigned kNullValue = 1, kBoolValue = 2, kNumberValue = 4, kStringValue = 8, kArrayValue = 16,
+                   kObjectValue = 32, kAnyValue = 63;
+
+// How ChatReply reads a parameter in the QwenXml format, where values are plain text: which types it takes into account,
+// from the schema of all parameters, and the JSON that it makes of a text. It never leaves out a type that the schema
+// allows.
+unsigned XmlValueTypes(const Json& parameters, const std::string& name);
+std::string XmlValueToJson(std::string_view text, unsigned types);
+
 // Whether a name can be written without quotes, as some formats do.
 bool IsPlainToolName(std::string_view name);
 
@@ -196,6 +206,7 @@ class ChatReply {
   JsonStream json_;
   std::string open_;            // brackets, for calls that are not JSON
   char quote_char_ = 0;
+  bool in_marked_text_ = false;  // between two of quote_
   unsigned value_types_ = 0;    // of the parameter that StepXmlValue reads
   bool value_begins_ = false;
   bool value_on_own_line_ = false;

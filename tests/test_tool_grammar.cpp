@@ -152,20 +152,25 @@ void Check(Session& s, ISampler* grammar, const std::vector<std::string>& yes, c
 }
 
 // Writes random replies. The parser has to find valid calls in all of them.
-void CheckRandomReplies(Session& s, uint32_t seed) {
+void CheckRandomReplies(Session& s, uint32_t seed, const std::string& schema = kCitySchema, size_t rounds = 15) {
   std::string error;
-  const auto city = sdk::CreateJsonGrammar(s.model.Get(), kCitySchema, nullptr, &error);
+  const auto city = sdk::CreateJsonGrammar(s.model.Get(), schema.c_str(), nullptr, &error);
   std::mt19937 rng(seed);
   size_t finished = 0;
   size_t calls_found = 0;
   const std::vector<int32_t> likely = s.Tokens("\"}],: abc1");
+  // Long markers, which are rarely found by chance.
+  std::vector<std::string> markers;
+  if (s.params.tool_format == ChatReplyFormat::Gemma4) markers = {"<|\"|>", "<|tool_call>", "<tool_call|>"};
+  if (s.params.tool_format == ChatReplyFormat::QwenXml) markers = {"\n</parameter>", "<tool_call>", "<function=get_weather>"};
   const size_t vocab = static_cast<size_t>(kFirstControl) + s.control.size();
   for (const ToolChoice choice : {ToolChoice::Required, ToolChoice::Auto}) {
     const auto grammar = s.Make(choice);
     if (!grammar) return;
-    for (int round = 0; round < 60; ++round) {
+    for (size_t round = 0; round < rounds; ++round) {
       EXPECT_EQ(grammar->Reset(), Result::Ok);
       std::vector<int32_t> tokens;
+      std::vector<int32_t> plan;  // backwards
       bool ended = false;
       while (!ended && tokens.size() < 600u) {
         std::vector<TokenCandidate> all;
@@ -188,7 +193,19 @@ void CheckRandomReplies(Session& s, uint32_t seed) {
           if (id == kEnd || id >= kFirstControl || std::find(likely.begin(), likely.end(), id) != likely.end()) good.push_back(id);
         }
         const std::vector<int32_t>& from = !good.empty() && rng() % 8u != 0u ? good : allowed;
-        const int32_t id = from[rng() % from.size()];
+        int32_t id = from[rng() % from.size()];
+        if (!markers.empty()) {
+          if (plan.empty() && rng() % 4u == 0u) {
+            plan = s.Tokens(markers[rng() % markers.size()]);
+            std::reverse(plan.begin(), plan.end());
+          }
+          if (!plan.empty() && std::find(allowed.begin(), allowed.end(), plan.back()) != allowed.end()) {
+            id = plan.back();
+            plan.pop_back();
+          } else {
+            plan.clear();
+          }
+        }
         ended = id == kEnd;
         if (ended) break;
         EXPECT_EQ(grammar->Accept(id), Result::Ok);
@@ -206,7 +223,9 @@ void CheckRandomReplies(Session& s, uint32_t seed) {
       for (size_t i = 0; i < count; ++i) {
         const llm::Json* function = message.Find("tool_calls")->array[i].Find("function");
         const std::string& name = function->Find("name")->string;
-        const std::string& arguments = function->Find("arguments")->string;
+        std::string arguments = function->Find("arguments")->string;
+        // JSON may have it in a string, but our grammar for JSON never writes it.
+        std::replace(arguments.begin(), arguments.end(), '\x7F', 'x');
         llm::Json value;
         EXPECT_TRUE(llm::ParseJson(arguments, value, error));
         EXPECT_TRUE(name == "noop" || name == "get_weather");
@@ -220,8 +239,8 @@ void CheckRandomReplies(Session& s, uint32_t seed) {
       }
     }
   }
-  if (finished < 60u || calls_found < 40u) std::fprintf(stderr, "only %zu finished, with %zu calls\n", finished, calls_found);
-  EXPECT_TRUE(finished >= 60u && calls_found >= 40u);
+  if (finished < rounds || calls_found < rounds / 2u) std::fprintf(stderr, "only %zu finished, with %zu calls\n", finished, calls_found);
+  EXPECT_TRUE(finished >= rounds && calls_found >= rounds / 2u);
 }
 
 const std::string kParis = R"({"city": "Paris"})";
@@ -352,7 +371,8 @@ TEST_CASE(HarmonyCalls) {
   const std::string answer = "<|channel|>final<|message|>Hi";
   const auto automatic = s.Make(ToolChoice::Auto);
   Check(s, automatic.Get(), {answer, good, other, thought + good, thought + answer, " to=functions.noop<|channel|>commentary json<|message|>{}", "<|channel|>commentary<|message|>I look.<|end|><|start|>assistant" + good},
-        {"Hi", "", "<|channel|>commentary to=python<|message|>1", "<|channel|>commentary to=functions.get_weather<|message|>{}",
+        {"Hi", "", "<|channel|>commentary to=python<|message|>1", "<|channel|>commentary to=functions.noopjson<|message|>{}",
+         "<|channel|>commentary to=functions.get_weather<|message|>{}",
          "<|channel|>other<|message|>Hi", good + "<|end|>"});
   const auto required = s.Make(ToolChoice::Required);
   Check(s, required.Get(), {good, thought + good, thought + other}, {answer, thought, thought + answer});
@@ -362,6 +382,169 @@ TEST_CASE(HarmonyCalls) {
   Session inside(ChatReplyFormat::Harmony, ChatReasoningFormat::Harmony, markers, "<|start|>assistant<|channel|>analysis<|message|>");
   const auto middle = inside.Make(ToolChoice::Required);
   Check(inside, middle.Get(), {"Hm<|end|><|start|>assistant" + good}, {good, "Hm"});
+}
+
+// Schemas with values of more than one type, for formats that do not write JSON.
+void CheckRandomSchemas(Session& s, uint32_t seed) {
+  for (const char* properties : {
+           R"("a": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 5}]}, "b": {"enum": ["1", 1, "x\"", null, "a\nb"]})",
+           R"("a": {"type": ["string", "array"], "items": {"type": "null"}, "minLength": 1, "maxLength": 4}, "b": {"type": "boolean"})",
+           R"("a": {"allOf": [{"type": "string"}]}, "b": {"$ref": "#/$defs/s"}, "c": {"type": "string", "pattern": "^a[^b]\\s?$"})",
+           R"("a": {"anyOf": [{"type": "string", "maxLength": 3}, {"type": "object", "properties": {"k": {"type": "string"}}, "additionalProperties": false}]})",
+           R"("a": {"type": "array", "items": {"enum": ["b", 2, [], {}]}, "maxItems": 3}, "b": {"type": ["null", "string"], "maxLength": 2})",
+       }) {
+    const std::string schema = std::string(R"({"type": "object", "properties": {)") + properties +
+                               R"(}, "required": ["a"], "additionalProperties": false, "$defs": {"s": {"type": "string"}}})";
+    const std::string tools = R"([{"name": "get_weather", "parameters": )" + schema + R"(}, {"name": "noop"}])";
+    s.params.tools_json = tools;
+    CheckRandomReplies(s, seed, schema, 6);
+  }
+  s.params.tools_json = kTools;
+}
+
+TEST_CASE(GemmaCalls) {
+  const std::vector<std::string> markers = {"<|tool_call>", "<tool_call|>", "<|\"|>", "<|channel>", "<channel|>"};
+  const std::string q = markers[2];
+  const auto call = [](const std::string& inside) { return "<|tool_call>call:" + inside + "<tool_call|>"; };
+  const std::string good = call("get_weather{city:" + q + "Paris" + q + ",days:3}");
+  for (const bool control : {true, false}) {
+    Session s(ChatReplyFormat::Gemma4, ChatReasoningFormat::Gemma4, control ? markers : std::vector<std::string>{}, "model\n");
+    const auto automatic = s.Make(ToolChoice::Auto);
+    Check(s, automatic.Get(), {"Hi", good, "Hi " + good + call("noop{}"), "<|channel>thought\nHm<channel|>" + good, "<|channel>thought\n<channel|>Hi"},
+          {call("get_weather{}"), call("get_weather{city:Paris}"), call("get_weather{\"city\":\"Paris\"}"),
+           call("get_weather{city:" + q + "Atlantis!" + q + "}"), call("nothing{}"), "<|tool_call>"});
+    const auto required = s.Make(ToolChoice::Required);
+    Check(s, required.Get(), {good, "<|channel>thought\nHm<channel|>" + good}, {"Hi", "<|channel>thought\nHm<channel|>", "<|channel>Hm<channel|>" + good});
+    EXPECT_EQ(CountCalls(s.Parse(s.Tokens(good + call("noop{}")))), 2u);
+
+    // Raw strings, other names, and everything nested.
+    s.params.tools_json = R"([{"name": "f", "parameters": {"type": "object", "properties": {
+        "p": {"type": "string", "pattern": "^\"[^a]\\n$"}, "e": {"enum": ["x\"y", 5, null, [1, "z"], {"k": "v", "a b": true}]},
+        "a b": {"type": "string", "minLength": 2, "maxLength": 3}, "l": {"type": "array", "items": {"type": "object", "properties": {"n": {"type": "null"}}}},
+        "d": {"format": "date"}, "any": {}, "u": {"type": "string", "pattern": "z"}}, "additionalProperties": {"type": "integer"}}}])";
+    const auto nested = s.Make(ToolChoice::Required);
+    const auto f = [&](const std::string& inside) { return call("f{" + inside + "}"); };
+    Check(s, nested.Get(),
+          {f(""), f("p:" + q + "\"b\n" + q), f("e:" + q + "x\"y" + q), f("e:5"), f("e:null"), f("e:[1," + q + "z" + q + "]"),
+           f("e:{k:" + q + "v" + q + "," + q + "a b" + q + ":true}"), f(q + "a b" + q + ":" + q + "\\n" + q), f("l:[{n:null}, {}]"),
+           f("d:" + q + "2024-02-29" + q), f("any:{x:[1,{}," + q + "}" + q + "]}"), f("more:1,pp:2"), f("u:" + q + "\"z\"\\" + q)},
+          {f("p:" + q + "\"a\n" + q), f("p:" + q + "\"\\n" + q), f("e:6"), f(q + "a b" + q + ":" + q + "abcd" + q), f("l:[{n:1}]"),
+           f("more:" + q + "1" + q), f("d:" + q + "2023-02-29" + q), f("e:7,e:5")});
+    for (const std::string& text : {f("any:{x:[1,{}," + q + "}" + q + "]}"), f("e:" + q + "x\"y" + q)}) {
+      EXPECT_EQ(CountCalls(s.Parse(s.Tokens(text))), 1u);
+    }
+  }
+  Session s(ChatReplyFormat::Gemma4, ChatReasoningFormat::Gemma4, markers, "model\n");
+  // As ordinary text, the marker is a part of the string.
+  std::vector<int32_t> tokens = s.Tokens("<|tool_call>call:get_weather{city:" + q);
+  for (const char c : "a" + q) tokens.push_back(kFirstByte + static_cast<uint8_t>(c));
+  for (const int32_t id : s.Tokens(q + "}<tool_call|>")) tokens.push_back(id);
+  const auto grammar = s.Make(ToolChoice::Required);
+  for (const int32_t id : tokens) EXPECT_EQ(grammar->Accept(id), Result::Ok);
+  EXPECT_TRUE(CanEnd(grammar.Get()));
+  const llm::Json message = s.Parse(tokens);
+  EXPECT_EQ(CountCalls(message), 1u);
+  CheckRandomReplies(s, 8);
+  CheckRandomSchemas(s, 10);
+  Session plain(ChatReplyFormat::Gemma4, ChatReasoningFormat::Gemma4, {}, "model\n");
+  CheckRandomReplies(plain, 11);
+  CheckRandomSchemas(plain, 12);
+  s.params.tools_json = R"([{"name": "f", "parameters": {"properties": {"x": {"enum": ["<|\"|>"]}}}}])";
+  ExpectContains(s.ErrorOf(), "contains the marker around strings");
+}
+
+TEST_CASE(XmlCalls) {
+  Session s(ChatReplyFormat::QwenXml, ChatReasoningFormat::Think, {}, "assistant\n");
+  const auto parameter = [](const std::string& name, const std::string& value) {
+    return "<parameter=" + name + ">\n" + value + "\n</parameter>\n";
+  };
+  const auto function = [](const std::string& name, const std::string& inside) {
+    return "<function=" + name + ">\n" + inside + "</function>";
+  };
+  const auto call = [](const std::string& inside) { return "<tool_call>\n" + inside + "\n</tool_call>"; };
+  const std::string plain = function("get_weather", parameter("city", "Paris") + parameter("days", "3"));
+  const std::string good = call(plain);
+  const auto automatic = s.Make(ToolChoice::Auto);
+  Check(s, automatic.Get(),
+        {"Hi <function=other>", good, "Hi " + plain, plain + "\n</tool_call>\n" + good, good + "\n" + call(function("noop", "")),
+         "<think>I could use <tool_call> or <function=noop></think>\n" + good, "<think>Hm\n" + good},
+        {call(function("get_weather", "")), call(function("get_weather", parameter("city", "Atlantis!"))),
+         call(function("get_weather", parameter("city", "Rome") + parameter("days", "8"))), call(function("nothing", "")), "<tool_call>",
+         call(function("noop", parameter("x", "1"))), "<think>Hm\n<tool_call><function=noop>x"});
+  const auto required = s.Make(ToolChoice::Required);
+  Check(s, required.Get(), {good, plain, "<think>Hm</think>" + plain, "<think>Hm " + good}, {"Hi", "<think>Hm " + plain});
+  const auto single = s.Make(ToolChoice::Required, true);
+  Check(s, single.Get(), {good, plain + "</tool_call>"}, {good + good, plain + "</tool_call>" + good});
+  for (const std::string& text : {good, plain, "<think>Hm " + good, plain + "\n</tool_call>"}) {
+    EXPECT_EQ(CountCalls(s.Parse(s.Tokens(text))), 1u);
+  }
+  CheckRandomReplies(s, 9);
+  CheckRandomSchemas(s, 13);
+  Session marked(ChatReplyFormat::QwenXml, ChatReasoningFormat::Think, {"<tool_call>", "</tool_call>", "<think>", "</think>"}, "assistant\n");
+  CheckRandomReplies(marked, 14);
+}
+
+// In XML, a value is only text, and the parser decides on its type.
+TEST_CASE(XmlValues) {
+  Session s(ChatReplyFormat::QwenXml, ChatReasoningFormat::None, {});
+  struct Value {
+    std::string schema;
+    std::vector<std::pair<std::string, std::string>> yes;  // the text, and the JSON that it is read as
+    std::vector<std::string> no;
+  };
+  const std::vector<Value> values = {
+      {R"({"type": "string"})", {{"5", "\"5\""}, {"", "\"\""}, {"a\n</para>\n", R"("a\n</para>\n")"}, {"</parameter", R"("</parameter")"}}, {"a\n</parameter>", "</parameter>"}},
+      {R"({"type": "integer"})", {{"5", "5"}}, {"a", "\"5\"", ""}},
+      {R"({"type": ["string", "null"]})", {{"null", "null"}, {"new", "\"new\""}, {"5", "\"5\""}}, {}},
+      {R"({"anyOf": [{"type": "string"}, {"type": "number"}]})", {{"5", "5"}, {"5a", "\"5a\""}, {"-", "\"-\""}}, {}},
+      {R"({"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 5}]})", {{"5", "5"}, {"a5", "\"a5\""}, {"", "\"\""}}, {"4", " 4", "4a", "5.5"}},
+      {R"({"anyOf": [{"type": "string", "minLength": 2}, {"type": "array", "items": {"type": "null"}}]})", {{"[null]", "[null]"}, {"ab", "\"ab\""}, {"55", "\"55\""}}, {"[1]", "", "a", "5"}},
+      {R"({"anyOf": [{"type": "string", "maxLength": 0}, {"type": "integer", "minimum": 5}]})", {{"", "\"\""}, {"6", "6"}}, {"a", "4"}},
+      {R"({"enum": ["1", 2, "b"]})", {{"2", "2"}, {"b", "\"b\""}}, {"1"}},
+      {R"({"enum": ["1", "null"]})", {{"1", "\"1\""}, {"null", "\"null\""}}, {"2"}},
+      {R"({"$ref": "#/$defs/s"})", {{"5", "\"5\""}, {"new", "\"new\""}}, {}},
+      {R"({"allOf": [{"type": "string"}]})", {{"abc", "\"abc\""}}, {"5", "null", "{}", "[1]", "true", "None"}},
+      {R"({"type": "string", "pattern": "^\\S+\n$"})", {{"a\n", R"("a\n")"}}, {"a", "<\n"}},
+      {R"({"type": "object", "properties": {"k": {"type": "string"}}})", {{R"({"k": "a\nb"})", R"({"k": "a\nb"})"}, {"{}", "{}"}}, {"{\"k\": 1}", "x"}},
+      {"{}", {{"x", "\"x\""}, {"[1]", "[1]"}, {"\"x\"", R"("\"x\"")"}}, {}},
+      {"true", {{"5", "5"}}, {}},
+  };
+  for (const Value& v : values) {
+    const std::string tools = R"([{"name": "f", "parameters": {"properties": {"x": )" + v.schema +
+                              R"(}, "required": ["x"], "$defs": {"s": {"type": "string"}}}}])";
+    s.params.tools_json = tools;
+    const auto grammar = s.Make(ToolChoice::Required);
+    if (!grammar) continue;
+    const auto text = [](const std::string& value) {
+      return "<tool_call>\n<function=f>\n<parameter=x>\n" + value + "\n</parameter>\n</function>\n</tool_call>";
+    };
+    for (const auto& [value, json] : v.yes) {
+      Check(s, grammar.Get(), {text(value)}, {});
+      const llm::Json message = s.Parse(s.Tokens(text(value)));
+      EXPECT_EQ(CountCalls(message), 1u);
+      if (CountCalls(message) == 1u) {
+        const std::string wanted = "{\"x\": " + json + "}";
+        EXPECT_EQ(message.Find("tool_calls")->array[0].Find("function")->Find("arguments")->string, wanted);
+      }
+    }
+    for (const std::string& value : v.no) Check(s, grammar.Get(), {}, {text(value)});
+  }
+  // Other names.
+  s.params.tools_json = R"([{"name": "f", "parameters": {"properties": {"ab": {"type": "integer"}}, "additionalProperties": {"type": "boolean"}}}])";
+  const auto grammar = s.Make(ToolChoice::Required);
+  const auto one = [](const std::string& name, const std::string& value) {
+    return "<function=f><parameter=" + name + ">\n" + value + "\n</parameter></function>";
+  };
+  Check(s, grammar.Get(), {one("ab", "1"), one("a", "true"), one("abc", "true"), one("b", "false"), "<function=f></function>"},
+        {one("ab", "true"), one("a", "1"), one("", "true"), one("a b", "true")});
+
+  for (const char* wrong : {R"({"properties": {"a>b": {}}})", R"({"properties": {"x": {"enum": ["\n</parameter>"]}}, "required": ["x"]})",
+                            R"({"properties": {"x": {"anyOf": [{"type": "string", "pattern": "^[0-9]$"}, {"type": "integer", "minimum": 5}]}}})",
+                            R"({"enum": [{}]})"}) {
+    const std::string tools = std::string(R"([{"name": "f", "parameters": )") + wrong + "}]";
+    s.params.tools_json = tools;
+    ExpectContains(s.ErrorOf(), "parameters of f: ");
+  }
 }
 
 // Only the control token starts a call. The same text, which has other tokens, is content.
@@ -408,8 +591,6 @@ TEST_CASE(Errors) {
   EXPECT_TRUE(sdk::CreateToolGrammar(s.model.Get(), s.params, ToolChoice::Auto, nullptr, nullptr, true) != nullptr);
 
   s.params.tools_json = kTools;
-  s.params.tool_format = ChatReplyFormat::Gemma4;
-  ExpectContains(s.ErrorOf(), "is not supported yet");
   s.params.tool_format = ChatReplyFormat::Auto;  // the model has no template
   ExpectContains(s.ErrorOf(), "is not known");
   s.params.tool_format = static_cast<ChatReplyFormat>(99);

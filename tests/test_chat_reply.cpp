@@ -213,6 +213,10 @@ TEST_CASE(GemmaCalls) {
   const std::string expected = "R(Hm.) C(ok) get_weather{\"city\": \"Pa\\\"r}\\nis\", \"days\": 2, \"flag\": true, "
                                "\"opt\": {\"a\": null, \"b\": [\"x\", -1.5]}, \"units\": []} noop{}";
   EXPECT_EQ(Parse(kGemma, text), expected);
+  // Letters and brackets in a string mean nothing.
+  const std::string odd = "<|tool_call>call:get_weather{city:<|\"|>q} \"q' ]<|\"|>,days:1}<tool_call|>";
+  const std::string odd_expected = "R() C() get_weather{\"city\": \"q} \\\"q' ]\", \"days\": 1}";
+  EXPECT_EQ(Parse(kGemma, odd), odd_expected);
 }
 
 TEST_CASE(DeepSeekCalls) {
