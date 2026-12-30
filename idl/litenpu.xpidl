@@ -22,6 +22,8 @@ interface IQnnGraph;
 interface IQnnContext;
 interface IQnnBackend;
 interface IRoPEFreqExt;
+interface IChatTemplateExt;
+interface IGenerationExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -228,4 +230,30 @@ interface IQnnBackend : ISupports {
 [uuid("8f10a100-1111-4000-8000-000000000013")]
 interface IRoPEFreqExt : ISupports {
   Result RoPEWithFreqs(in ITensor* x, in ITensor* freq_factors, in RoPEParams params, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IModel for chat conversations.
+[uuid("8f10a100-1111-4000-8000-000000000015")]
+interface IChatTemplateExt : ISupports {
+  /// Name of the format recognized from the model's chat template: "chatml", "llama3", "llama2" or
+  /// "zephyr". Fails with ErrNotFound if the model has no template or an unknown one.
+  Result GetChatFormat(out IBuffer* out_name) const;
+
+  /// Lays out a conversation as token IDs. Text in a message never becomes a control token. An empty
+  /// format_name uses the model's own format. As with IModel::Tokenize, out_count is the number of tokens
+  /// needed, and the call fails with ErrOutOfRange if out_tokens is too small.
+  Result FormatChat(in ChatMessageSlice messages, in StringView format_name, in bool add_generation_prompt, in MutableInt32Slice out_tokens, out size out_count) const;
+};
+
+/// Extension interface queried via QueryInterface on IInferenceContext.
+[uuid("8f10a100-1111-4000-8000-000000000016")]
+interface IGenerationExt : ISupports {
+  /// Like IInferenceContext::Generate, with more sampling options and stop strings. By default it keeps the
+  /// part of the KV cache that matches the start of prompt_tokens and evaluates only the rest.
+  /// Text that may be the start of a stop string reaches the callback late. If some is still held back at
+  /// the end, it arrives in one last call with token_id -1.
+  Result GenerateEx(in Int32Slice prompt_tokens, in GenerationExParams* params, in ITokenStreamCallback* callback, out IBuffer* out_text, out GenerationStats out_stats);
+
+  /// How many prompt tokens the last GenerateEx call took from the KV cache.
+  readonly attribute uint32 ReusedTokenCount;
 };

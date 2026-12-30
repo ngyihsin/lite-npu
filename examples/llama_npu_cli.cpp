@@ -1,5 +1,8 @@
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -43,6 +46,134 @@ const char* ProfileKindName(litenpu::QnnProfileEventKind k) {
       return "CustomQHPI";
   }
   return "Unknown";
+}
+
+struct ChatOptions {
+  std::string system;
+  std::string format;  // empty = the model's own
+  litenpu::GenerationExParams gen{};
+  std::vector<std::string> stops;
+};
+
+void PrintUsage(const char* argv0) {
+  std::cerr
+      << "Usage: " << argv0 << " [--demo | --qnn-demo | --model <file.gguf>] [options]\n"
+      << "  --backend <hexagon|cpu>   --threads <n>   --power <burst|balanced|saver>   --quant <type> (demo)\n"
+      << "  --prompt <text>           Text to continue or, with --chat, a single message to answer\n"
+      << "  --tokens <n>              Most tokens to generate (default 16, chat 512)\n"
+      << "  --ctx-len <n>             Context length in tokens (default 256, chat 2048)\n"
+      << "  --temp <t> --top-k <n> --top-p <p> --min-p <p> --seed <n>\n"
+      << "  --repeat-penalty <x> --repeat-last-n <n> --freq-penalty <x> --pres-penalty <x>\n"
+      << "  --stop <text>             End the output before this text (repeatable)\n"
+      << "Chat:\n"
+      << "  --chat                    Talk to the model; reads messages from standard input\n"
+      << "  --system <text>           System message\n"
+      << "  --chat-template <name>    chatml, llama3, llama2 or zephyr (default: the model's own)\n";
+}
+
+bool ParseUint(const char* s, uint64_t max, uint64_t& out) {
+  if (*s < '0' || *s > '9') return false;
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long v = std::strtoull(s, &end, 10);
+  if (errno != 0 || *end != '\0' || v > max) return false;
+  out = v;
+  return true;
+}
+
+bool ParseFloat(const char* s, float& out) {
+  char* end = nullptr;
+  out = std::strtof(s, &end);
+  return end != s && *end == '\0' && std::isfinite(out);
+}
+
+// Answers the messages on standard input, or just single_prompt if it is not null.
+int RunChat(litenpu::IModel* model,
+            litenpu::IInferenceContext* ctx,
+            const ChatOptions& options,
+            const std::string* single_prompt) {
+  using namespace litenpu;
+
+  struct Turn {
+    ChatRole role;
+    std::string text;
+  };
+  std::vector<Turn> turns;
+  const auto reset = [&] {
+    turns.clear();
+    if (!options.system.empty()) turns.push_back({ChatRole::System, options.system});
+  };
+  reset();
+
+  GenerationStats stats{};
+  uint32_t reused = 0;
+  if (single_prompt == nullptr) {
+    std::cout << "Type a message. /reset starts over, /stats shows speed, /quit ends.\n";
+  }
+  for (;;) {
+    std::string line;
+    if (single_prompt != nullptr) {
+      line = *single_prompt;
+    } else {
+      std::cout << "\n> " << std::flush;
+      if (!std::getline(std::cin, line)) {
+        std::cout << "\n";
+        return 0;
+      }
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty()) continue;
+      if (line == "/quit") return 0;
+      if (line == "/reset") {
+        reset();
+        continue;
+      }
+      if (line == "/stats") {
+        const uint32_t evaluated = stats.prompt_tokens - reused;
+        std::cout << "Last turn: " << stats.prompt_tokens << " prompt tokens (" << reused << " reused), "
+                  << stats.generated_tokens << " generated\n"
+                  << "Prefill: " << (stats.prefill_ms > 0.0 ? 1000.0 * evaluated / stats.prefill_ms : 0.0)
+                  << " tok/s, decode: "
+                  << (stats.decode_ms > 0.0 ? 1000.0 * stats.generated_tokens / stats.decode_ms : 0.0) << " tok/s\n";
+        continue;
+      }
+      if (line[0] == '/') {
+        std::cout << "Unknown command. Use /reset, /stats or /quit.\n";
+        continue;
+      }
+    }
+
+    turns.push_back({ChatRole::User, line});
+    std::vector<ChatMessage> messages;
+    for (const Turn& t : turns) messages.push_back({t.role, t.text});
+    std::vector<int32_t> tokens;
+    xpcom::Result hr = sdk::FormatChatToVector(model, messages, tokens, options.format);
+    if (xpcom::Failed(hr)) {
+      std::cerr << (hr == xpcom::Result::ErrNotFound
+                        ? "This model has no supported chat template, or lacks the tokens of the chosen one. "
+                          "Try --chat-template.\n"
+                        : std::string("Cannot format the conversation: ") + xpcom::ResultToString(hr) + "\n");
+      return 1;
+    }
+
+    std::string reply;
+    hr = sdk::GenerateExWithCallback(
+        ctx, tokens, options.gen,
+        [](int32_t /*id*/, xpcom::StringView piece) { std::cout << piece.ToStd() << std::flush; }, reply, &stats);
+    std::cout << "\n";
+    if (hr == xpcom::Result::ErrOutOfRange) {
+      std::cerr << "The conversation no longer fits in the context. Use /reset, or a larger --ctx-len.\n";
+      if (single_prompt != nullptr) return 1;
+      turns.pop_back();
+      continue;
+    }
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Generation failed: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+    if (auto ext = xpcom::QueryInterface<IGenerationExt>(ctx)) (void)ext->GetReusedTokenCount(&reused);
+    if (single_prompt != nullptr) return 0;
+    turns.push_back({ChatRole::Assistant, reply});
+  }
 }
 
 int RunQnnDemo(litenpu::BackendKind backend_kind, litenpu::HexagonPowerMode power) {
@@ -241,34 +372,108 @@ int main(int argc, char** argv) {
   BackendKind backend_kind = BackendKind::HexagonHtp;
   std::string model_path;
   std::string prompt = "Hello Qualcomm Hexagon NPU";
-  uint32_t max_tokens = 16;
+  bool has_prompt = false;
+  bool chat = false;
+  bool has_temp = false;
+  uint32_t max_tokens = 0;  // 0 = default
+  uint32_t ctx_len = 0;     // 0 = default
   uint32_t num_threads = 0;
   DataType quant = DataType::Q4_0;
   HexagonPowerMode power = HexagonPowerMode::Burst;
+  ChatOptions options;
 
   for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
-      model_path = argv[++i];
-      demo_mode = false;
-    } else if (std::strcmp(argv[i], "--demo") == 0) {
+    const std::string arg = argv[i];
+    if (arg == "--demo") {
       demo_mode = true;
-    } else if (std::strcmp(argv[i], "--qnn-demo") == 0) {
+      continue;
+    }
+    if (arg == "--qnn-demo") {
       qnn_demo = true;
-    } else if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
-      const char* b = argv[++i];
-      backend_kind = (std::strcmp(b, "cpu") == 0) ? BackendKind::Cpu : BackendKind::HexagonHtp;
-    } else if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
-      prompt = argv[++i];
-    } else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
-      max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
-    } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-      num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
-    } else if (std::strcmp(argv[i], "--quant") == 0 && i + 1 < argc) {
-      quant = ParseQuantArg(argv[++i]);
-    } else if (std::strcmp(argv[i], "--power") == 0 && i + 1 < argc) {
-      power = ParsePowerArg(argv[++i]);
+      continue;
+    }
+    if (arg == "--chat") {
+      chat = true;
+      continue;
+    }
+    if (arg == "--help" || arg == "-h") {
+      PrintUsage(argv[0]);
+      return 0;
+    }
+
+    // Everything else takes a value.
+    const char* value = (i + 1 < argc) ? argv[++i] : nullptr;
+    bool ok = value != nullptr;
+    const auto u32 = [&](uint32_t& out) {
+      uint64_t v = 0;
+      ok = ok && ParseUint(value, std::numeric_limits<uint32_t>::max(), v);
+      if (ok) out = static_cast<uint32_t>(v);
+    };
+    const auto f32 = [&](float& out) { ok = ok && ParseFloat(value, out); };
+    const auto text = [&](std::string& out) {
+      if (ok) out = value;
+    };
+    if (arg == "--model") {
+      text(model_path);
+      demo_mode = false;
+    } else if (arg == "--backend") {
+      if (ok) backend_kind = (std::strcmp(value, "cpu") == 0) ? BackendKind::Cpu : BackendKind::HexagonHtp;
+    } else if (arg == "--prompt") {
+      text(prompt);
+      has_prompt = true;
+    } else if (arg == "--tokens") {
+      u32(max_tokens);
+    } else if (arg == "--ctx-len") {
+      u32(ctx_len);
+    } else if (arg == "--threads") {
+      u32(num_threads);
+    } else if (arg == "--quant") {
+      if (ok) quant = ParseQuantArg(value);
+    } else if (arg == "--power") {
+      if (ok) power = ParsePowerArg(value);
+    } else if (arg == "--system") {
+      text(options.system);
+    } else if (arg == "--chat-template") {
+      text(options.format);
+    } else if (arg == "--temp") {
+      f32(options.gen.temperature);
+      has_temp = true;
+    } else if (arg == "--top-k") {
+      u32(options.gen.top_k);
+    } else if (arg == "--top-p") {
+      f32(options.gen.top_p);
+    } else if (arg == "--min-p") {
+      f32(options.gen.min_p);
+    } else if (arg == "--repeat-penalty") {
+      f32(options.gen.repeat_penalty);
+      ok = ok && options.gen.repeat_penalty > 0.0f;
+    } else if (arg == "--repeat-last-n") {
+      u32(options.gen.repeat_last_n);
+    } else if (arg == "--freq-penalty") {
+      f32(options.gen.frequency_penalty);
+    } else if (arg == "--pres-penalty") {
+      f32(options.gen.presence_penalty);
+    } else if (arg == "--seed") {
+      ok = ok && ParseUint(value, std::numeric_limits<uint64_t>::max(), options.gen.seed);
+    } else if (arg == "--stop") {
+      ok = ok && *value != '\0';
+      if (ok) options.stops.emplace_back(value);
+    } else {
+      std::cerr << "Unknown option: " << arg << "\n";
+      PrintUsage(argv[0]);
+      return 2;
+    }
+    if (!ok) {
+      std::cerr << "Missing or invalid value for " << arg << "\n";
+      return 2;
     }
   }
+  if (max_tokens == 0) max_tokens = chat ? 512 : 16;
+  if (ctx_len == 0) ctx_len = chat ? 2048 : 256;
+  if (chat && !has_temp) options.gen.temperature = 0.7f;
+  options.gen.max_new_tokens = max_tokens;
+  const std::vector<xpcom::StringView> stop_views(options.stops.begin(), options.stops.end());
+  options.gen.stop_strings = StringViewSlice(stop_views.data(), stop_views.size());
 
   if (qnn_demo) {
     return RunQnnDemo(backend_kind, power);
@@ -362,7 +567,7 @@ int main(int argc, char** argv) {
               << "\n";
 
     ContextParams cparams{};
-    cparams.max_seq_len = 256;
+    cparams.max_seq_len = ctx_len;
     cparams.enable_profiling = true;
 
     xpcom::ComPtr<IInferenceContext> ctx;
@@ -372,6 +577,17 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    if (chat) {
+      std::cout << "=== Chat ===\n";
+      const int rc = RunChat(model.Get(), ctx.Get(), options, has_prompt ? &prompt : nullptr);
+      ctx.Reset();
+      model.Reset();
+      dev.Reset();
+      rt.Reset();
+      (void)ShutdownRuntime();
+      return rc;
+    }
+
     std::vector<int32_t> prompt_tokens;
     hr = sdk::TokenizeToVector(model.Get(), prompt, mi.add_bos_token, prompt_tokens);
     if (xpcom::Failed(hr)) {
@@ -379,18 +595,13 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    GenerationParams gparams{};
-    gparams.max_new_tokens = max_tokens;
-    gparams.stop_token_id = -1;
-    gparams.sampling.temperature = 0.0f;
-
     std::cout << "=== Generation Stream ===\nPrompt: \"" << prompt << "\"\nOutput: ";
     std::string generated;
     GenerationStats gstats{};
-    hr = sdk::GenerateWithCallback(
+    hr = sdk::GenerateExWithCallback(
         ctx.Get(),
         prompt_tokens,
-        gparams,
+        options.gen,
         [](int32_t /*id*/, xpcom::StringView piece) {
           std::cout << piece.ToStd() << std::flush;
           return true;

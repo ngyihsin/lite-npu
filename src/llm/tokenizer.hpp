@@ -35,6 +35,11 @@ class GgufTokenizer {
   bool InitFromGguf(const GgufFile& gguf);
 
   std::vector<int32_t> Encode(std::string_view text, bool add_bos) const;
+  // Appends text encoded so that it contains no control tokens, whatever it spells. Appended after nothing or
+  // after a control token.
+  void EncodePlainText(std::string_view text, std::vector<int32_t>& out) const;
+  // Returns the ID of a token spelled exactly like this, or -1.
+  int32_t FindToken(std::string_view name) const;
   std::string Decode(const int32_t* tokens, size_t count, bool skip_special = false) const;
   std::string TokenToPiece(int32_t token_id, bool render_special = true) const;
 
@@ -50,11 +55,15 @@ class GgufTokenizer {
   size_t VocabSize() const noexcept { return vocab_.size(); }
 
  private:
+  void EncodeText(std::string_view text, bool parse_control, std::vector<int32_t>& out) const;
   void EncodeBpeSegment(std::string_view segment, std::vector<int32_t>& out) const;
   void EncodeSpmSegment(std::string_view segment,
                         bool add_leading_space,
                         std::vector<int32_t>& out) const;
-  void EncodeGreedySegment(std::string_view segment, std::vector<int32_t>& out) const;
+  void EncodeGreedySegment(std::string_view segment, bool parse_control, std::vector<int32_t>& out) const;
+  // Finds a token that ordinary text may become, so never a control token. Returns -1 if there is none.
+  int32_t FindTextToken(const std::string& name) const;
+  bool IsControlToken(int32_t id) const noexcept;
 
   TokenizerKind kind_ = TokenizerKind::GreedyFallback;
   PreTokenizerKind pre_kind_ = PreTokenizerKind::Gpt2;

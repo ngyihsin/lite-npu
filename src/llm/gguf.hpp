@@ -116,6 +116,8 @@ struct SyntheticLlamaConfig {
   bool qk_norm = false;
   std::string tokenizer_model;
   std::string tokenizer_pre;
+  std::string chat_template;
+  bool add_space_prefix = true;
   int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
   std::string rope_scaling_type;
   std::vector<float> rope_freqs;

@@ -408,6 +408,54 @@ struct GenerationParams {
   SamplingParams sampling{};
 };
 
+enum class ChatRole : int32_t {
+  System = 0,
+  User = 1,
+  Assistant = 2,
+};
+
+struct ChatMessage {
+  ChatRole role = ChatRole::User;
+  xpcom::StringView content{};
+};
+
+struct ChatMessageSlice {
+  const ChatMessage* data = nullptr;
+  size_t length = 0;
+
+  constexpr ChatMessageSlice() noexcept = default;
+  constexpr ChatMessageSlice(const ChatMessage* ptr, size_t len) noexcept : data(ptr), length(len) {}
+  constexpr bool Empty() const noexcept { return length == 0; }
+};
+
+struct StringViewSlice {
+  const xpcom::StringView* data = nullptr;
+  size_t length = 0;
+
+  constexpr StringViewSlice() noexcept = default;
+  constexpr StringViewSlice(const xpcom::StringView* ptr, size_t len) noexcept : data(ptr), length(len) {}
+  constexpr bool Empty() const noexcept { return length == 0; }
+};
+
+// Parameters of IGenerationExt::GenerateEx. Always passed by pointer, so fields can be added at the end:
+// the callee reads struct_size bytes and uses the defaults below for the rest.
+struct GenerationExParams {
+  uint32_t struct_size = sizeof(GenerationExParams);
+  uint32_t max_new_tokens = 32;
+  int32_t stop_token_id = -1;       // < 0 = the model's own end-of-text and end-of-turn tokens
+  float temperature = 0.0f;         // <= 0 = always pick the most likely token
+  uint32_t top_k = 40;              // 0 = off
+  float top_p = 0.95f;              // <= 0 or >= 1 = off
+  float min_p = 0.0f;               // drop tokens less likely than min_p times the most likely; <= 0 = off
+  float repeat_penalty = 1.0f;      // > 0; 1 = off
+  float frequency_penalty = 0.0f;   // subtracted once per earlier occurrence
+  float presence_penalty = 0.0f;    // subtracted once if the token occurred at all
+  uint32_t repeat_last_n = 64;      // how many tokens the three penalties look back, prompt included
+  uint32_t reuse_kv_prefix = 1;     // 0 = evaluate the whole prompt again
+  uint64_t seed = 42;
+  StringViewSlice stop_strings{};   // generation ends before the first of these; none may be empty
+};
+
 struct GenerationStats {
   uint32_t struct_size = sizeof(GenerationStats);
   uint32_t prompt_tokens = 0;
@@ -651,6 +699,12 @@ static_assert(std::is_standard_layout_v<ContextParams>);
 static_assert(std::is_standard_layout_v<SamplingParams>);
 static_assert(std::is_standard_layout_v<GenerationParams>);
 static_assert(std::is_standard_layout_v<GenerationStats>);
+static_assert(std::is_standard_layout_v<ChatMessage>);
+static_assert(std::is_trivially_copyable_v<ChatMessage>);
+static_assert(std::is_trivially_copyable_v<ChatMessageSlice>);
+static_assert(std::is_trivially_copyable_v<StringViewSlice>);
+static_assert(std::is_standard_layout_v<GenerationExParams>);
+static_assert(std::is_trivially_copyable_v<GenerationExParams>);
 
 static_assert(std::is_standard_layout_v<QnnParam>);
 static_assert(std::is_trivially_copyable_v<QnnParam>);

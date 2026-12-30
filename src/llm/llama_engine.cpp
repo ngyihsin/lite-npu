@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "llm/gguf.hpp"
+#include "llm/chat_template.hpp"
+#include "llm/sampler.hpp"
 #include "llm/tokenizer.hpp"
 #include "xpcom/implements.hpp"
 #include "xpcom/slice.hpp"
@@ -67,6 +69,7 @@ struct LoadedModelData {
   bool rope_neox = false;
   bool tied_embeddings = false;
   llm::GgufTokenizer tokenizer;
+  llm::ChatTemplate chat_template;
   xpcom::ComPtr<ITensor> token_embd;
   xpcom::ComPtr<ITensor> rope_freqs;
   std::vector<LayerWeights> layers;
@@ -109,7 +112,7 @@ xpcom::Result MakeReshapedView(INpuDevice* device,
   return device->CreateTensor(new_desc, buf.Get(), out_view.Put());
 }
 
-class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext> {
+class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt> {
  public:
   LlamaContextImpl(std::shared_ptr<LoadedModelData> model, ContextParams params)
       : model_(std::move(model)), params_(params) {}
@@ -132,6 +135,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     logits_.assign(model_->info.vocab_size, 0.0f);
     cur_pos_ = 0;
+    kv_tokens_.clear();
+    kv_tokens_.reserve(params_.max_seq_len);  // so that EvalTokens cannot fail after computing
     return xpcom::Result::Ok;
   }
 
@@ -144,6 +149,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(kv.v->WriteData(xpcom::ByteSlice(zeros.data(), zeros.size())));
     }
     cur_pos_ = 0;
+    kv_tokens_.clear();
     std::fill(logits_.begin(), logits_.end(), 0.0f);
     return xpcom::Result::Ok;
   }
@@ -340,6 +346,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       last_dsp_cycles_ = gstats.last_dsp_cycles;
     }
 
+    kv_tokens_.insert(kv_tokens_.end(), tokens.data, tokens.data + n_tok);
     cur_pos_ += n_tok;
     return xpcom::Result::Ok;
   }
@@ -359,64 +366,17 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       return xpcom::Result::ErrNotInitialized;
     }
 
-    if (params.temperature <= 0.0f || params.top_k == 1u) {
-      size_t best = 0;
-      float best_val = logits_[0];
-      for (size_t i = 1; i < logits_.size(); ++i) {
-        if (logits_[i] > best_val) {
-          best_val = logits_[i];
-          best = i;
-        }
-      }
-      *out_token_id = static_cast<int32_t>(best);
-      return xpcom::Result::Ok;
-    }
-
-    // Temperature + top-k + top-p sampling with deterministic PRNG.
-    if (!rng_seeded_ || last_seed_ != params.seed) {
+    if (params.temperature > 0.0f && params.top_k != 1u && (!rng_seeded_ || last_seed_ != params.seed)) {
       rng_.seed(params.seed);
       last_seed_ = params.seed;
       rng_seeded_ = true;
     }
-
-    std::vector<size_t> order(logits_.size());
-    std::iota(order.begin(), order.end(), 0);
-    const size_t k = (params.top_k > 0 && params.top_k < order.size())
-                         ? static_cast<size_t>(params.top_k)
-                         : order.size();
-    std::partial_sort(order.begin(),
-                      order.begin() + static_cast<std::ptrdiff_t>(k),
-                      order.end(),
-                      [&](size_t a, size_t b) { return logits_[a] > logits_[b]; });
-
-    const float max_logit = logits_[order[0]];
-    std::vector<double> probs(k);
-    double sum = 0.0;
-    for (size_t i = 0; i < k; ++i) {
-      const double p = std::exp(static_cast<double>(logits_[order[i]] - max_logit) /
-                                static_cast<double>(params.temperature));
-      probs[i] = p;
-      sum += p;
-    }
-    for (double& p : probs) {
-      p /= (sum > 0.0 ? sum : 1.0);
-    }
-
-    size_t nucleus = k;
-    if (params.top_p > 0.0f && params.top_p < 1.0f) {
-      double cum = 0.0;
-      for (size_t i = 0; i < k; ++i) {
-        cum += probs[i];
-        if (cum >= static_cast<double>(params.top_p)) {
-          nucleus = i + 1;
-          break;
-        }
-      }
-    }
-
-    std::discrete_distribution<size_t> dist(
-        probs.begin(), probs.begin() + static_cast<std::ptrdiff_t>(nucleus));
-    *out_token_id = static_cast<int32_t>(order[dist(rng_)]);
+    llm::SamplerConfig cfg{};
+    cfg.temperature = params.temperature;
+    cfg.top_k = params.top_k;
+    cfg.top_p = params.top_p;
+    cfg.temperature_last = false;
+    *out_token_id = llm::SampleToken(logits_, kv_tokens_, cfg, rng_);
     return xpcom::Result::Ok;
   }
 
@@ -435,73 +395,154 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
 
     XPCOM_TRY(ResetKvCache());
+    return RunGeneration(
+        prompt_tokens, params.max_new_tokens, params.stop_token_id,
+        [&](int32_t* id) { return SampleNextToken(params.sampling, id); }, {}, callback, out_text, out_stats);
+  }
 
-    const int32_t stop_id =
-        (params.stop_token_id >= 0) ? params.stop_token_id : model_->info.eos_token_id;
+  XPCOM_METHOD_IMPL(xpcom::Result) GenerateEx(Int32Slice prompt_tokens,
+                                              GenerationExParams* params,
+                                              ITokenStreamCallback* callback,
+                                              xpcom::IBuffer** out_text,
+                                              GenerationStats* out_stats) override {
+    XPCOM_ENSURE_ARG_POINTER(params);
+    XPCOM_ENSURE_ARG_POINTER(out_text);
+    XPCOM_ENSURE_ARG_POINTER(out_stats);
+    *out_text = nullptr;
+    *out_stats = GenerationStats{};
+    reused_tokens_ = 0;
 
-    uint64_t total_batches = 0;
-    uint64_t total_fused = 0;
-    uint64_t total_cycles = 0;
-
-    const auto pre_t0 = std::chrono::steady_clock::now();
-    XPCOM_TRY(EvalTokens(prompt_tokens));
-    const auto pre_t1 = std::chrono::steady_clock::now();
-    total_batches += 1;
-    total_fused += last_fused_ops_;
-    total_cycles += last_dsp_cycles_;
-
-    std::string generated_text;
-    uint32_t generated_count = 0;
-    const auto dec_t0 = std::chrono::steady_clock::now();
-
-    for (uint32_t step = 0; step < params.max_new_tokens; ++step) {
-      int32_t next_id = 0;
-      XPCOM_TRY(SampleNextToken(params.sampling, &next_id));
-      if (next_id == stop_id ||
-          (params.stop_token_id < 0 && model_->tokenizer.IsEndOfGeneration(next_id))) {
-        break;
-      }
-
-      const std::string piece = model_->tokenizer.TokenToPiece(next_id, false);
-      generated_text += piece;
-      ++generated_count;
-
-      if (callback != nullptr) {
-        if (!callback->OnToken(next_id, xpcom::StringView(piece))) {
-          break;
-        }
-      }
-
-      if (step + 1 < params.max_new_tokens) {
-        if (cur_pos_ >= params_.max_seq_len) {
-          break;
-        }
-        Int32Slice single(&next_id, 1);
-        XPCOM_TRY(EvalTokens(single));
-        total_batches += 1;
-        total_fused += last_fused_ops_;
-        total_cycles += last_dsp_cycles_;
-      }
+    if (prompt_tokens.Empty() || prompt_tokens.data == nullptr || params->struct_size < sizeof(uint32_t)) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    GenerationExParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    // Written so that NaN fails too.
+    if (!(p.repeat_penalty > 0.0f) || !std::isfinite(p.repeat_penalty) || !std::isfinite(p.temperature) ||
+        !std::isfinite(p.top_p) || !std::isfinite(p.min_p) || !std::isfinite(p.frequency_penalty) ||
+        !std::isfinite(p.presence_penalty) || (p.stop_strings.data == nullptr && p.stop_strings.length != 0)) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    if (prompt_tokens.length > params_.max_seq_len) {
+      return xpcom::Result::ErrOutOfRange;
     }
 
-    const auto dec_t1 = std::chrono::steady_clock::now();
+    try {
+      std::vector<std::string> stops;
+      for (size_t i = 0; i < p.stop_strings.length; ++i) {
+        stops.push_back(p.stop_strings.data[i].ToString());
+        if (stops.back().empty()) return xpcom::Result::ErrInvalidArg;
+      }
 
-    GenerationStats stats{};
-    stats.prompt_tokens = static_cast<uint32_t>(prompt_tokens.length);
-    stats.generated_tokens = generated_count;
-    stats.prefill_ms =
-        std::chrono::duration<double, std::milli>(pre_t1 - pre_t0).count();
-    stats.decode_ms =
-        std::chrono::duration<double, std::milli>(dec_t1 - dec_t0).count();
-    stats.npu_opbatches = total_batches;
-    stats.npu_fused_ops = total_fused;
-    stats.npu_dsp_cycles = total_cycles;
-    *out_stats = stats;
+      // Keep the matching start of the KV cache. Evaluate at least one token, to have logits to sample.
+      size_t common = 0;
+      if (p.reuse_kv_prefix != 0u) {
+        const size_t limit = std::min(kv_tokens_.size(), prompt_tokens.length - 1u);
+        while (common < limit && kv_tokens_[common] == prompt_tokens.data[common]) ++common;
+      }
+      kv_tokens_.resize(common);
+      cur_pos_ = static_cast<uint32_t>(common);
+      reused_tokens_ = static_cast<uint32_t>(common);
 
-    return xpcom::CreateStringBuffer(generated_text, out_text);
+      llm::SamplerConfig cfg{};
+      cfg.temperature = p.temperature;
+      cfg.top_k = p.top_k;
+      cfg.top_p = p.top_p;
+      cfg.min_p = p.min_p;
+      cfg.repeat_penalty = p.repeat_penalty;
+      cfg.frequency_penalty = p.frequency_penalty;
+      cfg.presence_penalty = p.presence_penalty;
+      cfg.repeat_last_n = p.repeat_last_n;
+      std::mt19937_64 rng(p.seed);
+      const auto sample = [&](int32_t* id) {
+        *id = llm::SampleToken(logits_, kv_tokens_, cfg, rng);
+        return xpcom::Result::Ok;
+      };
+      XPCOM_TRY(RunGeneration(Int32Slice(prompt_tokens.data + common, prompt_tokens.length - common),
+                              p.max_new_tokens, p.stop_token_id, sample, std::move(stops), callback, out_text,
+                              out_stats));
+      out_stats->prompt_tokens = static_cast<uint32_t>(prompt_tokens.length);
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetReusedTokenCount(uint32_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = reused_tokens_;
+    return xpcom::Result::Ok;
   }
 
  private:
+  // Evaluates new_tokens after the current position, then generates.
+  template <typename Sample>
+  xpcom::Result RunGeneration(Int32Slice new_tokens,
+                              uint32_t max_new_tokens,
+                              int32_t stop_token_id,
+                              Sample&& sample,
+                              std::vector<std::string> stop_strings,
+                              ITokenStreamCallback* callback,
+                              xpcom::IBuffer** out_text,
+                              GenerationStats* out_stats) {
+    GenerationStats stats{};
+    const auto eval = [&](Int32Slice tokens) {
+      XPCOM_TRY(EvalTokens(tokens));
+      stats.npu_opbatches += 1;
+      stats.npu_fused_ops += last_fused_ops_;
+      stats.npu_dsp_cycles += last_dsp_cycles_;
+      return xpcom::Result::Ok;
+    };
+
+    const auto pre_t0 = std::chrono::steady_clock::now();
+    XPCOM_TRY(eval(new_tokens));
+    const auto dec_t0 = std::chrono::steady_clock::now();
+
+    std::string generated_text;
+    llm::StopMatcher matcher(std::move(stop_strings));
+    bool cancelled = false;
+    for (uint32_t step = 0; step < max_new_tokens; ++step) {
+      int32_t next_id = 0;
+      XPCOM_TRY(sample(&next_id));
+      if (stop_token_id >= 0 ? next_id == stop_token_id
+                             : (next_id == model_->info.eos_token_id || model_->tokenizer.IsEndOfGeneration(next_id))) {
+        break;
+      }
+
+      const std::string text = matcher.Append(model_->tokenizer.TokenToPiece(next_id, false));
+      generated_text += text;
+      ++stats.generated_tokens;
+      if (matcher.Stopped() && text.empty()) break;
+      if (callback != nullptr && !callback->OnToken(next_id, xpcom::StringView(text))) {
+        cancelled = true;
+        break;
+      }
+      if (matcher.Stopped()) break;
+
+      if (step + 1 < max_new_tokens) {
+        if (cur_pos_ >= params_.max_seq_len) {
+          break;
+        }
+        XPCOM_TRY(eval(Int32Slice(&next_id, 1)));
+      }
+    }
+
+    const std::string rest = matcher.Finish();
+    if (!rest.empty()) {
+      generated_text += rest;
+      if (callback != nullptr && !cancelled) (void)callback->OnToken(-1, xpcom::StringView(rest));
+    }
+
+    const auto dec_t1 = std::chrono::steady_clock::now();
+    stats.prompt_tokens = static_cast<uint32_t>(new_tokens.length);
+    stats.prefill_ms = std::chrono::duration<double, std::milli>(dec_t0 - pre_t0).count();
+    stats.decode_ms = std::chrono::duration<double, std::milli>(dec_t1 - dec_t0).count();
+    *out_stats = stats;
+    return xpcom::CreateStringBuffer(generated_text, out_text);
+  }
+
   struct LayerKv {
     xpcom::ComPtr<ITensor> k;
     xpcom::ComPtr<ITensor> v;
@@ -512,6 +553,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   std::vector<LayerKv> kv_cache_;
   std::vector<float> logits_;
   uint32_t cur_pos_ = 0;
+  std::vector<int32_t> kv_tokens_;  // the cur_pos_ tokens whose keys and values are in the cache
+  uint32_t reused_tokens_ = 0;
   uint64_t last_fused_ops_ = 0;
   uint64_t last_dsp_cycles_ = 0;
 
@@ -520,7 +563,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   bool rng_seeded_ = false;
 };
 
-class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel> {
+class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -581,6 +624,54 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel> {
     XPCOM_TRY(ctx->InitKvCache());
     return ctx->QueryInterface(xpcom::InterfaceId<IInferenceContext>(),
                                reinterpret_cast<void**>(out_context));
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetChatFormat(xpcom::IBuffer** out_name) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_name);
+    *out_name = nullptr;
+    if (data_->chat_template.format == llm::ChatFormat::None) {
+      return xpcom::Result::ErrNotFound;
+    }
+    return xpcom::CreateStringBuffer(llm::ChatFormatName(data_->chat_template.format), out_name);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FormatChat(ChatMessageSlice messages,
+                                              xpcom::StringView format_name,
+                                              bool add_generation_prompt,
+                                              MutableInt32Slice out_tokens,
+                                              size_t* out_count) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_count);
+    *out_count = 0;
+    if (messages.Empty() || messages.data == nullptr) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    try {
+      llm::ChatTemplate tmpl = data_->chat_template;
+      if (!format_name.Empty()) {
+        const llm::ChatFormat format = llm::ChatFormatFromName(format_name.ToStd());
+        if (format == llm::ChatFormat::None) return xpcom::Result::ErrInvalidArg;
+        if (format != tmpl.format) {
+          tmpl = llm::ChatTemplate{};
+          tmpl.format = format;
+        }
+      }
+      if (tmpl.format == llm::ChatFormat::None) return xpcom::Result::ErrNotFound;
+
+      std::vector<int32_t> tokens;
+      XPCOM_TRY(llm::EncodeChat(data_->tokenizer, tmpl,
+                                std::vector<ChatMessage>(messages.data, messages.data + messages.length),
+                                add_generation_prompt, llm::TodayForLlama3(), tokens));
+      *out_count = tokens.size();
+      if (out_tokens.data == nullptr || out_tokens.length < tokens.size()) {
+        return xpcom::Result::ErrOutOfRange;
+      }
+      std::copy(tokens.begin(), tokens.end(), out_tokens.data);
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
   }
 
  private:
@@ -684,6 +775,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       if (!data->tokenizer.InitFromGguf(gguf)) {
         return xpcom::Result::ErrNotImplemented;
       }
+      data->chat_template = llm::DetectChatTemplate(gguf);
       data->info.bos_token_id = data->tokenizer.BosId();
       data->info.eos_token_id = data->tokenizer.EosId();
       data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
