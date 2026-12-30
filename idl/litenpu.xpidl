@@ -296,6 +296,6 @@ interface IKvCacheExt : ISupports {
 /// Extension interface queried via QueryInterface on IComputeGraph.
 [uuid("8f10a100-1111-4000-8000-000000000018")]
 interface IAttentionExt : ISupports {
-  /// FlashAttention in which each token sees only the last window positions, counting its own. 0 = no limit.
-  Result WindowedFlashAttention(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in FlashAttnParams params, in uint32 window, out ITensor* out_tensor);
+  /// FlashAttention with more options. Fields beyond params->struct_size take their defaults.
+  Result FlashAttentionEx(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in FlashAttnExParams* params, out ITensor* out_tensor);
 };

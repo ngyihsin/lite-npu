@@ -285,8 +285,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       } else {
         auto ext = xpcom::QueryInterface<IAttentionExt>(graph.Get());
         if (!ext) return xpcom::Result::ErrNotImplemented;
-        XPCOM_TRY(ext->WindowedFlashAttention(q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa,
-                                              model_->sliding_window, attn_3d.Put()));
+        FlashAttnExParams fx{};
+        fx.start_pos = fa.start_pos;
+        fx.kv_len = fa.kv_len;
+        fx.window = model_->sliding_window;
+        XPCOM_TRY(ext->FlashAttentionEx(
+            q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), &fx, attn_3d.Put()));
       }
       if (RotatesCache(params_.v_cache_type)) XPCOM_TRY(Rotate(graph.Get(), attn_3d));
       XPCOM_TRY(MakeReshapedView(

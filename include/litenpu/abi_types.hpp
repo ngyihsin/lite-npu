@@ -353,6 +353,17 @@ struct FlashAttnParams {
   uint32_t causal = 1;
 };
 
+// For IAttentionExt::FlashAttentionEx. Passed by pointer; the caller sets struct_size, so fields can be added at
+// the end later.
+struct FlashAttnExParams {
+  uint32_t struct_size = sizeof(FlashAttnExParams);
+  int32_t start_pos = 0;
+  int32_t kv_len = 0;
+  float scale = 0.0f;  // 0 = 1/sqrt(head_dim)
+  uint32_t causal = 1;
+  uint32_t window = 0;  // each token sees only the last window positions, counting its own; 0 = no limit
+};
+
 struct GraphProfileStats {
   uint32_t struct_size = sizeof(GraphProfileStats);
   uint32_t raw_node_count = 0;
@@ -726,6 +737,8 @@ static_assert(std::is_standard_layout_v<ContextParams>);
 static_assert(std::is_standard_layout_v<SamplingParams>);
 static_assert(std::is_standard_layout_v<GenerationParams>);
 static_assert(std::is_standard_layout_v<GenerationStats>);
+static_assert(std::is_standard_layout_v<FlashAttnExParams>);
+static_assert(std::is_trivially_copyable_v<FlashAttnExParams>);
 static_assert(std::is_standard_layout_v<KvCacheStats>);
 static_assert(std::is_trivially_copyable_v<KvCacheStats>);
 static_assert(std::is_standard_layout_v<ContextExParams>);

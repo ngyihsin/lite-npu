@@ -636,10 +636,11 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   EXPECT_EQ(set_rows(unknown, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
   EXPECT_EQ(set_rows(unknown, unknown, 64), HTP_STATUS_NO_SUPPORT);
 
-  const auto attend = [&](DataType k, DataType v, uint32_t dim, int32_t window = 0) {
+  const auto attend = [&](DataType k, DataType v, uint32_t dim, int32_t window = 0, int32_t start = 0) {
     HtpOpDesc op{};
     op.opcode = HTP_OP_FLASH_ATTN;
     op.params[1] = 1;
+    op.params[0] = start;
     op.params[4] = window;
     const core::KernelTensorView srcs[] = {view(DataType::F32, dim, 1, 0), view(k, dim, 4, 1024),
                                            view(v, dim, 4, 2048)};
@@ -652,6 +653,9 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   EXPECT_EQ(attend(DataType::I32, DataType::F32, 64), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(attend(DataType::F32, unknown, 64), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(attend(DataType::F32, DataType::F32, 64, -1), HTP_STATUS_INVAL_PARAMS);
+  for (int32_t start : {INT32_MIN, INT32_MAX}) {  // must not overflow (checked by UBSan)
+    EXPECT_EQ(attend(DataType::F32, DataType::F32, 64, INT32_MAX, start), HTP_STATUS_OK);
+  }
 }
 
 constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,

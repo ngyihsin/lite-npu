@@ -706,9 +706,9 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
     for (size_t job = job_begin; job < job_end; ++job) {
       const uint32_t m = static_cast<uint32_t>(job / n_heads);
       const uint32_t h = static_cast<uint32_t>(job % n_heads);
-      const int32_t q_pos = start_pos + static_cast<int32_t>(m);
-      const int32_t max_t = (causal != 0) ? std::min(kv_len, q_pos + 1) : kv_len;
-      const int32_t min_t = (window > 0) ? std::max(0, q_pos - window + 1) : 0;
+      const int64_t q_pos = int64_t{start_pos} + m;  // 64 bits, so that no start_pos or window overflows
+      const int64_t max_t = (causal != 0) ? std::min<int64_t>(kv_len, q_pos + 1) : kv_len;
+      const int64_t min_t = (window > 0) ? std::max<int64_t>(0, q_pos - window + 1) : 0;
 
       const uint32_t kv_h = h / gqa_group;
       const auto* q_vec = reinterpret_cast<const float*>(
@@ -729,7 +729,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
 
       const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
       const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
-      for (int32_t t = min_t; t < max_t; ++t) {
+      for (int64_t t = min_t; t < max_t; ++t) {
         const uint8_t* k_vec = k_head_base + static_cast<size_t>(t) * k_cache.nb[2];
         const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
         const float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
