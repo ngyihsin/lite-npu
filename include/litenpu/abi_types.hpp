@@ -403,6 +403,22 @@ struct ModelLoadParams {
   bool enable_weight_tiling = true;
 };
 
+// For IModelLoaderExt::LoadFromFileEx. ModelLoadParams is passed by value, so it cannot grow.
+struct ModelLoadExParams {
+  uint32_t struct_size = sizeof(ModelLoadExParams);
+  uint32_t prefer_zero_copy_weights = 1;  // 1 = use the weights in the mapped file where the device can
+  uint32_t enable_weight_tiling = 1;
+  uint32_t lock_memory = 0;  // 1 = keep the mapped weights in RAM; needs prefer_zero_copy_weights
+};
+
+// For IHostMemoryExt::WrapMemory.
+struct WrapMemoryParams {
+  uint32_t struct_size = sizeof(WrapMemoryParams);
+  uint32_t flags = kBufferWeights;
+  uint64_t byte_offset = 0;
+  uint64_t byte_size = 0;
+};
+
 struct ModelInfo {
   uint32_t struct_size = sizeof(ModelInfo);
   uint32_t vocab_size = 0;
@@ -761,6 +777,10 @@ static_assert(std::is_standard_layout_v<ContextParams>);
 static_assert(std::is_standard_layout_v<SamplingParams>);
 static_assert(std::is_standard_layout_v<GenerationParams>);
 static_assert(std::is_standard_layout_v<GenerationStats>);
+static_assert(std::is_standard_layout_v<ModelLoadExParams>);
+static_assert(std::is_trivially_copyable_v<ModelLoadExParams>);
+static_assert(std::is_standard_layout_v<WrapMemoryParams>);
+static_assert(std::is_trivially_copyable_v<WrapMemoryParams>);
 static_assert(std::is_standard_layout_v<FlashAttnExParams>);
 static_assert(std::is_trivially_copyable_v<FlashAttnExParams>);
 static_assert(std::is_standard_layout_v<KvCacheStats>);

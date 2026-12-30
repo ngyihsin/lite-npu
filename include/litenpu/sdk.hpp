@@ -164,6 +164,26 @@ inline xpcom::ComPtr<IModel> LoadModelFromFile(IRuntime* rt,
   return model;
 }
 
+inline xpcom::ComPtr<IModel> LoadModelFromFileEx(IRuntime* rt,
+                                                 INpuDevice* dev,
+                                                 xpcom::StringView gguf_path,
+                                                 const ModelLoadExParams& params = {},
+                                                 xpcom::Result* out_result = nullptr) noexcept {
+  xpcom::ComPtr<IModel> model;
+  xpcom::Result hr = xpcom::Result::ErrInvalidPointer;
+  if (rt != nullptr && dev != nullptr) {
+    xpcom::ComPtr<IModelLoader> loader;
+    hr = rt->GetModelLoader(loader.Put());
+    if (xpcom::Succeeded(hr) && loader) {
+      auto ext = xpcom::QueryInterface<IModelLoaderExt>(loader.Get(), &hr);
+      ModelLoadExParams p = params;
+      if (ext) hr = ext->LoadFromFileEx(dev, gguf_path, &p, model.Put());
+    }
+  }
+  if (out_result != nullptr) *out_result = hr;
+  return model;
+}
+
 inline xpcom::ComPtr<IModel> LoadModelFromMemory(IRuntime* rt,
                                                  INpuDevice* dev,
                                                  xpcom::ByteSlice gguf_bytes,

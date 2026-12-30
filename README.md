@@ -25,7 +25,7 @@ dsp/htp_skel.c (Qualcomm Hexagon HTP v73/v75/v79/v81/v85)
 - **Strict C++ ABI Compatibility (`lite-com` + `litenpu.xpidl`)**: All cross-library boundaries use pure virtual COM interfaces, `xpcom::Result`, `xpcom::StringView`, `xpcom::ByteSlice`, `Int32Slice`, `MutableFloatSlice`, `IBuffer`, and versioned standard-layout structs (`struct_size`). No `std::string`, `std::vector`, `std::function`, or C++ exceptions cross `.so` boundaries.
 - **Dual-Layer Design**:
   - **Low-level NPU Tensor/Graph Layer** (analogous to `ggml-hexagon`): `IDeviceBuffer`, `ITensor`, `IComputeGraph`, `IRoPEFreqExt`, `INpuDevice`, `IHexagonDevice` (power profiles, execution flags, HMX/HVX/cycle telemetry).
-  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), and `qwen3` (per-head Q/K RMSNorm & NeoX RoPE) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS` weights, tied embeddings, `rope_freqs.weight`, memory-mapped GGUF file reading (`mmap` / `MapViewOfFile`, avoiding a second full-file heap copy before uploading tensors to device buffers), Byte-level BPE (GPT-2 / Llama 3 / Qwen2 / SmolLM pre-tokenizers) and SentencePiece tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
+  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), and `qwen3` (per-head Q/K RMSNorm & NeoX RoPE) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS` weights, tied embeddings, `rope_freqs.weight`, split GGUF files, weights used directly from the memory-mapped file (`mmap` / `MapViewOfFile`) on the CPU backend, Byte-level BPE (GPT-2 / Llama 3 / Qwen2 / SmolLM pre-tokenizers) and SentencePiece tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
 - **Zero-Copy & Graph Fusion (`ggml-hexagon`-style)**:
   - `rpcmem`-backed `IDeviceBuffer` exposing DMA-BUF `fd` via `GetDmaFd()`.
   - Fusion lowering pass merges `RmsNorm -> Mul` into `HTP_OP_RMS_NORM_MUL` and `SiLU -> Mul` into `HTP_OP_GLU_SWIGLU`.
@@ -158,6 +158,14 @@ The KV cache holds keys and values as `F32` by default. `--kv-type`, or `Context
 | `q4_0` | 14% | much higher (see below) |
 
 The error is measured against the same model with `F32` weights, so it includes the weights' own rounding; differences of about 0.02 are noise. `q4_0` clearly costs accuracy: 0.34 instead of 0.07 on SmolLM2-135M. `q8_0` and `q4_0` need a head size that is a multiple of 32. `--cache-type-k` and `--cache-type-v` set keys and values separately.
+
+### Model files and memory
+
+- **Split models:** give the first file, such as `model-00001-of-00003.gguf`. The others are found in the same folder.
+- **Weights stay in the file:** the CPU backend uses the weights in the mapped file instead of copying them, so several processes with the same model share one copy, and the system can drop the pages when memory is short. Do not change or truncate the file while the model is loaded; on Windows it cannot be deleted either. `--no-mmap` copies the weights, as other backends always do.
+- **`--mlock`** keeps the weights in RAM. Loading fails if the system does not allow locking that much (`ulimit -l` on Linux).
+
+In the C++ API, `sdk::LoadModelFromFileEx` takes these options.
 
 ### Saving and shifting the KV cache
 

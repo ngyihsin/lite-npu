@@ -1,9 +1,12 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1850,6 +1853,378 @@ TEST_CASE(CreateContextExChecksItsArguments) {
     EXPECT_EQ(create(DataType::F32, DataType::F32, 0), xpcom::Result::ErrInvalidArg);
     // Fields beyond the caller's struct_size are ignored.
     EXPECT_EQ(create(DataType::I32, DataType::I32, offsetof(ContextExParams, k_cache_type)), xpcom::Result::Ok);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+namespace {
+
+struct ShardFields {
+  uint16_t no = 0;
+  uint16_t count = 0;
+  int32_t total = 0;
+};
+
+// Cuts a GGUF file into parts the way llama-gguf-split does: the first keeps the metadata, and holds no tensors if
+// empty_first is set.
+std::vector<std::vector<uint8_t>> SplitGguf(const std::vector<uint8_t>& whole,
+                                            size_t parts,
+                                            bool empty_first,
+                                            const std::function<void(size_t, ShardFields&)>& change = {}) {
+  const auto u64_at = [&](size_t at) {
+    uint64_t v = 0;
+    std::memcpy(&v, &whole[at], 8);
+    return v;
+  };
+  const auto put = [](std::vector<uint8_t>& out, const auto& v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    out.insert(out.end(), p, p + sizeof(v));
+  };
+  const auto put_key = [&](std::vector<uint8_t>& out, const std::string& key, uint32_t type) {
+    put(out, uint64_t{key.size()});
+    out.insert(out.end(), key.begin(), key.end());
+    put(out, type);
+  };
+  const auto align = [](std::vector<uint8_t>& out) { out.resize((out.size() + 31u) / 32u * 32u); };
+
+  const size_t n_tensors = static_cast<size_t>(u64_at(8));
+  const std::string first_name = "token_embd.weight";
+  const auto name_at = std::search(whole.begin(), whole.end(), first_name.begin(), first_name.end());
+  const size_t infos_at = static_cast<size_t>(name_at - whole.begin()) - 8u;
+
+  struct Tensor {
+    std::vector<uint8_t> info;  // without the offset
+    size_t offset = 0;
+    std::vector<uint8_t> data;
+  };
+  std::vector<Tensor> tensors(n_tensors);
+  size_t at = infos_at;
+  for (Tensor& t : tensors) {
+    const size_t start = at;
+    at += 8u + static_cast<size_t>(u64_at(at));
+    uint32_t n_dims = 0;
+    std::memcpy(&n_dims, &whole[at], 4);
+    at += 4u + 8u * n_dims + 4u;
+    t.info.assign(&whole[start], &whole[start] + (at - start));
+    t.offset = static_cast<size_t>(u64_at(at));
+    at += 8u;
+  }
+  const size_t data_at = (at + 31u) / 32u * 32u;
+  for (size_t i = 0; i < n_tensors; ++i) {
+    const size_t stop = i + 1u < n_tensors ? data_at + tensors[i + 1u].offset : whole.size();
+    tensors[i].data.assign(whole.begin() + static_cast<std::ptrdiff_t>(data_at + tensors[i].offset),
+                           whole.begin() + static_cast<std::ptrdiff_t>(stop));
+  }
+
+  std::vector<std::vector<uint8_t>> files(parts);
+  const size_t filled = empty_first ? parts - 1u : parts;
+  for (size_t p = 0; p < parts; ++p) {
+    ShardFields fields{static_cast<uint16_t>(p), static_cast<uint16_t>(parts), static_cast<int32_t>(n_tensors)};
+    if (change) change(p, fields);
+    const size_t slot = empty_first ? p - 1u : p;  // not used for an empty first file
+    const bool empty = empty_first && p == 0;
+    const size_t from = empty ? 0u : n_tensors * slot / filled;
+    const size_t to = empty ? 0u : n_tensors * (slot + 1u) / filled;
+    std::vector<uint8_t>& out = files[p];
+    out.assign(whole.begin(), whole.begin() + 8);
+    put(out, uint64_t{to - from});
+    put(out, uint64_t{(p == 0 ? u64_at(16) : 0u) + 3u});
+    if (p == 0) {
+      out.insert(out.end(), whole.begin() + 24, whole.begin() + static_cast<std::ptrdiff_t>(infos_at));
+    }
+    put_key(out, "split.no", 2);
+    put(out, fields.no);
+    put_key(out, "split.count", 2);
+    put(out, fields.count);
+    put_key(out, "split.tensors.count", 5);
+    put(out, fields.total);
+    uint64_t offset = 0;
+    for (size_t i = from; i < to; ++i) {
+      out.insert(out.end(), tensors[i].info.begin(), tensors[i].info.end());
+      put(out, offset);
+      offset += (tensors[i].data.size() + 31u) / 32u * 32u;
+    }
+    if (empty) continue;
+    align(out);
+    for (size_t i = from; i < to; ++i) {
+      out.insert(out.end(), tensors[i].data.begin(), tensors[i].data.end());
+      align(out);
+    }
+  }
+  return files;
+}
+
+// A folder for model files, removed at the end.
+class TempFolder {
+ public:
+  explicit TempFolder(const std::string& name) : path_(std::filesystem::temp_directory_path() / name) {
+    std::filesystem::remove_all(path_);
+    std::filesystem::create_directories(path_);
+  }
+  ~TempFolder() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+  std::string Write(const std::string& name, const std::vector<uint8_t>& bytes) const {
+    const std::string file = (path_ / name).string();
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return file;
+  }
+  // Returns the path of the first file.
+  std::string WriteShards(const std::vector<std::vector<uint8_t>>& files, size_t skip = SIZE_MAX) const {
+    std::string first;
+    for (size_t i = 0; i < files.size(); ++i) {
+      char name[64];
+      std::snprintf(name, sizeof(name), "m-%05u-of-%05u.gguf", static_cast<unsigned>(i + 1u),
+                    static_cast<unsigned>(files.size()));
+      std::filesystem::remove(path_ / name);
+      if (i != skip) (void)Write(name, files[i]);
+      if (i == 0) first = (path_ / name).string();
+    }
+    return first;
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+
+// Passes everything on to a CPU device, and counts how weights arrive.
+class CountingDevice : public xpcom::Implements<CountingDevice, INpuDevice, IHostMemoryExt> {
+ public:
+  CountingDevice(xpcom::ComPtr<INpuDevice> inner, bool can_wrap) : inner_(std::move(inner)), can_wrap_(can_wrap) {}
+
+  XPCOM_METHOD_IMPL(xpcom::Result) QueryInterface(const xpcom::IID& iid, void** out) override {
+    if (!can_wrap_ && iid == xpcom::InterfaceId<IHostMemoryExt>()) {
+      *out = nullptr;
+      return xpcom::Result::ErrNoInterface;
+    }
+    return Implements::QueryInterface(iid, out);
+  }
+  XPCOM_METHOD_IMPL(xpcom::Result) GetDeviceInfo(DeviceInfo* out_info) const override {
+    return inner_->GetDeviceInfo(out_info);
+  }
+  XPCOM_METHOD_IMPL(xpcom::Result) AllocateBuffer(size_t size, uint32_t flags, IDeviceBuffer** out) override {
+    if ((flags & kBufferWeights) != 0u) ++copied;
+    return inner_->AllocateBuffer(size, flags, out);
+  }
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateTensor(TensorDesc desc, IDeviceBuffer* buffer, ITensor** out) override {
+    return inner_->CreateTensor(desc, buffer, out);
+  }
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateGraph(IComputeGraph** out) override { return inner_->CreateGraph(out); }
+  XPCOM_METHOD_IMPL(xpcom::Result) Synchronize() override { return inner_->Synchronize(); }
+  XPCOM_METHOD_IMPL(xpcom::Result) WrapMemory(xpcom::IBuffer* memory,
+                                              WrapMemoryParams* params,
+                                              IDeviceBuffer** out) override {
+    ++wrapped;
+    return xpcom::QueryInterface<IHostMemoryExt>(inner_.Get())->WrapMemory(memory, params, out);
+  }
+
+  size_t copied = 0;
+  size_t wrapped = 0;
+
+ private:
+  xpcom::ComPtr<INpuDevice> inner_;
+  bool can_wrap_;
+};
+
+std::vector<float> LogitsOf(IModel* model, uint32_t vocab) {
+  auto ctx = MakeKvContext(model, DataType::F32, DataType::F32);
+  return EvalForLogits(ctx.Get(), {1, 4, 5, 9, 10}, vocab);
+}
+
+}  // namespace
+
+TEST_CASE(SplitGgufFilesLoadAsOneModel) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(dev != nullptr);
+    const llm::SyntheticLlamaConfig cfg{};
+    const auto whole = llm::BuildSyntheticLlamaGguf(cfg);
+    const TempFolder folder("litenpu_test_split");
+
+    auto reference = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(whole.data(), whole.size()));
+    ASSERT_TRUE(reference != nullptr);
+    const auto expected = LogitsOf(reference.Get(), cfg.vocab_size);
+
+    xpcom::Result hr = xpcom::Result::Ok;
+    const auto load = [&](const std::string& path) {
+      auto model = sdk::LoadModelFromFile(rt.Get(), dev.Get(), path, {}, &hr);
+      EXPECT_EQ(model != nullptr, hr == xpcom::Result::Ok);
+      return model;
+    };
+    for (bool empty_first : {false, true}) {
+      auto model = load(folder.WriteShards(SplitGguf(whole, 3, empty_first)));
+      ASSERT_TRUE(model != nullptr);
+      EXPECT_EQ(LogitsOf(model.Get(), cfg.vocab_size), expected);
+    }
+
+    const auto shards = SplitGguf(whole, 3, false);
+    (void)load(folder.WriteShards(shards, 1));
+    EXPECT_EQ(hr, xpcom::Result::ErrNotFound);
+    // Only the first file, under its own name, can be opened.
+    (void)load(folder.Write("m-00002-of-00003.gguf", shards[1]));
+    EXPECT_EQ(hr, xpcom::Result::ErrInvalidArg);
+    (void)load(folder.Write("renamed.gguf", shards[0]));
+    EXPECT_EQ(hr, xpcom::Result::ErrInvalidArg);
+    (void)sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(shards[0].data(), shards[0].size()), {}, &hr);
+    EXPECT_EQ(hr, xpcom::Result::ErrInvalidArg);
+
+    // Files that do not belong together.
+    const auto load_changed = [&](const std::function<void(size_t, ShardFields&)>& change) {
+      (void)load(folder.WriteShards(SplitGguf(whole, 3, false, change)));
+      return hr;
+    };
+    EXPECT_EQ(load_changed([](size_t p, ShardFields& f) { if (p == 2) f.no = 1; }), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(load_changed([](size_t p, ShardFields& f) { if (p == 2) f.count = 4; }), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(load_changed([](size_t, ShardFields& f) { ++f.total; }), xpcom::Result::ErrInvalidArg);
+    auto twice = shards;
+    twice[2] = SplitGguf(whole, 3, false, [](size_t, ShardFields& f) { f.no = 2; })[1];
+    (void)load(folder.WriteShards(twice));
+    EXPECT_EQ(hr, xpcom::Result::ErrInvalidArg);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(CpuUsesWeightsInTheMappedFile) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto cpu = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(cpu != nullptr);
+    const llm::SyntheticLlamaConfig cfg{};
+    const auto whole = llm::BuildSyntheticLlamaGguf(cfg);
+    const TempFolder folder("litenpu_test_mapped");
+    const std::string path = folder.Write("model.gguf", whole);
+
+    auto reference = sdk::LoadModelFromMemory(rt.Get(), cpu.Get(), xpcom::ByteSlice(whole.data(), whole.size()));
+    ASSERT_TRUE(reference != nullptr);
+    const auto expected = LogitsOf(reference.Get(), cfg.vocab_size);
+
+    struct Case {
+      bool can_wrap;
+      uint32_t zero_copy;
+      uint32_t lock;
+      xpcom::Result result;
+      bool wraps;
+    };
+    const Case cases[] = {
+        {true, 1, 0, xpcom::Result::Ok, true},
+        {true, 0, 0, xpcom::Result::Ok, false},
+        {false, 1, 0, xpcom::Result::Ok, false},
+        {true, 0, 1, xpcom::Result::ErrInvalidArg, false},
+        {false, 1, 1, xpcom::Result::ErrNotImplemented, false},
+        {true, 1, 1, xpcom::Result::Ok, true},  // or ErrOutOfMemory, if the system does not allow locking
+    };
+    for (const Case& c : cases) {
+      auto dev = xpcom::MakeCom<CountingDevice>(cpu, c.can_wrap);
+      ModelLoadExParams p{};
+      p.prefer_zero_copy_weights = c.zero_copy;
+      p.lock_memory = c.lock;
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto model = sdk::LoadModelFromFileEx(rt.Get(), dev.Get(), path, p, &hr);
+      if (c.lock != 0u && c.result == xpcom::Result::Ok && hr == xpcom::Result::ErrOutOfMemory) continue;
+      EXPECT_EQ(hr, c.result);
+      ASSERT_TRUE((model != nullptr) == (c.result == xpcom::Result::Ok));
+      if (!model) continue;
+      EXPECT_EQ(dev->wrapped > 0u, c.wraps);
+      EXPECT_EQ(dev->copied > 0u, !c.wraps);
+      EXPECT_EQ(LogitsOf(model.Get(), cfg.vocab_size), expected);
+    }
+
+    // Fields beyond the caller's struct_size take their defaults.
+    auto dev = xpcom::MakeCom<CountingDevice>(cpu, true);
+    ModelLoadExParams p{};
+    p.struct_size = sizeof(uint32_t);
+    p.prefer_zero_copy_weights = 0;
+    EXPECT_TRUE(sdk::LoadModelFromFileEx(rt.Get(), dev.Get(), path, p) != nullptr);
+    EXPECT_EQ(dev->copied, size_t{0});
+    p.struct_size = 0;
+    xpcom::Result hr = xpcom::Result::Ok;
+    EXPECT_TRUE(sdk::LoadModelFromFileEx(rt.Get(), dev.Get(), path, p, &hr) == nullptr);
+    EXPECT_EQ(hr, xpcom::Result::ErrInvalidArg);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(WrappedMemoryIsReadOnlyAndKeepsItsOwner) {
+  class Memory final : public xpcom::Implements<Memory, xpcom::IBuffer> {
+   public:
+    explicit Memory(bool* alive) : alive_(alive) { *alive_ = true; }
+    ~Memory() override { *alive_ = false; }
+    XPCOM_METHOD_IMPL(const uint8_t*) Data() const override { return reinterpret_cast<const uint8_t*>(values_); }
+    XPCOM_METHOD_IMPL(size_t) Size() const override { return sizeof(values_); }
+
+   private:
+    bool* alive_;
+    float values_[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  };
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    ASSERT_TRUE(dev != nullptr);
+    auto host = xpcom::QueryInterface<IHostMemoryExt>(dev.Get());
+    ASSERT_TRUE(host != nullptr);
+
+    bool alive = false;
+    auto memory = xpcom::MakeCom<Memory>(&alive);
+    xpcom::ComPtr<IDeviceBuffer> buf;
+    const auto wrap = [&](uint64_t offset, uint64_t size) {
+      WrapMemoryParams p{};
+      p.byte_offset = offset;
+      p.byte_size = size;
+      return host->WrapMemory(memory.Get(), &p, buf.Put());
+    };
+    EXPECT_EQ(wrap(16, 17), xpcom::Result::ErrOutOfRange);
+    EXPECT_EQ(wrap(33, 0), xpcom::Result::ErrOutOfRange);
+    EXPECT_EQ(wrap(16, UINT64_MAX), xpcom::Result::ErrOutOfRange);
+    WrapMemoryParams bad{};
+    bad.struct_size = 0;
+    EXPECT_EQ(host->WrapMemory(memory.Get(), &bad, buf.Put()), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(host->WrapMemory(memory.Get(), nullptr, buf.Put()), xpcom::Result::ErrInvalidPointer);
+
+    ASSERT_EQ(wrap(16, 16), xpcom::Result::Ok);
+    memory = nullptr;
+    EXPECT_TRUE(alive);
+    float v[4] = {};
+    EXPECT_EQ(buf->Read(0, xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(v), sizeof(v))), xpcom::Result::Ok);
+    EXPECT_EQ(v[0], 5.0f);
+    EXPECT_EQ(buf->Write(0, xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(v), 4)), xpcom::Result::ErrNotImplemented);
+    void* ptr = nullptr;
+    EXPECT_EQ(buf->MapMutable(&ptr), xpcom::Result::ErrNotImplemented);
+
+    // It can be read by a graph, but not written.
+    xpcom::ComPtr<IDeviceBuffer> plain;
+    ASSERT_EQ(dev->AllocateBuffer(16, kBufferNone, plain.Put()), xpcom::Result::Ok);
+    const TensorDesc desc = TensorDesc::Make2D(DataType::F32, 4, 1);
+    xpcom::ComPtr<ITensor> wrapped, other;
+    ASSERT_EQ(dev->CreateTensor(desc, buf.Get(), wrapped.Put()), xpcom::Result::Ok);
+    ASSERT_EQ(dev->CreateTensor(desc, plain.Get(), other.Put()), xpcom::Result::Ok);
+    {
+      xpcom::ComPtr<IComputeGraph> graph;
+      xpcom::ComPtr<ITensor> sum;
+      ASSERT_EQ(dev->CreateGraph(graph.Put()), xpcom::Result::Ok);
+      EXPECT_EQ(graph->Add(wrapped.Get(), wrapped.Get(), sum.Put()), xpcom::Result::Ok);
+      EXPECT_EQ(graph->SetRows(other.Get(), sum.Get(), 0), xpcom::Result::Ok);
+      EXPECT_EQ(graph->Compile(), xpcom::Result::Ok);
+      EXPECT_EQ(graph->Compute(), xpcom::Result::Ok);
+    }
+    EXPECT_EQ(plain->Read(0, xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(v), sizeof(v))), xpcom::Result::Ok);
+    EXPECT_EQ(v[3], 16.0f);
+    {
+      xpcom::ComPtr<IComputeGraph> graph;
+      ASSERT_EQ(dev->CreateGraph(graph.Put()), xpcom::Result::Ok);
+      EXPECT_EQ(graph->SetRows(wrapped.Get(), other.Get(), 0), xpcom::Result::Ok);
+      EXPECT_EQ(graph->Compile(), xpcom::Result::Ok);
+      EXPECT_EQ(graph->Compute(), xpcom::Result::ErrNotImplemented);
+    }
+
+    wrapped = nullptr;
+    buf = nullptr;
+    EXPECT_FALSE(alive);
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
