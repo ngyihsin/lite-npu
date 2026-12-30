@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -112,7 +113,7 @@ xpcom::Result MakeReshapedView(INpuDevice* device,
   return device->CreateTensor(new_desc, buf.Get(), out_view.Put());
 }
 
-class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt> {
+class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt, IKvCacheExt> {
  public:
   LlamaContextImpl(std::shared_ptr<LoadedModelData> model, const ContextExParams& params)
       : model_(std::move(model)), params_(params) {}
@@ -189,16 +190,6 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     xpcom::ComPtr<IComputeGraph> graph;
     XPCOM_TRY(dev->CreateGraph(graph.Put()));
 
-    xpcom::ComPtr<IRoPEFreqExt> rope_freq_ext;
-    if (model_->rope_freqs) {
-      if (xpcom::Failed(graph->QueryInterface(
-              xpcom::InterfaceId<IRoPEFreqExt>(),
-              reinterpret_cast<void**>(rope_freq_ext.Put()))) ||
-          !rope_freq_ext) {
-        return xpcom::Result::ErrNotImplemented;
-      }
-    }
-
     // Upload token IDs as I32 tensor [n_tok].
     TensorDesc tok_desc = TensorDesc::Make1D(DataType::I32, n_tok);
     xpcom::ComPtr<ITensor> tok_tensor;
@@ -265,23 +256,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       }
 
       // Apply RoPE (interleaved for Llama, NeoX half-split for Qwen2/Qwen3).
-      RoPEParams rope{};
-      rope.start_pos = start_pos;
-      rope.freq_base = mi.rope_freq_base;
-      rope.freq_scale = model_->rope_freq_scale;
-      rope.n_dims = model_->rope_n_dims;
-      rope.SetNeox(model_->rope_neox);
-
       xpcom::ComPtr<ITensor> q_rope, k_rope;
-      if (rope_freq_ext) {
-        XPCOM_TRY(rope_freq_ext->RoPEWithFreqs(
-            q_3d.Get(), model_->rope_freqs.Get(), rope, q_rope.Put()));
-        XPCOM_TRY(rope_freq_ext->RoPEWithFreqs(
-            k_3d.Get(), model_->rope_freqs.Get(), rope, k_rope.Put()));
-      } else {
-        XPCOM_TRY(graph->RoPE(q_3d.Get(), rope, q_rope.Put()));
-        XPCOM_TRY(graph->RoPE(k_3d.Get(), rope, k_rope.Put()));
-      }
+      XPCOM_TRY(ApplyRoPE(graph.Get(), q_3d.Get(), start_pos, q_rope));
+      XPCOM_TRY(ApplyRoPE(graph.Get(), k_3d.Get(), start_pos, k_rope));
 
       if (RotatesCache(params_.k_cache_type)) {
         XPCOM_TRY(Rotate(graph.Get(), q_rope));
@@ -409,7 +386,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     XPCOM_TRY(ResetKvCache());
     return RunGeneration(
         prompt_tokens, params.max_new_tokens, params.stop_token_id,
-        [&](int32_t* id) { return SampleNextToken(params.sampling, id); }, {}, callback, out_text, out_stats);
+        [&](int32_t* id) { return SampleNextToken(params.sampling, id); }, {}, std::nullopt, callback, out_text,
+        out_stats);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) GenerateEx(Int32Slice prompt_tokens,
@@ -455,6 +433,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       kv_tokens_.resize(common);
       cur_pos_ = static_cast<uint32_t>(common);
       reused_tokens_ = static_cast<uint32_t>(common);
+      total_reused_tokens_ += common;
 
       llm::SamplerConfig cfg{};
       cfg.temperature = p.temperature;
@@ -471,8 +450,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         return xpcom::Result::Ok;
       };
       XPCOM_TRY(RunGeneration(Int32Slice(prompt_tokens.data + common, prompt_tokens.length - common),
-                              p.max_new_tokens, p.stop_token_id, sample, std::move(stops), callback, out_text,
-                              out_stats));
+                              p.max_new_tokens, p.stop_token_id, sample, std::move(stops),
+                              p.context_shift != 0u ? std::optional(p.context_keep) : std::nullopt, callback,
+                              out_text, out_stats));
       out_stats->prompt_tokens = static_cast<uint32_t>(prompt_tokens.length);
       return xpcom::Result::Ok;
     } catch (const std::bad_alloc&) {
@@ -488,7 +468,235 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
+  XPCOM_METHOD_IMPL(xpcom::Result) TruncateKvCache(uint32_t new_pos) override {
+    if (new_pos > cur_pos_) return xpcom::Result::ErrOutOfRange;
+    kv_tokens_.resize(new_pos);
+    cur_pos_ = new_pos;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) ShiftKvCache(uint32_t keep_n, uint32_t discard_n) override {
+    if (keep_n > cur_pos_ || discard_n > cur_pos_ - keep_n) return xpcom::Result::ErrOutOfRange;
+    if (discard_n == 0u) return xpcom::Result::Ok;
+    const uint32_t move_n = cur_pos_ - keep_n - discard_n;
+    if (move_n > 0u) {
+      const xpcom::Result hr = MoveCacheRows(keep_n + discard_n, keep_n, move_n);
+      if (xpcom::Failed(hr)) {
+        (void)TruncateKvCache(keep_n);  // rows after keep_n may be half moved
+        return hr;
+      }
+    }
+    kv_tokens_.erase(kv_tokens_.begin() + keep_n, kv_tokens_.begin() + keep_n + discard_n);
+    cur_pos_ -= discard_n;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetKvCacheStats(KvCacheStats* stats) const override {
+    XPCOM_ENSURE_ARG_POINTER(stats);
+    if (stats->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    KvCacheStats s{};
+    s.struct_size = stats->struct_size;
+    s.k_cache_type = params_.k_cache_type;
+    s.v_cache_type = params_.v_cache_type;
+    s.max_seq_len = params_.max_seq_len;
+    s.current_pos = cur_pos_;
+    s.last_reused_tokens = reused_tokens_;
+    s.total_reused_tokens = total_reused_tokens_;
+    for (const LayerKv& kv : kv_cache_) {
+      for (ITensor* t : {kv.k.Get(), kv.v.Get()}) {
+        TensorDesc d{};
+        XPCOM_TRY(t->GetDesc(&d));
+        s.allocated_bytes += d.ByteSize();
+      }
+    }
+    std::memcpy(stats, &s, std::min<size_t>(s.struct_size, sizeof(s)));
+    return xpcom::Result::Ok;
+  }
+
+  // The state is a StateHeader, the token IDs, the logits, and for each layer the used rows of the key cache
+  // and of the value cache.
+  XPCOM_METHOD_IMPL(xpcom::Result) SaveState(xpcom::IBuffer** out_state) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_state);
+    *out_state = nullptr;
+    try {
+      StateHeader header{};
+      XPCOM_TRY(MakeStateHeader(cur_pos_, header));
+      std::vector<uint8_t> state(StateSize(header));
+      uint8_t* at = state.data();
+      const auto put = [&](const void* data, size_t size) {
+        if (size > 0u) std::memcpy(at, data, size);
+        at += size;
+      };
+      put(&header, sizeof(header));
+      put(kv_tokens_.data(), kv_tokens_.size() * sizeof(int32_t));
+      put(logits_.data(), logits_.size() * sizeof(float));
+      XPCOM_TRY(ForEachUsedCache(cur_pos_, [&](ITensor* rows, size_t size) {
+        XPCOM_TRY(rows->ReadData(xpcom::MutableByteSlice(at, size)));
+        at += size;
+        return xpcom::Result::Ok;
+      }));
+      return xpcom::CreateBuffer(xpcom::ByteSlice(state.data(), state.size()), out_state);
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) LoadState(xpcom::ByteSlice state) override {
+    // The data may come from a file anyone could have written, so check all of it before changing anything.
+    if (state.data == nullptr || state.length < sizeof(StateHeader)) return xpcom::Result::ErrInvalidArg;
+    try {
+      StateHeader header{};
+      std::memcpy(&header, state.data, sizeof(header));
+      StateHeader expected{};
+      XPCOM_TRY(MakeStateHeader(header.n_tokens, expected));
+      if (std::memcmp(&header, &expected, sizeof(header)) != 0) return xpcom::Result::ErrInvalidArg;
+      if (header.n_tokens > params_.max_seq_len) return xpcom::Result::ErrOutOfRange;
+      if (state.length != StateSize(header)) return xpcom::Result::ErrInvalidArg;
+
+      const uint8_t* at = state.data + sizeof(header);
+      std::vector<int32_t> tokens(header.n_tokens);
+      if (!tokens.empty()) std::memcpy(tokens.data(), at, tokens.size() * sizeof(int32_t));
+      at += tokens.size() * sizeof(int32_t);
+      for (int32_t id : tokens) {
+        if (id < 0 || static_cast<uint32_t>(id) >= model_->info.vocab_size) return xpcom::Result::ErrInvalidArg;
+      }
+      std::vector<float> logits(logits_.size());
+      std::memcpy(logits.data(), at, logits.size() * sizeof(float));
+      at += logits.size() * sizeof(float);
+      for (float l : logits) {
+        if (!std::isfinite(l)) return xpcom::Result::ErrInvalidArg;
+      }
+
+      XPCOM_TRY(TruncateKvCache(0));  // in case writing fails half way
+      XPCOM_TRY(ForEachUsedCache(header.n_tokens, [&](ITensor* rows, size_t size) {
+        XPCOM_TRY(rows->WriteData(xpcom::ByteSlice(at, size)));
+        at += size;
+        return xpcom::Result::Ok;
+      }));
+      kv_tokens_.assign(tokens.begin(), tokens.end());
+      logits_ = std::move(logits);
+      cur_pos_ = header.n_tokens;
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
  private:
+  struct StateHeader {
+    char magic[4];
+    uint32_t version;
+    uint64_t model_id;
+    DataType k_type;
+    DataType v_type;
+    uint32_t n_layers;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t vocab_size;
+    uint32_t n_tokens;
+    uint32_t reserved;
+  };
+  static_assert(sizeof(StateHeader) == 48u, "no padding, since headers are compared as bytes");
+
+  xpcom::Result MakeStateHeader(uint32_t n_tokens, StateHeader& out) const {
+    out = StateHeader{{'L', 'N', 'K', 'V'}, 1u, 0u, params_.k_cache_type, params_.v_cache_type,
+                      model_->info.n_layers, model_->info.n_kv_heads, model_->head_dim, model_->info.vocab_size,
+                      n_tokens, 0u};
+    // Tells apart models of the same shape, such as two fine-tunes, by hashing some of their weights (FNV-1a).
+    out.model_id = 14695981039346656037ull;
+    const LayerWeights& last = model_->layers.back();
+    for (ITensor* t : {model_->output_norm.Get(), last.attn_norm.Get(), last.ffn_norm.Get(), last.wq.Get()}) {
+      TensorDesc d{};
+      XPCOM_TRY(t->GetDesc(&d));
+      std::vector<uint8_t> bytes(static_cast<size_t>(d.ByteSize()));
+      XPCOM_TRY(t->ReadData(xpcom::MutableByteSlice(bytes.data(), bytes.size())));
+      for (uint8_t b : bytes) out.model_id = (out.model_id ^ b) * 1099511628211ull;
+    }
+    return xpcom::Result::Ok;
+  }
+
+  size_t StateSize(const StateHeader& h) const noexcept {
+    const uint64_t rows = uint64_t{h.n_layers} * h.n_kv_heads * h.n_tokens;
+    return static_cast<size_t>(sizeof(h) + h.n_tokens * sizeof(int32_t) + logits_.size() * sizeof(float) +
+                               rows * (ComputeRowBytes(h.k_type, h.head_dim) + ComputeRowBytes(h.v_type, h.head_dim)));
+  }
+
+  // A view of n rows of a cache tensor, starting at position first.
+  xpcom::Result CacheRows(ITensor* cache, uint32_t first, uint32_t n, xpcom::ComPtr<ITensor>& out) const {
+    TensorDesc d{};
+    XPCOM_TRY(cache->GetDesc(&d));
+    TensorDesc rows = TensorDesc::Make3D(d.dtype, d.ne[0], d.ne[1], n);
+    rows.byte_offset = d.byte_offset + first * d.nb[2];
+    return MakeReshapedView(model_->device.Get(), cache, rows, out);
+  }
+
+  // Calls fn(rows, byte size) for the first n rows of every cache tensor.
+  template <typename Fn>
+  xpcom::Result ForEachUsedCache(uint32_t n, Fn&& fn) const {
+    if (n == 0u) return xpcom::Result::Ok;
+    for (const LayerKv& kv : kv_cache_) {
+      for (ITensor* cache : {kv.k.Get(), kv.v.Get()}) {
+        xpcom::ComPtr<ITensor> rows;
+        XPCOM_TRY(CacheRows(cache, 0u, n, rows));
+        TensorDesc d{};
+        XPCOM_TRY(rows->GetDesc(&d));
+        XPCOM_TRY(fn(rows.Get(), static_cast<size_t>(d.ByteSize())));
+      }
+    }
+    return xpcom::Result::Ok;
+  }
+
+  // Moves n cache rows down from one position to another. Values are copied as they are. Keys contain their
+  // position, so they are turned back by the distance they move.
+  xpcom::Result MoveCacheRows(uint32_t from, uint32_t to, uint32_t n) {
+    INpuDevice* dev = model_->device.Get();
+    const uint32_t head_dim = model_->head_dim;
+    const uint32_t heads = model_->info.n_kv_heads;
+    xpcom::ComPtr<IComputeGraph> graph;
+    XPCOM_TRY(dev->CreateGraph(graph.Put()));
+    for (const LayerKv& kv : kv_cache_) {
+      xpcom::ComPtr<ITensor> v_rows, v_copy, k_rows, k;
+      XPCOM_TRY(CacheRows(kv.v.Get(), from, n, v_rows));
+      XPCOM_TRY(graph->CreateNodeTensor(TensorDesc::Make3D(params_.v_cache_type, head_dim, heads, n), v_copy.Put()));
+      XPCOM_TRY(graph->SetRows(v_copy.Get(), v_rows.Get(), 0));  // the old and new place may overlap
+      XPCOM_TRY(graph->SetRows(kv.v.Get(), v_copy.Get(), static_cast<int32_t>(to)));
+
+      XPCOM_TRY(CacheRows(kv.k.Get(), from, n, k_rows));
+      XPCOM_TRY(graph->CreateNodeTensor(TensorDesc::Make3D(DataType::F32, head_dim, heads, n), k.Put()));
+      XPCOM_TRY(graph->SetRows(k.Get(), k_rows.Get(), 0));
+      if (RotatesCache(params_.k_cache_type)) XPCOM_TRY(Rotate(graph.Get(), k));
+      // As a single position with n * heads heads, so that every key turns by the same angle.
+      xpcom::ComPtr<ITensor> one_pos, turned;
+      XPCOM_TRY(MakeReshapedView(dev, k.Get(), TensorDesc::Make3D(DataType::F32, head_dim, uint64_t{n} * heads, 1),
+                                 one_pos));
+      XPCOM_TRY(ApplyRoPE(graph.Get(), one_pos.Get(), static_cast<int32_t>(to) - static_cast<int32_t>(from), turned));
+      k = nullptr;
+      XPCOM_TRY(MakeReshapedView(dev, turned.Get(), TensorDesc::Make3D(DataType::F32, head_dim, heads, n), k));
+      if (RotatesCache(params_.k_cache_type)) XPCOM_TRY(Rotate(graph.Get(), k));
+      XPCOM_TRY(graph->SetRows(kv.k.Get(), k.Get(), static_cast<int32_t>(to)));
+    }
+    XPCOM_TRY(graph->Compile());
+    return graph->Compute();
+  }
+
+  xpcom::Result ApplyRoPE(IComputeGraph* graph, ITensor* x, int32_t start_pos, xpcom::ComPtr<ITensor>& out) const {
+    RoPEParams rope{};
+    rope.start_pos = start_pos;
+    rope.freq_base = model_->info.rope_freq_base;
+    rope.freq_scale = model_->rope_freq_scale;
+    rope.n_dims = model_->rope_n_dims;
+    rope.SetNeox(model_->rope_neox);
+    if (!model_->rope_freqs) return graph->RoPE(x, rope, out.Put());
+    xpcom::Result hr = xpcom::Result::Ok;
+    auto ext = xpcom::QueryInterface<IRoPEFreqExt>(graph, &hr);
+    if (!ext) return xpcom::Result::ErrNotImplemented;
+    return ext->RoPEWithFreqs(x, model_->rope_freqs.Get(), rope, out.Put());
+  }
+
   // One outlier in a block makes all its other values round coarsely, and keys do have outliers. So before a
   // cache is quantized, its rows are multiplied by a Hadamard matrix, which spreads every value over the whole
   // row. The matrix is orthogonal, so rotating the queries as well leaves every attention score unchanged, and
@@ -537,6 +745,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
                               int32_t stop_token_id,
                               Sample&& sample,
                               std::vector<std::string> stop_strings,
+                              std::optional<uint32_t> shift_keep,
                               ITokenStreamCallback* callback,
                               xpcom::IBuffer** out_text,
                               GenerationStats* out_stats) {
@@ -576,7 +785,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
       if (step + 1 < max_new_tokens) {
         if (cur_pos_ >= params_.max_seq_len) {
-          break;
+          const uint32_t discard = shift_keep && *shift_keep < cur_pos_ ? (cur_pos_ - *shift_keep + 1u) / 2u : 0u;
+          if (discard == 0u) break;
+          XPCOM_TRY(ShiftKvCache(*shift_keep, discard));
         }
         XPCOM_TRY(eval(Int32Slice(&next_id, 1)));
       }
@@ -609,6 +820,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   uint32_t cur_pos_ = 0;
   std::vector<int32_t> kv_tokens_;  // the cur_pos_ tokens whose keys and values are in the cache
   uint32_t reused_tokens_ = 0;
+  uint64_t total_reused_tokens_ = 0;
   uint64_t last_fused_ops_ = 0;
   uint64_t last_dsp_cycles_ = 0;
 

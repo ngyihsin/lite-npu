@@ -25,6 +25,7 @@ interface IRoPEFreqExt;
 interface IChatTemplateExt;
 interface IGenerationExt;
 interface IModelContextExt;
+interface IKvCacheExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -265,4 +266,28 @@ interface IModelContextExt : ISupports {
   /// Like IModel::CreateContext, with a choice of KV cache types. Fails with ErrInvalidArg if the cache does
   /// not support a type, or the model's head size does not fit it.
   Result CreateContextEx(in ContextExParams* params, out IInferenceContext* out_context);
+};
+
+/// Extension interface queried via QueryInterface on IInferenceContext, to control the KV cache.
+[uuid("8f10a100-1111-4000-8000-000000000014")]
+interface IKvCacheExt : ISupports {
+  /// Drops everything from position new_pos on. The logits stay those of the last evaluated token, so
+  /// evaluate a token before sampling again. Fails with ErrOutOfRange beyond the current position.
+  Result TruncateKvCache(in uint32 new_pos);
+
+  /// Drops discard_n tokens after the first keep_n, and moves the later ones down to close the gap. Later
+  /// tokens keep what they learned from the dropped ones, so this is not the same as evaluating the
+  /// shorter text. With a Q8_0 or Q4_0 key cache, each shift adds a little rounding error.
+  Result ShiftKvCache(in uint32 keep_n, in uint32 discard_n);
+
+  /// Fills in up to stats->struct_size bytes.
+  Result GetKvCacheStats(in KvCacheStats* stats) const;
+
+  /// Saves the cached tokens with their keys, values and last logits.
+  Result SaveState(out IBuffer* out_state) const;
+
+  /// Restores a saved state. The model and the cache types must be the same; the context length may differ.
+  /// Fails with ErrInvalidArg if they are not or the data is damaged, and with ErrOutOfRange if the tokens do
+  /// not fit. The context is unchanged after these errors.
+  Result LoadState(in ByteSlice state);
 };

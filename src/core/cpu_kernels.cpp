@@ -251,6 +251,9 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
 
   const DataType from = src_rows.dtype;
   const DataType to = dst_cache.dtype;
+  if (DataTypeBlockBytes(from) == 0u || DataTypeBlockBytes(to) == 0u) {  // not a DataType value
+    return HTP_STATUS_NO_SUPPORT;
+  }
   if (from != to && ((from != DataType::F32 && to != DataType::F32) || from == DataType::I32 || to == DataType::I32)) {
     return HTP_STATUS_NO_SUPPORT;
   }
@@ -667,7 +670,8 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
   const uint32_t n_kv_heads = k_cache.ne[1];
   if (head_dim == 0 || n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0 ||
       k_cache.ne[0] != head_dim || v_cache.ne[0] != head_dim ||
-      v_cache.ne[1] != n_kv_heads || head_dim % DataTypeBlockSize(k_cache.dtype) != 0u ||
+      v_cache.ne[1] != n_kv_heads || DataTypeBlockBytes(k_cache.dtype) == 0u ||
+      DataTypeBlockBytes(v_cache.dtype) == 0u || head_dim % DataTypeBlockSize(k_cache.dtype) != 0u ||
       head_dim % DataTypeBlockSize(v_cache.dtype) != 0u || k_cache.dtype == DataType::I32 ||
       v_cache.dtype == DataType::I32) {
     return HTP_STATUS_INVAL_PARAMS;

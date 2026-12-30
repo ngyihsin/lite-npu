@@ -628,6 +628,9 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   EXPECT_EQ(set_rows(DataType::F32, DataType::Q4_0, 48), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(set_rows(DataType::Q8_0, DataType::F16, 64), HTP_STATUS_NO_SUPPORT);
   EXPECT_EQ(set_rows(DataType::I32, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
+  const auto unknown = static_cast<DataType>(999);
+  EXPECT_EQ(set_rows(unknown, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
+  EXPECT_EQ(set_rows(unknown, unknown, 64), HTP_STATUS_NO_SUPPORT);
 
   const auto attend = [&](DataType k, DataType v, uint32_t dim) {
     HtpOpDesc op{};
@@ -642,6 +645,7 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   EXPECT_EQ(attend(DataType::Q8_0, DataType::F32, 48), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(attend(DataType::F32, DataType::Q4_0, 48), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(attend(DataType::I32, DataType::F32, 64), HTP_STATUS_INVAL_PARAMS);
+  EXPECT_EQ(attend(DataType::F32, unknown, 64), HTP_STATUS_INVAL_PARAMS);
 }
 
 constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,

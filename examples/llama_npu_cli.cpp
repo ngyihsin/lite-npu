@@ -2,6 +2,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <iostream>
 #include <string>
@@ -61,6 +64,11 @@ const char* ProfileKindName(litenpu::QnnProfileEventKind k) {
   return "Unknown";
 }
 
+struct Turn {
+  litenpu::ChatRole role;
+  std::string text;
+};
+
 struct ChatOptions {
   std::string system;
   std::string format;  // empty = the model's own
@@ -77,6 +85,9 @@ void PrintUsage(const char* argv0) {
       << "  --ctx-len <n>             Context length in tokens (default 256, chat 2048)\n"
       << "  --kv-type <type>          KV cache type: f32 (default), f16, q8_0 or q4_0\n"
       << "  --cache-type-k <type> --cache-type-v <type>   The same for keys or values only\n"
+      << "  --prompt-cache <file>     Load the KV cache from this file if it exists, and save it there at the end\n"
+      << "  --context-shift           When the context is full, drop older tokens and go on (always on in chat)\n"
+      << "  --keep <n>                Tokens at the start that --context-shift never drops (default 1)\n"
       << "  --temp <t> --top-k <n> --top-p <p> --min-p <p> --seed <n>\n"
       << "  --repeat-penalty <x> --repeat-last-n <n> --freq-penalty <x> --pres-penalty <x>\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
@@ -102,6 +113,84 @@ bool ParseFloat(const char* s, float& out) {
   return end != s && *end == '\0' && std::isfinite(out);
 }
 
+// Loads a state saved by an earlier run. Starts without one if there is none or it does not fit.
+void LoadPromptCache(litenpu::IInferenceContext* ctx, const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return;
+  const std::vector<char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  auto cache = xpcom::QueryInterface<litenpu::IKvCacheExt>(ctx);
+  const xpcom::Result hr =
+      cache ? cache->LoadState(xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(data.data()), data.size()))
+            : xpcom::Result::ErrNoInterface;
+  if (xpcom::Failed(hr)) {
+    std::cerr << "Not using " << path << ": it is damaged, or was saved with another model, cache type or longer context.\n";
+  }
+}
+
+bool SavePromptCache(litenpu::IInferenceContext* ctx, const std::string& path) {
+  auto cache = xpcom::QueryInterface<litenpu::IKvCacheExt>(ctx);
+  xpcom::ComPtr<xpcom::IBuffer> state;
+  if (!cache || xpcom::Failed(cache->SaveState(state.Put()))) {
+    std::cerr << "Cannot save the prompt cache.\n";
+    return false;
+  }
+  // Write to another file first, so that a failure does not destroy the old cache.
+  const std::string temporary = path + ".tmp";
+  std::ofstream out(temporary, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(state->Data()), static_cast<std::streamsize>(state->Size()));
+  out.close();
+  std::error_code error;
+  if (out) std::filesystem::rename(temporary, path, error);
+  if (!out || error) {
+    std::cerr << "Cannot write " << path << "\n";
+    std::filesystem::remove(temporary, error);
+    return false;
+  }
+  return true;
+}
+
+// Lays out the conversation. If it takes more than max_tokens, forgets the oldest turns until it takes at most
+// half of that, so that this is not needed again right away. Keeps the system message and the last message.
+xpcom::Result FormatToFit(litenpu::IModel* model,
+                          const std::string& format,
+                          size_t max_tokens,
+                          std::vector<Turn>& turns,
+                          std::vector<int32_t>& tokens) {
+  using litenpu::ChatRole;
+  size_t limit = max_tokens;
+  size_t dropped = 0;
+  for (;;) {
+    std::vector<litenpu::ChatMessage> messages;
+    for (const Turn& t : turns) messages.push_back({t.role, t.text});
+    const xpcom::Result hr = litenpu::sdk::FormatChatToVector(model, messages, tokens, format);
+    const size_t first = turns[0].role == ChatRole::System ? 1u : 0u;
+    if (xpcom::Failed(hr) || tokens.size() <= limit || turns.size() < first + 3u) {
+      if (dropped > 0u) std::cerr << "(forgot the " << dropped << " oldest messages to make room)\n";
+      return hr;
+    }
+    limit = max_tokens / 2u;
+    turns.erase(turns.begin() + static_cast<std::ptrdiff_t>(first),
+                turns.begin() + static_cast<std::ptrdiff_t>(first + 2u));  // a message and its answer
+    dropped += 2u;
+  }
+}
+
+// How many tokens at the start of a conversation must survive a context shift: the system message, or at
+// least the start token.
+uint32_t TokensToKeep(litenpu::IModel* model,
+                      const std::string& format,
+                      const std::vector<Turn>& turns,
+                      const std::vector<int32_t>& tokens) {
+  std::vector<int32_t> head;
+  if (turns[0].role != litenpu::ChatRole::System ||
+      xpcom::Failed(litenpu::sdk::FormatChatToVector(model, {{turns[0].role, turns[0].text}}, head, format, false))) {
+    return 1;
+  }
+  size_t n = 0;
+  while (n < head.size() && n < tokens.size() && head[n] == tokens[n]) ++n;
+  return static_cast<uint32_t>(n);
+}
+
 // Answers the messages on standard input, or just single_prompt if it is not null.
 int RunChat(litenpu::IModel* model,
             litenpu::IInferenceContext* ctx,
@@ -109,10 +198,8 @@ int RunChat(litenpu::IModel* model,
             const std::string* single_prompt) {
   using namespace litenpu;
 
-  struct Turn {
-    ChatRole role;
-    std::string text;
-  };
+  auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx);
+  if (!cache) return 1;
   std::vector<Turn> turns;
   const auto reset = [&] {
     turns.clear();
@@ -149,6 +236,11 @@ int RunChat(litenpu::IModel* model,
                   << "Prefill: " << (stats.prefill_ms > 0.0 ? 1000.0 * evaluated / stats.prefill_ms : 0.0)
                   << " tok/s, decode: "
                   << (stats.decode_ms > 0.0 ? 1000.0 * stats.generated_tokens / stats.decode_ms : 0.0) << " tok/s\n";
+        KvCacheStats kv{};
+        (void)cache->GetKvCacheStats(&kv);
+        std::cout << "KV cache: " << kv.current_pos << " of " << kv.max_seq_len << " tokens, "
+                  << DataTypeName(kv.k_cache_type) << "/" << DataTypeName(kv.v_cache_type) << ", "
+                  << static_cast<double>(kv.allocated_bytes) / (1024.0 * 1024.0) << " MiB\n";
         continue;
       }
       if (line[0] == '/') {
@@ -158,10 +250,10 @@ int RunChat(litenpu::IModel* model,
     }
 
     turns.push_back({ChatRole::User, line});
-    std::vector<ChatMessage> messages;
-    for (const Turn& t : turns) messages.push_back({t.role, t.text});
+    KvCacheStats kv{};
+    (void)cache->GetKvCacheStats(&kv);
     std::vector<int32_t> tokens;
-    xpcom::Result hr = sdk::FormatChatToVector(model, messages, tokens, options.format);
+    xpcom::Result hr = FormatToFit(model, options.format, kv.max_seq_len, turns, tokens);
     if (xpcom::Failed(hr)) {
       std::cerr << (hr == xpcom::Result::ErrNotFound
                         ? "This model has no supported chat template, or lacks the tokens of the chosen one. "
@@ -171,12 +263,15 @@ int RunChat(litenpu::IModel* model,
     }
 
     std::string reply;
+    GenerationExParams gen = options.gen;
+    gen.context_shift = 1;
+    gen.context_keep = TokensToKeep(model, options.format, turns, tokens);
     hr = sdk::GenerateExWithCallback(
-        ctx, tokens, options.gen,
+        ctx, tokens, gen,
         [](int32_t /*id*/, xpcom::StringView piece) { std::cout << piece.ToStd() << std::flush; }, reply, &stats);
     std::cout << "\n";
     if (hr == xpcom::Result::ErrOutOfRange) {
-      std::cerr << "The conversation no longer fits in the context. Use /reset, or a larger --ctx-len.\n";
+      std::cerr << "This message does not fit in the context. Use a shorter one, or a larger --ctx-len.\n";
       if (single_prompt != nullptr) return 1;
       turns.pop_back();
       continue;
@@ -185,7 +280,8 @@ int RunChat(litenpu::IModel* model,
       std::cerr << "Generation failed: " << xpcom::ResultToString(hr) << "\n";
       return 1;
     }
-    if (auto ext = xpcom::QueryInterface<IGenerationExt>(ctx)) (void)ext->GetReusedTokenCount(&reused);
+    (void)cache->GetKvCacheStats(&kv);
+    reused = kv.last_reused_tokens;
     if (single_prompt != nullptr) return 0;
     turns.push_back({ChatRole::Assistant, reply});
   }
@@ -397,7 +493,9 @@ int main(int argc, char** argv) {
   DataType v_type = DataType::F32;
   DataType quant = DataType::Q4_0;
   HexagonPowerMode power = HexagonPowerMode::Burst;
+  std::string prompt_cache;
   ChatOptions options;
+  options.gen.context_keep = 1;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -407,6 +505,10 @@ int main(int argc, char** argv) {
     }
     if (arg == "--qnn-demo") {
       qnn_demo = true;
+      continue;
+    }
+    if (arg == "--context-shift") {
+      options.gen.context_shift = 1;
       continue;
     }
     if (arg == "--chat") {
@@ -446,6 +548,10 @@ int main(int argc, char** argv) {
       u32(num_threads);
     } else if (arg == "--quant") {
       if (ok) quant = ParseQuantArg(value);
+    } else if (arg == "--prompt-cache") {
+      text(prompt_cache);
+    } else if (arg == "--keep") {
+      u32(options.gen.context_keep);
     } else if (arg == "--kv-type") {
       ok = ok && ParseKvType(value, k_type);
       v_type = k_type;
@@ -605,9 +711,12 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    if (!prompt_cache.empty()) LoadPromptCache(ctx.Get(), prompt_cache);
+
     if (chat) {
       std::cout << "=== Chat ===\n";
-      const int rc = RunChat(model.Get(), ctx.Get(), options, has_prompt ? &prompt : nullptr);
+      int rc = RunChat(model.Get(), ctx.Get(), options, has_prompt ? &prompt : nullptr);
+      if (rc == 0 && !prompt_cache.empty() && !SavePromptCache(ctx.Get(), prompt_cache)) rc = 1;
       ctx.Reset();
       model.Reset();
       dev.Reset();
@@ -642,6 +751,8 @@ int main(int argc, char** argv) {
       std::cerr << "Generation failed: " << xpcom::ResultToString(hr) << "\n";
       return 1;
     }
+
+    if (!prompt_cache.empty() && !SavePromptCache(ctx.Get(), prompt_cache)) return 1;
 
     const double prefill_tps =
         (gstats.prefill_ms > 0.0) ? (1000.0 * gstats.prompt_tokens / gstats.prefill_ms) : 0.0;
