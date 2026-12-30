@@ -581,7 +581,25 @@ struct ContextExParams {
   // a multiple of 32.
   DataType k_cache_type = DataType::F32;
   DataType v_cache_type = DataType::F32;
+  uint32_t max_sequences = 1;        // for IBatchEvalExt, up to 1024; they share the max_seq_len cells
+  uint32_t max_ubatch_tokens = 512;  // longer inputs are evaluated in chunks, to need less memory; 0 = no limit
 };
+static_assert(std::is_standard_layout_v<ContextExParams> && std::is_trivially_copyable_v<ContextExParams>);
+static_assert(offsetof(ContextExParams, max_sequences) == 24 && sizeof(ContextExParams) == 32);
+
+// Tokens for IBatchEvalExt::EvalBatch. Each pointer is to n_tokens values, or null.
+struct BatchDesc {
+  uint32_t struct_size = sizeof(BatchDesc);
+  uint32_t n_tokens = 0;
+  const int32_t* token_ids = nullptr;
+  // A token has to follow the last one of its sequence, or can be anywhere if that is empty. null = as it has to be,
+  // from 0 on.
+  const int32_t* positions = nullptr;
+  const int32_t* seq_ids = nullptr;     // null = all in sequence 0
+  const uint8_t* logit_mask = nullptr;  // not 0 = compute the logits; null = for the last token of each sequence
+};
+static_assert(std::is_standard_layout_v<BatchDesc> && std::is_trivially_copyable_v<BatchDesc>);
+static_assert(offsetof(BatchDesc, token_ids) == 8);
 
 enum class ChatRole : int32_t {
   System = 0,
@@ -750,6 +768,8 @@ struct KvCacheStats {
   uint32_t last_reused_tokens = 0;  // by the last GenerateEx call
   uint64_t total_reused_tokens = 0;
   uint64_t allocated_bytes = 0;
+  uint32_t used_cells = 0;  // by all sequences together
+  uint32_t reserved = 0;
 };
 
 struct GenerationStats {

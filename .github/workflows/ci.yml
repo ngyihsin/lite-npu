@@ -333,6 +333,13 @@ jobs:
             --prompt "The capital of France is" \
             --tokens 8
 
+          # Several texts in one batch: exactly the same logits as one after another.
+          for model in stories15M-q4_0 SmolLM2-135M-Q4_K_M qwen2.5-0.5b-instruct-q4_k_m; do
+            ./build/test_real_gguf --model "$CACHE_DIR/$model.gguf" --batch --tokens 12 \
+              --prompt "Once upon a time" --prompt "The capital of France is" --prompt "Hello" \
+              --prompt "A list of colors: red, green, blue, yellow, orange,"
+          done
+
           # The same model in several files, with and without weights in the first one.
           SPLIT_DIR="${RUNNER_TEMP:-/tmp}/litenpu-split"
           mkdir -p "$SPLIT_DIR"

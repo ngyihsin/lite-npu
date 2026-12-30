@@ -245,6 +245,42 @@ inline xpcom::ComPtr<IInferenceContext> CreateContextEx(IModel* model,
   return ctx;
 }
 
+// Collects tokens of any sequences for IBatchEvalExt::EvalBatch.
+class Batch {
+ public:
+  // A position < 0 means behind the last token of the sequence. Give positions for all tokens of a batch or for none.
+  // Returns the index for GetBatchLogits.
+  uint32_t Add(int32_t token, int32_t seq = 0, bool logits = false, int32_t position = -1) {
+    tokens_.push_back(token);
+    seqs_.push_back(seq);
+    logits_.push_back(logits ? 1u : 0u);
+    positions_.push_back(position);
+    return static_cast<uint32_t>(tokens_.size() - 1u);
+  }
+  void Clear() {
+    tokens_.clear();
+    seqs_.clear();
+    logits_.clear();
+    positions_.clear();
+  }
+  size_t Size() const noexcept { return tokens_.size(); }
+
+  // Valid until the batch changes.
+  BatchDesc Get() const noexcept {
+    BatchDesc d{};
+    d.n_tokens = static_cast<uint32_t>(tokens_.size());
+    d.token_ids = tokens_.data();
+    d.seq_ids = seqs_.data();
+    d.logit_mask = logits_.data();
+    if (!positions_.empty() && positions_[0] >= 0) d.positions = positions_.data();
+    return d;
+  }
+
+ private:
+  std::vector<int32_t> tokens_, seqs_, positions_;
+  std::vector<uint8_t> logits_;
+};
+
 // Lays out a conversation as token IDs in the model's own chat format, or in the named one.
 inline xpcom::Result FormatChatToVector(IModel* model,
                                         const std::vector<ChatMessage>& messages,

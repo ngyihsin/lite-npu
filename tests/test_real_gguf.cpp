@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -89,6 +90,8 @@ void PrintUsage(const char* argv0) {
             << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
             << "       " << argv0
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
+            << "       " << argv0 << " --model <path.gguf> --batch --prompt <text> --prompt <text>... [--tokens <N>]"
+            << " [--threads <N>]\n"
             << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] [--sample-seed <N>]"
             << " < NUL-separated messages, tools, JSON Schema of the reply (JSON), and"
             << " auto or required for strict tool calls; the last three are optional\n"
@@ -281,6 +284,89 @@ int DumpLogits(const std::string& model_path, const std::string& out_path, size_
   return out ? 0 : 1;
 }
 
+// Continues all prompts greedily, first each in a context of its own and then all in one batch. The logits must be the
+// same, bit for bit.
+int CompareBatch(const std::string& model_path, std::vector<std::string> prompts, uint32_t n_new, uint32_t num_threads) {
+  using Clock = std::chrono::steady_clock;
+  auto rt = sdk::AcquireRuntime();
+  DeviceConfig cfg{};
+  cfg.hvx_threads = num_threads;
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cfg) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  ModelInfo mi{};
+  if (!model || xpcom::Failed(model->GetModelInfo(&mi))) {
+    std::cerr << "Failed to load " << model_path << "\n";
+    return 1;
+  }
+  const size_t n = prompts.size();
+  std::vector<std::vector<int32_t>> texts(n);
+  size_t total = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (xpcom::Failed(sdk::TokenizeToVector(model.Get(), prompts[i], mi.add_bos_token, texts[i])) || texts[i].empty()) {
+      std::cerr << "Tokenize failed\n";
+      return 1;
+    }
+    total += texts[i].size() + n_new;
+  }
+  std::vector<float> logits(mi.vocab_size);
+  const MutableFloatSlice out(logits.data(), logits.size());
+  const auto best = [&] {
+    return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+  };
+
+  // expected[i][k]: the logits before new token k of prompt i.
+  std::vector<std::vector<std::vector<float>>> expected(n);
+  auto start = Clock::now();
+  for (size_t i = 0; i < n; ++i) {
+    ContextExParams p{};
+    p.max_seq_len = static_cast<uint32_t>(texts[i].size()) + n_new;
+    auto ctx = sdk::CreateContextEx(model.Get(), p);
+    std::vector<int32_t> next = texts[i];
+    for (uint32_t k = 0; k < n_new; ++k) {
+      if (!ctx || xpcom::Failed(ctx->EvalTokens(Int32Slice(next.data(), next.size()))) ||
+          xpcom::Failed(ctx->GetLogits(out))) {
+        std::cerr << "Evaluation failed\n";
+        return 1;
+      }
+      expected[i].push_back(logits);
+      next.assign(1, best());
+    }
+  }
+  const double alone_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+
+  start = Clock::now();
+  ContextExParams p{};
+  p.max_seq_len = static_cast<uint32_t>(total);
+  p.max_sequences = static_cast<uint32_t>(n);
+  auto ctx = sdk::CreateContextEx(model.Get(), p);
+  auto eval = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+  sdk::Batch batch;
+  std::vector<uint32_t> last(n);
+  size_t different = 0;
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t t = 0; t < texts[i].size(); ++t) {
+      last[i] = batch.Add(texts[i][t], static_cast<int32_t>(i), t + 1u == texts[i].size());
+    }
+  }
+  for (uint32_t k = 0; k < n_new; ++k) {
+    BatchDesc desc = batch.Get();
+    if (!eval || xpcom::Failed(eval->EvalBatch(&desc))) {
+      std::cerr << "Evaluation of the batch failed\n";
+      return 1;
+    }
+    batch.Clear();
+    for (size_t i = 0; i < n; ++i) {
+      if (xpcom::Failed(eval->GetBatchLogits(last[i], out))) return 1;
+      if (std::memcmp(logits.data(), expected[i][k].data(), logits.size() * sizeof(float)) != 0) ++different;
+      last[i] = batch.Add(best(), static_cast<int32_t>(i), true);
+    }
+  }
+  const double batch_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  std::cout << n << " prompts, " << n * n_new << " new tokens: " << alone_ms << " ms one after another, " << batch_ms
+            << " ms as a batch; logits differ for " << different << " tokens\n";
+  return different == 0u ? 0 : 1;
+}
+
 std::vector<std::string> ReadNulSeparatedStdin() {
   std::ostringstream oss;
   oss << std::cin.rdbuf();
@@ -320,6 +406,7 @@ int main(int argc, char** argv) {
   bool tokenize_only = false;
   bool prompts_stdin = false;
   bool emit_json = false;
+  bool batch = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -353,6 +440,8 @@ int main(int argc, char** argv) {
       tokenize_only = true;
     } else if (arg == "--prompts-stdin") {
       prompts_stdin = true;
+    } else if (arg == "--batch") {
+      batch = true;
     } else if (arg == "--json") {
       emit_json = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -388,6 +477,11 @@ int main(int argc, char** argv) {
 
   if (!logits_out.empty()) {
     const int rc = DumpLogits(model_path, logits_out, n_last, num_threads, kv_type);
+    return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
+  }
+
+  if (batch) {
+    const int rc = CompareBatch(model_path, prompts, max_tokens, num_threads);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
 

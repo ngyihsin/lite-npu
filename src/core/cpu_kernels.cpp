@@ -544,6 +544,7 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
 HtpStatus ExecRoPE(const KernelTensorView& x,
                    const KernelTensorView* freq_factors,
                    int32_t start_pos,
+                   const KernelTensorView* positions,  // one per token, instead of start_pos
                    float freq_base,
                    float freq_scale,
                    uint32_t n_dims_raw,
@@ -556,6 +557,10 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   const uint32_t head_dim = x.ne[0];
   const uint32_t n_heads = x.ne[1];
   const uint32_t n_tok = x.ne[2];
+  if (positions != nullptr &&
+      (positions->data == nullptr || positions->dtype != DataType::I32 || positions->ne[0] != n_tok)) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
   const bool is_neox = (mode != 0u) || ((n_dims_raw & kRopeFlagNeox) != 0u);
   uint32_t n_dims = n_dims_raw & ~kRopeFlagNeox;
   if (n_dims == 0 || n_dims > head_dim) {
@@ -611,7 +616,9 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
   }
 
   for (uint32_t t = 0; t < n_tok; ++t) {
-    const float pos = static_cast<float>(start_pos + static_cast<int32_t>(t)) * freq_scale;
+    const int32_t position =
+        positions != nullptr ? static_cast<const int32_t*>(positions->data)[t] : start_pos + static_cast<int32_t>(t);
+    const float pos = static_cast<float>(position) * freq_scale;
     for (uint32_t i = 0; i < half; ++i) {
       const float theta = pos * freqs[i];
       cos_tab[i] = std::cos(theta);
@@ -688,48 +695,47 @@ HtpStatus ExecSoftmax(const KernelTensorView& x, const KernelTensorView& out) {
   return HTP_STATUS_OK;
 }
 
-HtpStatus ExecFlashAttention(const KernelTensorView& q,
-                             const KernelTensorView& k_cache,
-                             const KernelTensorView& v_cache,
-                             int32_t start_pos,
-                             int32_t kv_len,
-                             float scale,
-                             uint32_t causal,
-                             int32_t window,  // positions seen, counting the query's own; 0 = all
-                             const KernelTensorView& out,
-                             ThreadPool* pool) {
-  if (q.data == nullptr || k_cache.data == nullptr || v_cache.data == nullptr ||
-      out.data == nullptr || q.dtype != DataType::F32 || out.dtype != DataType::F32 || window < 0) {
-    return HTP_STATUS_INVAL_PARAMS;
+// Checks the tensors of an attention operation. False if they do not fit together.
+bool AttentionFits(const KernelTensorView& q,
+                   const KernelTensorView& k_cache,
+                   const KernelTensorView& v_cache,
+                   const KernelTensorView& out) {
+  if (q.data == nullptr || k_cache.data == nullptr || v_cache.data == nullptr || out.data == nullptr ||
+      q.dtype != DataType::F32 || out.dtype != DataType::F32) {
+    return false;
   }
   const uint32_t head_dim = q.ne[0];
   const uint32_t n_heads = q.ne[1];
-  const uint32_t n_tok = q.ne[2];
   const uint32_t n_kv_heads = k_cache.ne[1];
-  if (head_dim == 0 || n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0 ||
-      k_cache.ne[0] != head_dim || v_cache.ne[0] != head_dim ||
-      v_cache.ne[1] != n_kv_heads || DataTypeBlockBytes(k_cache.dtype) == 0u ||
-      DataTypeBlockBytes(v_cache.dtype) == 0u || head_dim % DataTypeBlockSize(k_cache.dtype) != 0u ||
-      head_dim % DataTypeBlockSize(v_cache.dtype) != 0u || k_cache.dtype == DataType::I32 ||
-      v_cache.dtype == DataType::I32) {
-    return HTP_STATUS_INVAL_PARAMS;
-  }
-  if (kv_len <= 0) {
-    kv_len = static_cast<int32_t>(k_cache.ne[2]);
-  }
-  if (static_cast<uint32_t>(kv_len) > k_cache.ne[2] ||
-      static_cast<uint32_t>(kv_len) > v_cache.ne[2]) {
-    return HTP_STATUS_INVAL_PARAMS;
-  }
+  return head_dim != 0 && n_heads != 0 && n_kv_heads != 0 && (n_heads % n_kv_heads) == 0 &&
+         k_cache.ne[0] == head_dim && v_cache.ne[0] == head_dim && v_cache.ne[1] == n_kv_heads &&
+         DataTypeBlockBytes(k_cache.dtype) != 0u && DataTypeBlockBytes(v_cache.dtype) != 0u &&
+         head_dim % DataTypeBlockSize(k_cache.dtype) == 0u && head_dim % DataTypeBlockSize(v_cache.dtype) == 0u &&
+         k_cache.dtype != DataType::I32 && v_cache.dtype != DataType::I32;
+}
+
+// Attention for all tokens and heads. for_each_range(token, visit) calls visit(begin, end) for the cache rows that the
+// token sees, in the order in which they are added up. seen is about how many these are.
+template <typename ForEachRange>
+void Attend(const KernelTensorView& q,
+            const KernelTensorView& k_cache,
+            const KernelTensorView& v_cache,
+            float scale,
+            double seen,
+            const KernelTensorView& out,
+            ThreadPool* pool,
+            ForEachRange&& for_each_range) {
+  const uint32_t head_dim = q.ne[0];
+  const uint32_t n_heads = q.ne[1];
+  const uint32_t n_tok = q.ne[2];
   if (scale <= 0.0f) {
     scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   }
-
-  const uint32_t gqa_group = n_heads / n_kv_heads;
+  const uint32_t gqa_group = n_heads / k_cache.ne[1];
   const size_t total_jobs = static_cast<size_t>(n_tok) * n_heads;
-  // Each job visits up to kv_len or window entries: one dot product, one scaled add and two exp() calls.
+  // Each visited row takes one dot product, one scaled add and two exp() calls.
   const double entry_ns = 15.0 + 3.0 * DotNsPerElem() * head_dim;
-  const size_t min_jobs = MinChunkItems(entry_ns * static_cast<double>(std::max(window > 0 ? std::min(kv_len, window) : kv_len, 1)));
+  const size_t min_jobs = MinChunkItems(entry_ns * std::max(seen, 1.0));
 
   ParallelFor(pool, total_jobs, min_jobs, [&](size_t job_begin, size_t job_end) {
     float acc_stack[256];
@@ -743,21 +749,12 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
     for (size_t job = job_begin; job < job_end; ++job) {
       const uint32_t m = static_cast<uint32_t>(job / n_heads);
       const uint32_t h = static_cast<uint32_t>(job % n_heads);
-      const int64_t q_pos = int64_t{start_pos} + m;  // 64 bits, so that no start_pos or window overflows
-      const int64_t max_t = (causal != 0) ? std::min<int64_t>(kv_len, q_pos + 1) : kv_len;
-      const int64_t min_t = (window > 0) ? std::max<int64_t>(0, q_pos - window + 1) : 0;
-
       const uint32_t kv_h = h / gqa_group;
       const auto* q_vec = reinterpret_cast<const float*>(
           BytePtr(q) + static_cast<size_t>(m) * q.nb[2] + static_cast<size_t>(h) * q.nb[1]);
       auto* out_vec = reinterpret_cast<float*>(
           MutBytePtr(out) + static_cast<size_t>(m) * out.nb[2] +
           static_cast<size_t>(h) * out.nb[1]);
-
-      if (max_t <= min_t) {
-        std::memset(out_vec, 0, head_dim * sizeof(float));
-        continue;
-      }
 
       // Online softmax accumulation (FlashAttention-style single pass).
       float row_max = -std::numeric_limits<float>::infinity();
@@ -766,29 +763,110 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
 
       const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
       const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
-      for (int64_t t = min_t; t < max_t; ++t) {
-        const uint8_t* k_vec = k_head_base + static_cast<size_t>(t) * k_cache.nb[2];
-        const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
-        const float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
-        const float new_max = std::max(row_max, score);
-        const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
-        const float p = std::exp(score - new_max);
-        row_sum = row_sum * alpha + p;
-        row_max = new_max;
-        if (v_cache.dtype == DataType::F32) {
-          const auto* v_f32 = reinterpret_cast<const float*>(v_vec);
-          for (uint32_t d = 0; d < head_dim; ++d) {
-            acc[d] = acc[d] * alpha + p * v_f32[d];
+      for_each_range(m, [&](int64_t begin, int64_t end) {
+        for (int64_t t = begin; t < end; ++t) {
+          const uint8_t* k_vec = k_head_base + static_cast<size_t>(t) * k_cache.nb[2];
+          const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
+          const float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
+          const float new_max = std::max(row_max, score);
+          const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
+          const float p = std::exp(score - new_max);
+          row_sum = row_sum * alpha + p;
+          row_max = new_max;
+          if (v_cache.dtype == DataType::F32) {
+            const auto* v_f32 = reinterpret_cast<const float*>(v_vec);
+            for (uint32_t d = 0; d < head_dim; ++d) {
+              acc[d] = acc[d] * alpha + p * v_f32[d];
+            }
+          } else {
+            VecScaleAdd(v_cache.dtype, v_vec, p, alpha, acc, head_dim);
           }
-        } else {
-          VecScaleAdd(v_cache.dtype, v_vec, p, alpha, acc, head_dim);
         }
-      }
+      });
 
       const float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
       for (uint32_t d = 0; d < head_dim; ++d) {
         out_vec[d] = acc[d] * inv_sum;
       }
+    }
+  });
+}
+
+HtpStatus ExecFlashAttention(const KernelTensorView& q,
+                             const KernelTensorView& k_cache,
+                             const KernelTensorView& v_cache,
+                             int32_t start_pos,
+                             int32_t kv_len,
+                             float scale,
+                             uint32_t causal,
+                             int32_t window,  // positions seen, counting the query's own; 0 = all
+                             const KernelTensorView& out,
+                             ThreadPool* pool) {
+  if (!AttentionFits(q, k_cache, v_cache, out) || window < 0) return HTP_STATUS_INVAL_PARAMS;
+  if (kv_len <= 0) {
+    kv_len = static_cast<int32_t>(k_cache.ne[2]);
+  }
+  if (static_cast<uint32_t>(kv_len) > k_cache.ne[2] ||
+      static_cast<uint32_t>(kv_len) > v_cache.ne[2]) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const double seen = window > 0 ? std::min(kv_len, window) : kv_len;
+  Attend(q, k_cache, v_cache, scale, seen, out, pool, [&](uint32_t m, auto&& visit) {
+    const int64_t q_pos = int64_t{start_pos} + m;  // 64 bits, so that no start_pos or window overflows
+    const int64_t end = (causal != 0) ? std::min<int64_t>(kv_len, q_pos + 1) : kv_len;
+    visit((window > 0) ? std::max<int64_t>(0, q_pos - window + 1) : 0, end);
+  });
+  return HTP_STATUS_OK;
+}
+
+// Like ExecFlashAttention, but the rows that a token sees can be anywhere in the cache. runs is a list of
+// {first cache row, count}, and rows has for each token {first run, rows to skip from there, rows to read after them}.
+HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
+                                 const KernelTensorView& k_cache,
+                                 const KernelTensorView& v_cache,
+                                 const KernelTensorView& runs,
+                                 const KernelTensorView& rows,
+                                 float scale,
+                                 const KernelTensorView& out,
+                                 ThreadPool* pool) {
+  const uint32_t n_tok = q.ne[2];
+  if (!AttentionFits(q, k_cache, v_cache, out) || runs.data == nullptr || rows.data == nullptr ||
+      runs.dtype != DataType::I32 || rows.dtype != DataType::I32 || runs.ne[0] != 2u || rows.ne[0] != 3u ||
+      runs.nb[1] != 2u * sizeof(int32_t) || rows.nb[1] != 3u * sizeof(int32_t) || rows.ne[1] != n_tok) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* run_list = static_cast<const int32_t*>(runs.data);
+  const auto* row_list = static_cast<const int32_t*>(rows.data);
+  const uint32_t n_runs = runs.ne[1];
+  const int64_t n_cells = std::min(k_cache.ne[2], v_cache.ne[2]);
+  // after[i] is how many rows the runs from i on have.
+  std::vector<int64_t> after(size_t{n_runs} + 1u);
+  for (uint32_t i = n_runs; i-- > 0u;) {
+    const int64_t first = run_list[2u * i];
+    const int64_t count = run_list[2u * i + 1u];
+    if (first < 0 || count < 0 || first + count > n_cells) return HTP_STATUS_INVAL_PARAMS;
+    after[i] = after[i + 1u] + count;
+  }
+  double seen = 0.0;
+  for (uint32_t m = 0; m < n_tok; ++m) {
+    const int32_t* row = row_list + 3u * m;
+    if (row[0] < 0 || static_cast<uint32_t>(row[0]) > n_runs || row[1] < 0 || row[2] < 0 ||
+        int64_t{row[1]} + row[2] > after[static_cast<size_t>(row[0])]) {
+      return HTP_STATUS_INVAL_PARAMS;
+    }
+    seen += row[2];
+  }
+  Attend(q, k_cache, v_cache, scale, seen / std::max(n_tok, 1u), out, pool, [&](uint32_t m, auto&& visit) {
+    const int32_t* row = row_list + 3u * m;
+    int64_t skip = row[1];
+    int64_t left = row[2];
+    for (const int32_t* run = run_list + 2 * row[0]; left > 0; run += 2) {
+      const int64_t count = std::min<int64_t>(run[1] - skip, left);
+      if (count > 0) {
+        visit(run[0] + skip, run[0] + skip + count);
+        left -= count;
+      }
+      skip = std::max<int64_t>(0, skip - run[1]);
     }
   });
   return HTP_STATUS_OK;
@@ -844,6 +922,7 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
         return ExecRoPE(srcs[0],
                         (n_srcs >= 2) ? &srcs[1] : nullptr,
                         op.params[0],
+                        nullptr,
                         UnpackFloatParam(op.params[1]),
                         UnpackFloatParam(op.params[2]),
                         static_cast<uint32_t>(op.params[3]),
@@ -864,6 +943,21 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                                   op.params[4],
                                   dsts[0],
                                   pool);
+      case HTP_OP_FLASH_ATTN_RUNS:
+        if (n_srcs < 5 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecFlashAttentionRuns(
+            srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], UnpackFloatParam(op.params[0]), dsts[0], pool);
+      case HTP_OP_ROPE_POS:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecRoPE(srcs[0],
+                        (n_srcs >= 3) ? &srcs[2] : nullptr,
+                        0,
+                        &srcs[1],
+                        UnpackFloatParam(op.params[1]),
+                        UnpackFloatParam(op.params[2]),
+                        static_cast<uint32_t>(op.params[3]),
+                        static_cast<uint32_t>(op.params[4]),
+                        dsts[0]);
       default:
         return HTP_STATUS_NO_SUPPORT;
     }
