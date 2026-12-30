@@ -5,6 +5,7 @@
 #include <limits>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/quant.hpp"
@@ -26,6 +27,18 @@ litenpu::DataType ParseQuantArg(const char* s) {
   if (std::strcmp(s, "q5_k") == 0) return litenpu::DataType::Q5_K;
   if (std::strcmp(s, "q6_k") == 0) return litenpu::DataType::Q6_K;
   return litenpu::DataType::Q4_0;
+}
+
+bool ParseKvType(const char* s, litenpu::DataType& out) {
+  using litenpu::DataType;
+  for (const auto& [name, type] : {std::pair{"f32", DataType::F32}, std::pair{"f16", DataType::F16},
+                                   std::pair{"q8_0", DataType::Q8_0}, std::pair{"q4_0", DataType::Q4_0}}) {
+    if (std::strcmp(s, name) == 0) {
+      out = type;
+      return true;
+    }
+  }
+  return false;
 }
 
 litenpu::HexagonPowerMode ParsePowerArg(const char* s) {
@@ -62,6 +75,8 @@ void PrintUsage(const char* argv0) {
       << "  --prompt <text>           Text to continue or, with --chat, a single message to answer\n"
       << "  --tokens <n>              Most tokens to generate (default 16, chat 512)\n"
       << "  --ctx-len <n>             Context length in tokens (default 256, chat 2048)\n"
+      << "  --kv-type <type>          KV cache type: f32 (default), f16, q8_0 or q4_0\n"
+      << "  --cache-type-k <type> --cache-type-v <type>   The same for keys or values only\n"
       << "  --temp <t> --top-k <n> --top-p <p> --min-p <p> --seed <n>\n"
       << "  --repeat-penalty <x> --repeat-last-n <n> --freq-penalty <x> --pres-penalty <x>\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
@@ -378,6 +393,8 @@ int main(int argc, char** argv) {
   uint32_t max_tokens = 0;  // 0 = default
   uint32_t ctx_len = 0;     // 0 = default
   uint32_t num_threads = 0;
+  DataType k_type = DataType::F32;
+  DataType v_type = DataType::F32;
   DataType quant = DataType::Q4_0;
   HexagonPowerMode power = HexagonPowerMode::Burst;
   ChatOptions options;
@@ -429,6 +446,13 @@ int main(int argc, char** argv) {
       u32(num_threads);
     } else if (arg == "--quant") {
       if (ok) quant = ParseQuantArg(value);
+    } else if (arg == "--kv-type") {
+      ok = ok && ParseKvType(value, k_type);
+      v_type = k_type;
+    } else if (arg == "--cache-type-k") {
+      ok = ok && ParseKvType(value, k_type);
+    } else if (arg == "--cache-type-v") {
+      ok = ok && ParseKvType(value, v_type);
     } else if (arg == "--power") {
       if (ok) power = ParsePowerArg(value);
     } else if (arg == "--system") {
@@ -566,12 +590,16 @@ int main(int argc, char** argv) {
               << ", FFN: " << mi.n_ff << ", Weights: " << DataTypeName(mi.dominant_weight_type)
               << "\n";
 
-    ContextParams cparams{};
+    ContextExParams cparams{};
     cparams.max_seq_len = ctx_len;
-    cparams.enable_profiling = true;
+    cparams.k_cache_type = k_type;
+    cparams.v_cache_type = v_type;
 
-    xpcom::ComPtr<IInferenceContext> ctx;
-    hr = model->CreateContext(cparams, ctx.Put());
+    auto ctx = sdk::CreateContextEx(model.Get(), cparams, &hr);
+    if (hr == xpcom::Result::ErrInvalidArg) {
+      std::cerr << "This model's head size does not fit the KV cache type. Use --kv-type f16 or f32.\n";
+      return 1;
+    }
     if (xpcom::Failed(hr) || !ctx) {
       std::cerr << "Failed to create context: " << xpcom::ResultToString(hr) << "\n";
       return 1;

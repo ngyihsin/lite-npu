@@ -408,6 +408,19 @@ struct GenerationParams {
   SamplingParams sampling{};
 };
 
+// Parameters of IModelContextExt::CreateContextEx. Passed by pointer like GenerationExParams, so fields can be
+// added at the end.
+struct ContextExParams {
+  uint32_t struct_size = sizeof(ContextExParams);
+  uint32_t max_seq_len = 256;
+  uint32_t max_batch_tokens = 32;
+  uint32_t enable_profiling = 1;
+  // Types of the cached keys and values: F32, F16, Q8_0 or Q4_0. The quantized types need a head size that is
+  // a multiple of 32.
+  DataType k_cache_type = DataType::F32;
+  DataType v_cache_type = DataType::F32;
+};
+
 enum class ChatRole : int32_t {
   System = 0,
   User = 1,
@@ -699,6 +712,8 @@ static_assert(std::is_standard_layout_v<ContextParams>);
 static_assert(std::is_standard_layout_v<SamplingParams>);
 static_assert(std::is_standard_layout_v<GenerationParams>);
 static_assert(std::is_standard_layout_v<GenerationStats>);
+static_assert(std::is_standard_layout_v<ContextExParams>);
+static_assert(std::is_trivially_copyable_v<ContextExParams>);
 static_assert(std::is_standard_layout_v<ChatMessage>);
 static_assert(std::is_trivially_copyable_v<ChatMessage>);
 static_assert(std::is_trivially_copyable_v<ChatMessageSlice>);

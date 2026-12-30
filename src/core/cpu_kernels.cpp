@@ -249,6 +249,24 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
     return HTP_STATUS_INVAL_PARAMS;
   }
 
+  const DataType from = src_rows.dtype;
+  const DataType to = dst_cache.dtype;
+  if (from != to && ((from != DataType::F32 && to != DataType::F32) || from == DataType::I32 || to == DataType::I32)) {
+    return HTP_STATUS_NO_SUPPORT;
+  }
+  if (k % DataTypeBlockSize(to) != 0u || k % DataTypeBlockSize(from) != 0u) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto store_row = [&](const uint8_t* s, uint8_t* d) {
+    if (from == to) {
+      std::memcpy(d, s, dst_cache.nb[1]);
+    } else if (from == DataType::F32) {
+      (void)QuantizeRowFromF32(to, reinterpret_cast<const float*>(s), d, k);
+    } else {
+      DequantizeRowToF32(from, s, reinterpret_cast<float*>(d), k);
+    }
+  };
+
   // Decide whether start_row indexes axis 2 (KV cache [head_dim, n_kv_heads, max_seq_len, 1])
   // or axis 1 (2D table [K, max_rows, 1, 1]).
   const bool index_axis2 =
@@ -267,15 +285,7 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
         uint8_t* d = MutBytePtr(dst_cache) +
                      static_cast<size_t>(static_cast<uint32_t>(start_row) + t) * dst_cache.nb[2] +
                      static_cast<size_t>(h) * dst_cache.nb[1];
-        if (dst_cache.dtype == src_rows.dtype) {
-          std::memcpy(d, s, dst_cache.nb[1]);
-        } else if (src_rows.dtype == DataType::F32 && dst_cache.dtype == DataType::F16) {
-          QuantizeF32ToF16(reinterpret_cast<const float*>(s), reinterpret_cast<uint16_t*>(d), k);
-        } else if (src_rows.dtype == DataType::F16 && dst_cache.dtype == DataType::F32) {
-          DequantizeRowToF32(DataType::F16, s, reinterpret_cast<float*>(d), k);
-        } else {
-          return HTP_STATUS_NO_SUPPORT;
-        }
+        store_row(s, d);
       }
     }
     return HTP_STATUS_OK;
@@ -289,15 +299,7 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
     const uint8_t* s = BytePtr(src_rows) + static_cast<size_t>(r) * src_rows.nb[1];
     uint8_t* d = MutBytePtr(dst_cache) +
                  static_cast<size_t>(static_cast<uint32_t>(start_row) + r) * dst_cache.nb[1];
-    if (dst_cache.dtype == src_rows.dtype) {
-      std::memcpy(d, s, dst_cache.nb[1]);
-    } else if (src_rows.dtype == DataType::F32 && dst_cache.dtype == DataType::F16) {
-      QuantizeF32ToF16(reinterpret_cast<const float*>(s), reinterpret_cast<uint16_t*>(d), k);
-    } else if (src_rows.dtype == DataType::F16 && dst_cache.dtype == DataType::F32) {
-      DequantizeRowToF32(DataType::F16, s, reinterpret_cast<float*>(d), k);
-    } else {
-      return HTP_STATUS_NO_SUPPORT;
-    }
+    store_row(s, d);
   }
   return HTP_STATUS_OK;
 }
@@ -665,7 +667,9 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
   const uint32_t n_kv_heads = k_cache.ne[1];
   if (head_dim == 0 || n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0 ||
       k_cache.ne[0] != head_dim || v_cache.ne[0] != head_dim ||
-      v_cache.ne[1] != n_kv_heads) {
+      v_cache.ne[1] != n_kv_heads || head_dim % DataTypeBlockSize(k_cache.dtype) != 0u ||
+      head_dim % DataTypeBlockSize(v_cache.dtype) != 0u || k_cache.dtype == DataType::I32 ||
+      v_cache.dtype == DataType::I32) {
     return HTP_STATUS_INVAL_PARAMS;
   }
   if (kv_len <= 0) {
@@ -680,11 +684,9 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
   }
 
   const uint32_t gqa_group = n_heads / n_kv_heads;
-  const bool fast_f32_kv =
-      (k_cache.dtype == DataType::F32 && v_cache.dtype == DataType::F32);
   const size_t total_jobs = static_cast<size_t>(n_tok) * n_heads;
   // Each job visits up to kv_len entries: one dot product, one scaled add and two exp() calls.
-  const double entry_ns = 15.0 + (fast_f32_kv ? 3.0 * DotNsPerElem() : 10.0) * head_dim;
+  const double entry_ns = 15.0 + 3.0 * DotNsPerElem() * head_dim;
   const size_t min_jobs = MinChunkItems(entry_ns * static_cast<double>(std::max<int32_t>(kv_len, 1)));
 
   ParallelFor(pool, total_jobs, min_jobs, [&](size_t job_begin, size_t job_end) {
@@ -719,41 +721,24 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
       float row_sum = 0.0f;
       std::memset(acc, 0, head_dim * sizeof(float));
 
-      if (fast_f32_kv) {
-        const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
-        const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
-        for (int32_t t = 0; t < max_t; ++t) {
-          const auto* k_vec = reinterpret_cast<const float*>(
-              k_head_base + static_cast<size_t>(t) * k_cache.nb[2]);
-          const auto* v_vec = reinterpret_cast<const float*>(
-              v_head_base + static_cast<size_t>(t) * v_cache.nb[2]);
-          const float score = VecDotToF32(DataType::F32, k_vec, q_vec, head_dim) * scale;
-          const float new_max = std::max(row_max, score);
-          const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
-          const float p = std::exp(score - new_max);
-          row_sum = row_sum * alpha + p;
-          row_max = new_max;
+      const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
+      const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
+      for (int32_t t = 0; t < max_t; ++t) {
+        const uint8_t* k_vec = k_head_base + static_cast<size_t>(t) * k_cache.nb[2];
+        const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
+        const float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
+        const float new_max = std::max(row_max, score);
+        const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
+        const float p = std::exp(score - new_max);
+        row_sum = row_sum * alpha + p;
+        row_max = new_max;
+        if (v_cache.dtype == DataType::F32) {
+          const auto* v_f32 = reinterpret_cast<const float*>(v_vec);
           for (uint32_t d = 0; d < head_dim; ++d) {
-            acc[d] = acc[d] * alpha + p * v_vec[d];
+            acc[d] = acc[d] * alpha + p * v_f32[d];
           }
-        }
-      } else {
-        for (int32_t t = 0; t < max_t; ++t) {
-          double dot = 0.0;
-          for (uint32_t d = 0; d < head_dim; ++d) {
-            dot += static_cast<double>(q_vec[d]) *
-                   static_cast<double>(ReadElemF32(k_cache, d, kv_h, static_cast<uint32_t>(t), 0));
-          }
-          const float score = static_cast<float>(dot) * scale;
-          const float new_max = std::max(row_max, score);
-          const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
-          const float p = std::exp(score - new_max);
-          row_sum = row_sum * alpha + p;
-          row_max = new_max;
-          for (uint32_t d = 0; d < head_dim; ++d) {
-            const float v_val = ReadElemF32(v_cache, d, kv_h, static_cast<uint32_t>(t), 0);
-            acc[d] = acc[d] * alpha + p * v_val;
-          }
+        } else {
+          VecScaleAdd(v_cache.dtype, v_vec, p, alpha, acc, head_dim);
         }
       }
 

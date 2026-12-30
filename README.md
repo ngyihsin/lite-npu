@@ -146,7 +146,20 @@ litenpu::sdk::GenerateExWithCallback(
 - **Control tokens:** text such as `<|im_end|>` inside a message stays ordinary text, so it cannot pose as another role.
 - **Templates:** the model's Jinja template is not run. Its format is recognized, and unknown ones fail with `ErrNotFound`; pass a format name to choose one yourself. Tool calls are not supported.
 
-These use the `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+### Smaller KV caches
+
+The KV cache holds keys and values as `F32` by default. `--kv-type`, or `ContextExParams` with `sdk::CreateContextEx`, picks a smaller type:
+
+| Type | Size | Mean log-probability error, Qwen3-0.6B Q4_K_M |
+| :--- | ---: | ---: |
+| `f32` | 100% | 0.085 |
+| `f16` | 50% | 0.066 |
+| `q8_0` | 27% | 0.093 |
+| `q4_0` | 14% | much higher (see below) |
+
+The error is measured against the same model with `F32` weights, so it includes the weights' own rounding; differences of about 0.02 are noise. `q4_0` clearly costs accuracy: 0.34 instead of 0.07 on SmolLM2-135M. `q8_0` and `q4_0` need a head size that is a multiple of 32. `--cache-type-k` and `--cache-type-v` set keys and values separately.
+
+These use the `IModelContextExt`, `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

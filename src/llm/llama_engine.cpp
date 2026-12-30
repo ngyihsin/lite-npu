@@ -114,7 +114,7 @@ xpcom::Result MakeReshapedView(INpuDevice* device,
 
 class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt> {
  public:
-  LlamaContextImpl(std::shared_ptr<LoadedModelData> model, ContextParams params)
+  LlamaContextImpl(std::shared_ptr<LoadedModelData> model, const ContextExParams& params)
       : model_(std::move(model)), params_(params) {}
 
   xpcom::Result InitKvCache() {
@@ -124,14 +124,18 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
     kv_cache_.resize(model_->info.n_layers);
     for (uint32_t l = 0; l < model_->info.n_layers; ++l) {
-      TensorDesc kd = TensorDesc::Make3D(DataType::F32, head_dim, n_kv, max_seq);
+      const TensorDesc kd = TensorDesc::Make3D(params_.k_cache_type, head_dim, n_kv, max_seq);
+      const TensorDesc vd = TensorDesc::Make3D(params_.v_cache_type, head_dim, n_kv, max_seq);
       xpcom::ComPtr<IDeviceBuffer> kb, vb;
       XPCOM_TRY(model_->device->AllocateBuffer(
           static_cast<size_t>(kd.ByteSize()), kBufferZeroCopyRpcMem, kb.Put()));
       XPCOM_TRY(model_->device->AllocateBuffer(
-          static_cast<size_t>(kd.ByteSize()), kBufferZeroCopyRpcMem, vb.Put()));
+          static_cast<size_t>(vd.ByteSize()), kBufferZeroCopyRpcMem, vb.Put()));
       XPCOM_TRY(model_->device->CreateTensor(kd, kb.Get(), kv_cache_[l].k.Put()));
-      XPCOM_TRY(model_->device->CreateTensor(kd, vb.Get(), kv_cache_[l].v.Put()));
+      XPCOM_TRY(model_->device->CreateTensor(vd, vb.Get(), kv_cache_[l].v.Put()));
+    }
+    if (RotatesCache(params_.k_cache_type) || RotatesCache(params_.v_cache_type)) {
+      XPCOM_TRY(CreateCacheRotation());
     }
     logits_.assign(model_->info.vocab_size, 0.0f);
     cur_pos_ = 0;
@@ -142,11 +146,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   XPCOM_METHOD_IMPL(xpcom::Result) ResetKvCache() override {
     for (auto& kv : kv_cache_) {
-      TensorDesc d{};
-      XPCOM_TRY(kv.k->GetDesc(&d));
-      std::vector<uint8_t> zeros(static_cast<size_t>(d.ByteSize()), 0);
-      XPCOM_TRY(kv.k->WriteData(xpcom::ByteSlice(zeros.data(), zeros.size())));
-      XPCOM_TRY(kv.v->WriteData(xpcom::ByteSlice(zeros.data(), zeros.size())));
+      for (ITensor* t : {kv.k.Get(), kv.v.Get()}) {
+        TensorDesc d{};
+        XPCOM_TRY(t->GetDesc(&d));
+        const std::vector<uint8_t> zeros(static_cast<size_t>(d.ByteSize()), 0);
+        XPCOM_TRY(t->WriteData(xpcom::ByteSlice(zeros.data(), zeros.size())));
+      }
     }
     cur_pos_ = 0;
     kv_tokens_.clear();
@@ -278,6 +283,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         XPCOM_TRY(graph->RoPE(k_3d.Get(), rope, k_rope.Put()));
       }
 
+      if (RotatesCache(params_.k_cache_type)) {
+        XPCOM_TRY(Rotate(graph.Get(), q_rope));
+        XPCOM_TRY(Rotate(graph.Get(), k_rope));
+      }
+      if (RotatesCache(params_.v_cache_type)) XPCOM_TRY(Rotate(graph.Get(), v_3d));
+
       // Append K and V into persistent KV cache buffers before attention reads them.
       XPCOM_TRY(graph->SetRows(kv_cache_[l].k.Get(), k_rope.Get(), start_pos));
       XPCOM_TRY(graph->SetRows(kv_cache_[l].v.Get(), v_3d.Get(), start_pos));
@@ -292,6 +303,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       xpcom::ComPtr<ITensor> attn_3d, attn_2d, attn_proj, h_after_attn;
       XPCOM_TRY(graph->FlashAttention(
           q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa, attn_3d.Put()));
+      if (RotatesCache(params_.v_cache_type)) XPCOM_TRY(Rotate(graph.Get(), attn_3d));
       XPCOM_TRY(MakeReshapedView(
           dev, attn_3d.Get(), TensorDesc::Make2D(DataType::F32, q_dim, n_tok), attn_2d));
       XPCOM_TRY(graph->MulMat(lw.wo.Get(), attn_2d.Get(), attn_proj.Put()));
@@ -477,6 +489,47 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
  private:
+  // One outlier in a block makes all its other values round coarsely, and keys do have outliers. So before a
+  // cache is quantized, its rows are multiplied by a Hadamard matrix, which spreads every value over the whole
+  // row. The matrix is orthogonal, so rotating the queries as well leaves every attention score unchanged, and
+  // it is its own inverse, so rotating the attention output undoes the rotation of the values.
+  static bool RotatesCache(DataType type) noexcept { return DataTypeBlockSize(type) > 1u; }
+
+  xpcom::Result CreateCacheRotation() {
+    const uint32_t n = model_->head_dim & (~model_->head_dim + 1u);  // largest power of two that divides it
+    std::vector<float> h(static_cast<size_t>(n) * n);
+    const float unit = 1.0f / std::sqrt(static_cast<float>(n));
+    for (uint32_t r = 0; r < n; ++r) {
+      for (uint32_t c = 0; c < n; ++c) {
+        uint32_t parity = r & c;
+        for (uint32_t shift = 16; shift > 0; shift /= 2u) parity ^= parity >> shift;
+        h[static_cast<size_t>(r) * n + c] = (parity & 1u) != 0u ? -unit : unit;
+      }
+    }
+    const TensorDesc d = TensorDesc::Make2D(DataType::F32, n, n);
+    xpcom::ComPtr<IDeviceBuffer> buffer;
+    XPCOM_TRY(model_->device->AllocateBuffer(static_cast<size_t>(d.ByteSize()), kBufferZeroCopyRpcMem, buffer.Put()));
+    XPCOM_TRY(model_->device->CreateTensor(d, buffer.Get(), cache_rotation_.Put()));
+    return cache_rotation_->WriteData(
+        xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(h.data()), h.size() * sizeof(float)));
+  }
+
+  // Replaces a [head_dim, heads, tokens] tensor by its rotated version.
+  xpcom::Result Rotate(IComputeGraph* graph, xpcom::ComPtr<ITensor>& tensor) {
+    INpuDevice* dev = model_->device.Get();
+    TensorDesc full{}, rot{};
+    XPCOM_TRY(tensor->GetDesc(&full));
+    XPCOM_TRY(cache_rotation_->GetDesc(&rot));
+    xpcom::ComPtr<ITensor> rows, rotated, result;
+    XPCOM_TRY(MakeReshapedView(
+        dev, tensor.Get(), TensorDesc::Make2D(DataType::F32, rot.ne[0], full.ElementCount() / rot.ne[0]), rows));
+    XPCOM_TRY(graph->MulMat(cache_rotation_.Get(), rows.Get(), rotated.Put()));
+    XPCOM_TRY(MakeReshapedView(
+        dev, rotated.Get(), TensorDesc::Make3D(DataType::F32, full.ne[0], full.ne[1], full.ne[2]), result));
+    tensor = std::move(result);
+    return xpcom::Result::Ok;
+  }
+
   // Evaluates new_tokens after the current position, then generates.
   template <typename Sample>
   xpcom::Result RunGeneration(Int32Slice new_tokens,
@@ -549,9 +602,10 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   };
 
   std::shared_ptr<LoadedModelData> model_;
-  ContextParams params_{};
+  ContextExParams params_;
   std::vector<LayerKv> kv_cache_;
   std::vector<float> logits_;
+  xpcom::ComPtr<ITensor> cache_rotation_;
   uint32_t cur_pos_ = 0;
   std::vector<int32_t> kv_tokens_;  // the cur_pos_ tokens whose keys and values are in the cache
   uint32_t reused_tokens_ = 0;
@@ -563,7 +617,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   bool rng_seeded_ = false;
 };
 
-class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt> {
+class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IModelContextExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -618,9 +672,27 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateContext(ContextParams params,
                                                  IInferenceContext** out_context) override {
+    ContextExParams ex{};
+    ex.max_seq_len = params.max_seq_len;
+    ex.max_batch_tokens = params.max_batch_tokens;
+    ex.enable_profiling = params.enable_profiling ? 1u : 0u;
+    return CreateContextEx(&ex, out_context);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateContextEx(ContextExParams* params,
+                                                   IInferenceContext** out_context) override {
+    XPCOM_ENSURE_ARG_POINTER(params);
     XPCOM_ENSURE_ARG_POINTER(out_context);
     *out_context = nullptr;
-    auto ctx = xpcom::MakeCom<LlamaContextImpl>(data_, params);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    ContextExParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    for (DataType type : {p.k_cache_type, p.v_cache_type}) {
+      const bool supported = type == DataType::F32 || type == DataType::F16 || type == DataType::Q8_0 ||
+                             type == DataType::Q4_0;
+      if (!supported || data_->head_dim % DataTypeBlockSize(type) != 0u) return xpcom::Result::ErrInvalidArg;
+    }
+    auto ctx = xpcom::MakeCom<LlamaContextImpl>(data_, p);
     XPCOM_TRY(ctx->InitKvCache());
     return ctx->QueryInterface(xpcom::InterfaceId<IInferenceContext>(),
                                reinterpret_cast<void**>(out_context));

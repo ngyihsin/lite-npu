@@ -108,6 +108,14 @@ float VecDotToF32Scalar(DataType weight_type,
                         const float* act_row,
                         size_t k_elems) noexcept;
 
+// acc[i] = acc[i] * keep + row[i] * weight, for a row of any type in DequantizeRowToF32. Attention uses it to
+// add up cached values without expanding them first.
+void VecScaleAdd(DataType row_type, const void* row, float weight, float keep, float* acc, size_t n_elems) noexcept;
+void VecScaleAddScalar(DataType row_type, const void* row, float weight, float keep, float* acc,
+                       size_t n_elems) noexcept;
+void VecScaleAddAvx2(DataType row_type, const void* row, float weight, float keep, float* acc,
+                     size_t n_elems) noexcept;
+
 // Runtime-dispatched x86_64 AVX2+FMA+F16C implementation (compiled in quant_simd_avx2.cpp).
 float VecDotToF32Avx2(DataType weight_type,
                       const void* weight_row,

@@ -87,7 +87,7 @@ void PrintUsage(const char* argv0) {
             << " --model <path.gguf> [--prompt <text>] [--tokens <N>] [--ctx-len <N>]"
             << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
             << "       " << argv0
-            << " --model <path.gguf> --logits-out <file> --last <N> [--threads <N>] < token_ids\n"
+            << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n";
 }
 
@@ -119,7 +119,16 @@ int PrintChatTokens(const std::string& model_path) {
 }
 
 // Evaluates the token IDs on stdin and writes the raw F32 logits after each of the last n_last tokens.
-int DumpLogits(const std::string& model_path, const std::string& out_path, size_t n_last, uint32_t num_threads) {
+int DumpLogits(const std::string& model_path, const std::string& out_path, size_t n_last, uint32_t num_threads,
+               const std::string& kv_type) {
+  DataType cache_type = DataType::F32;
+  for (DataType t : {DataType::F16, DataType::Q8_0, DataType::Q4_0}) {
+    if (kv_type == DataTypeName(t)) cache_type = t;
+  }
+  if (kv_type != DataTypeName(cache_type)) {
+    std::cerr << "Unknown KV cache type " << kv_type << "\n";
+    return 2;
+  }
   std::vector<int32_t> ids;
   for (int32_t id = 0; std::cin >> id;) ids.push_back(id);
   if (n_last == 0 || n_last > ids.size()) {
@@ -137,11 +146,13 @@ int DumpLogits(const std::string& model_path, const std::string& out_path, size_
   auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cfg) : nullptr;
   auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
   ModelInfo mi{};
-  ContextParams cparams{};
+  ContextExParams cparams{};
   cparams.max_seq_len = static_cast<uint32_t>(ids.size());
-  xpcom::ComPtr<IInferenceContext> ctx;
-  if (!model || xpcom::Failed(model->GetModelInfo(&mi)) || xpcom::Failed(model->CreateContext(cparams, ctx.Put()))) {
-    std::cerr << "Failed to load " << model_path << "\n";
+  cparams.k_cache_type = cache_type;
+  cparams.v_cache_type = cache_type;
+  auto ctx = sdk::CreateContextEx(model.Get(), cparams);
+  if (!ctx || xpcom::Failed(model->GetModelInfo(&mi))) {
+    std::cerr << "Failed to load " << model_path << " with KV cache type " << kv_type << "\n";
     return 1;
   }
   std::vector<float> logits(mi.vocab_size);
@@ -186,6 +197,7 @@ std::vector<std::string> ReadNulSeparatedStdin() {
 int main(int argc, char** argv) {
   std::string model_path;
   std::string logits_out;
+  std::string kv_type = "F32";
   bool format_chat = false;
   size_t n_last = 0;
   std::vector<std::string> prompts;
@@ -211,6 +223,8 @@ int main(int argc, char** argv) {
       num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--logits-out" && i + 1 < argc) {
       logits_out = argv[++i];
+    } else if (arg == "--kv-type" && i + 1 < argc) {
+      kv_type = argv[++i];
     } else if (arg == "--format-chat") {
       format_chat = true;
     } else if (arg == "--last" && i + 1 < argc) {
@@ -253,7 +267,7 @@ int main(int argc, char** argv) {
   }
 
   if (!logits_out.empty()) {
-    const int rc = DumpLogits(model_path, logits_out, n_last, num_threads);
+    const int rc = DumpLogits(model_path, logits_out, n_last, num_threads, kv_type);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
 

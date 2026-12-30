@@ -466,6 +466,49 @@ float VecDotToF32Avx2(DataType weight_type,
   return 0.0f;
 }
 
+void VecScaleAddAvx2(DataType row_type, const void* row, float weight, float keep, float* acc,
+                     size_t n_elems) noexcept {
+  const __m256 vk = _mm256_set1_ps(keep);
+  const auto add8 = [&](__m256 values, __m256 w, float* a) {
+    _mm256_storeu_ps(a, _mm256_fmadd_ps(values, w, _mm256_mul_ps(_mm256_loadu_ps(a), vk)));
+  };
+  const auto add_s8x16 = [&](__m128i q, __m256 w, float* a) {
+    add8(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), w, a);
+    add8(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8))), w, a + 8);
+  };
+
+  size_t done = 0;
+  const uint8_t* rest = static_cast<const uint8_t*>(row);
+  if (row_type == DataType::F16) {
+    const auto* v = static_cast<const uint16_t*>(row);
+    const __m256 w = _mm256_set1_ps(weight);
+    for (; done + 8u <= n_elems; done += 8u) {
+      add8(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v + done))), w, acc + done);
+    }
+    rest += done * sizeof(uint16_t);
+  } else if (row_type == DataType::Q8_0) {
+    const auto* blocks = static_cast<const BlockQ8_0*>(row);
+    for (; done + kQuantBlockSize <= n_elems; done += kQuantBlockSize, ++blocks) {
+      const __m256 w = _mm256_set1_ps(weight * Fp16ToFp32Fast(blocks->d));
+      add_s8x16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks->qs)), w, acc + done);
+      add_s8x16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks->qs + 16)), w, acc + done + 16);
+    }
+    rest = reinterpret_cast<const uint8_t*>(blocks);
+  } else if (row_type == DataType::Q4_0) {
+    const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m128i bias = _mm_set1_epi8(8);
+    const auto* blocks = static_cast<const BlockQ4_0*>(row);
+    for (; done + kQuantBlockSize <= n_elems; done += kQuantBlockSize, ++blocks) {
+      const __m256 w = _mm256_set1_ps(weight * Fp16ToFp32Fast(blocks->d));
+      const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blocks->qs));
+      add_s8x16(_mm_sub_epi8(_mm_and_si128(raw, mask), bias), w, acc + done);
+      add_s8x16(_mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask), bias), w, acc + done + 16);
+    }
+    rest = reinterpret_cast<const uint8_t*>(blocks);
+  }
+  if (done < n_elems) VecScaleAddScalar(row_type, rest, weight, keep, acc + done, n_elems - done);
+}
+
 void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
   QuantizeInt8RowAvx2Impl(src, k_elems, qs, scales, sums);
 }
@@ -485,6 +528,11 @@ float VecDotToF32Avx2(DataType weight_type,
                       const float* act_row,
                       size_t k_elems) noexcept {
   return VecDotToF32Scalar(weight_type, weight_row, act_row, k_elems);
+}
+
+void VecScaleAddAvx2(DataType row_type, const void* row, float weight, float keep, float* acc,
+                     size_t n_elems) noexcept {
+  VecScaleAddScalar(row_type, row, weight, keep, acc, n_elems);
 }
 
 void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {

@@ -19,6 +19,16 @@ inline void GetScaleMinK4Neon(int j, const uint8_t* q, uint8_t& d, uint8_t& m) n
   }
 }
 
+inline float32x4_t LoadF16x4Neon(const uint16_t* p) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+  // MSVC has no float16x4_t conversion from integers.
+  const float v[4] = {Fp16ToFp32(p[0]), Fp16ToFp32(p[1]), Fp16ToFp32(p[2]), Fp16ToFp32(p[3])};
+  return vld1q_f32(v);
+#else
+  return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p)));
+#endif
+}
+
 inline float32x4_t DotS8x16Neon(int8x16_t q16, const float* x) noexcept {
   const int16x8_t q_lo16 = vmovl_s8(vget_low_s8(q16));
   const int16x8_t q_hi16 = vmovl_s8(vget_high_s8(q16));
@@ -382,11 +392,64 @@ inline float VecDotToF32Neon(DataType weight_type,
       }
       return total;
     }
-    case DataType::F16:
+    case DataType::F16: {
+      const auto* w = static_cast<const uint16_t*>(weight_row);
+      float32x4_t acc0 = vdupq_n_f32(0.0f);
+      float32x4_t acc1 = vdupq_n_f32(0.0f);
+      size_t i = 0;
+      for (; i + 8u <= k_elems; i += 8u) {
+        acc0 = vfmaq_f32(acc0, LoadF16x4Neon(w + i), vld1q_f32(act_row + i));
+        acc1 = vfmaq_f32(acc1, LoadF16x4Neon(w + i + 4), vld1q_f32(act_row + i + 4));
+      }
+      return vaddvq_f32(vaddq_f32(acc0, acc1)) +
+             VecDotToF32Scalar(DataType::F16, w + i, act_row + i, k_elems - i);
+    }
     case DataType::I32:
       return VecDotToF32Scalar(weight_type, weight_row, act_row, k_elems);
   }
   return 0.0f;
+}
+
+inline void VecScaleAddNeon(DataType row_type, const void* row, float weight, float keep, float* acc,
+                            size_t n_elems) noexcept {
+  const auto add4 = [&](float32x4_t values, float w, float* a) {
+    vst1q_f32(a, vfmaq_n_f32(vmulq_n_f32(vld1q_f32(a), keep), values, w));
+  };
+  const auto add_s8x16 = [&](int8x16_t q, float w, float* a) {
+    const int16x8_t lo = vmovl_s8(vget_low_s8(q));
+    const int16x8_t hi = vmovl_s8(vget_high_s8(q));
+    add4(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), w, a);
+    add4(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), w, a + 4);
+    add4(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), w, a + 8);
+    add4(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), w, a + 12);
+  };
+
+  size_t done = 0;
+  const uint8_t* rest = static_cast<const uint8_t*>(row);
+  if (row_type == DataType::F16) {
+    const auto* v = static_cast<const uint16_t*>(row);
+    for (; done + 4u <= n_elems; done += 4u) add4(LoadF16x4Neon(v + done), weight, acc + done);
+    rest += done * sizeof(uint16_t);
+  } else if (row_type == DataType::Q8_0) {
+    const auto* blocks = static_cast<const BlockQ8_0*>(row);
+    for (; done + kQuantBlockSize <= n_elems; done += kQuantBlockSize, ++blocks) {
+      const float w = weight * Fp16ToFp32(blocks->d);
+      add_s8x16(vld1q_s8(blocks->qs), w, acc + done);
+      add_s8x16(vld1q_s8(blocks->qs + 16), w, acc + done + 16);
+    }
+    rest = reinterpret_cast<const uint8_t*>(blocks);
+  } else if (row_type == DataType::Q4_0) {
+    const auto* blocks = static_cast<const BlockQ4_0*>(row);
+    for (; done + kQuantBlockSize <= n_elems; done += kQuantBlockSize, ++blocks) {
+      const float w = weight * Fp16ToFp32(blocks->d);
+      const uint8x16_t raw = vld1q_u8(blocks->qs);
+      const int8x16_t bias = vdupq_n_s8(8);
+      add_s8x16(vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, vdupq_n_u8(0x0F))), bias), w, acc + done);
+      add_s8x16(vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), bias), w, acc + done + 16);
+    }
+    rest = reinterpret_cast<const uint8_t*>(blocks);
+  }
+  if (done < n_elems) VecScaleAddScalar(row_type, rest, weight, keep, acc + done, n_elems - done);
 }
 
 }  // namespace litenpu::core::detail
