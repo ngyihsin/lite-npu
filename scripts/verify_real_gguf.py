@@ -11,9 +11,12 @@ Checks:
    default, with an opt-in `--min-prefix-tokens` tolerance comparing re-tokenized output tokens.
 
 With `--reference-f32-dir`, the reference for step 3 is the same model with its weights expanded to
-F32. For quantized weights llama.cpp also rounds activations to 8 bits, which lite-npu does not do, so
-the two can pick different tokens when the top candidates are close. With F32 weights llama.cpp does
-no such rounding, which makes it the more exact reference of the two.
+F32. For quantized weights llama.cpp also rounds activations to 8 bits, which can change the chosen
+token when the top candidates are close. With F32 weights it does no such rounding, which makes it the
+more exact reference of the two.
+
+lite-npu rounds activations to 8 bits by default too. Set LITENPU_DISABLE_INT8_ACT=1 for the exact
+greedy comparison; verify_int8_accuracy.py checks how much accuracy the default mode loses.
 """
 
 import argparse
@@ -97,6 +100,27 @@ def llama_tokenize_prompt(
     return parse_llama_tokenize_ids(out)
 
 
+def llama_env(llama_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    ld_path = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{llama_dir}:{ld_path}" if ld_path else str(llama_dir)
+    return env
+
+
+def expand_to_f32(llama_dir: Path, model: str, out_dir: Path, env: dict[str, str]) -> Path:
+    """Returns the model with its weights expanded to F32, reusing the file if it is already there."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    f32_path = out_dir / f"{Path(model).stem}-f32.gguf"
+    if not f32_path.is_file():
+        partial = f32_path.with_suffix(".part")
+        try:
+            run_cmd([str(llama_dir / "llama-quantize"), "--allow-requantize", model, str(partial), "F32"], env=env)
+            partial.replace(f32_path)
+        finally:
+            partial.unlink(missing_ok=True)
+    return f32_path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify lite-npu against llama.cpp on a real GGUF model.")
     parser.add_argument("--litenpu-runner", required=True, help="Path to test_real_gguf binary")
@@ -134,10 +158,9 @@ def main() -> int:
     llama_completion = llama_dir / "llama-completion"
     if not llama_tokenize.is_file() or not llama_completion.is_file():
         raise FileNotFoundError(f"Expected llama-tokenize and llama-completion in {llama_dir}")
-
-    env = os.environ.copy()
-    ld_path = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = f"{llama_dir}:{ld_path}" if ld_path else str(llama_dir)
+    if args.reference_f32_dir is not None and not (llama_dir / "llama-quantize").is_file():
+        raise FileNotFoundError(f"--reference-f32-dir needs llama-quantize in {llama_dir}")
+    env = llama_env(llama_dir)
 
     print(f"=== Real GGUF E2E: {Path(args.model).name} ===")
     print(f"Prompt: {abbreviate(args.prompt)} (tokens={args.tokens})")
@@ -225,12 +248,7 @@ def main() -> int:
 
     reference_model = args.model
     if args.reference_f32_dir is not None:
-        args.reference_f32_dir.mkdir(parents=True, exist_ok=True)
-        f32_path = args.reference_f32_dir / f"{Path(args.model).stem}-f32.gguf"
-        if not f32_path.is_file():
-            partial = f32_path.with_suffix(".part")
-            run_cmd([str(llama_dir / "llama-quantize"), "--allow-requantize", args.model, str(partial), "F32"], env=env)
-            partial.rename(f32_path)
+        f32_path = expand_to_f32(llama_dir, args.model, args.reference_f32_dir, env)
         reference_model = str(f32_path)
         print(f"  greedy reference: llama.cpp on {f32_path.name}")
 

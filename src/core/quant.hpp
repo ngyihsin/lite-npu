@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 
 #include "litenpu/abi_types.hpp"
 
@@ -112,8 +114,62 @@ float VecDotToF32Avx2(DataType weight_type,
                       const float* act_row,
                       size_t k_elems) noexcept;
 
-// Returns a human-readable label for the active SIMD kernel path ("AVX2+FMA+F16C", "ARM64 NEON", "Scalar").
+// Returns a human-readable label for the active SIMD kernel path ("AVX2+FMA+F16C", "ARM64 NEON+DotProd", "ARM64 NEON", "Scalar").
 const char* ActiveSimdBackendName() noexcept;
+
+// One row of activations rounded to int8, with a scale per 32 values. This is finer than GGML's Q8_K
+// (one scale per 256 values), so it loses less accuracy, and it works for every quantized weight type.
+struct Int8Row {
+  const int8_t* qs;      // k values in [-127, 127]
+  const float* scales;   // k / 32 scales: activation = scale * qs
+  const float* sums;     // k / 32 values: scale * (sum of the 32 qs)
+};
+
+// False when LITENPU_DISABLE_INT8_ACT=1 asks for the slower kernels that keep activations in F32.
+bool Int8ActivationsEnabled() noexcept;
+
+// True if MulMat should use int8 activations for rows of k_elems weights: they are enabled, the weights
+// are quantized, and the row is made of whole blocks.
+bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept;
+
+// Fills qs[k_elems], scales[k_elems / 32] and sums[k_elems / 32]. k_elems must be a multiple of 32.
+// A block containing NaN or infinity gets a NaN scale, so it still shows up in the result.
+void QuantizeInt8Row(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept;
+
+// dot(weight_row, act) for the weight types and lengths accepted by UseInt8Activations.
+float VecDotInt8(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
+
+// Implementations behind QuantizeInt8Row and VecDotInt8, exposed for tests.
+void QuantizeInt8RowScalar(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept;
+float VecDotInt8Scalar(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
+void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept;
+float VecDotInt8Avx2(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
+float VecDotInt8Neon(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
+float VecDotInt8NeonDotProd(DataType weight_type, const void* weight_row, const Int8Row& act,
+                            size_t k_elems) noexcept;
+
+// How one block of 32 activations is rounded: qs = round(value * inverse), value = qs * scale.
+struct Int8BlockScale {
+  float scale;
+  float inverse;
+  bool usable;  // false: store zeros, with scale 0 (all values are ~0) or NaN (not all are finite)
+};
+
+static inline Int8BlockScale ChooseInt8Scale(float max_abs, bool all_finite) noexcept {
+  if (!all_finite) return {std::numeric_limits<float>::quiet_NaN(), 0.0f, false};
+  if (max_abs < 1e-30f) return {0.0f, 0.0f, false};  // 127 / max_abs could overflow
+  return {max_abs / 127.0f, 127.0f / max_abs, true};
+}
+
+// Splits the packed 6-bit scales and mins of a Q4_K / Q5_K block into eight bytes each.
+static inline void UnpackScalesMinsK4(const uint8_t* packed, uint64_t& scales, uint64_t& mins) noexcept {
+  uint32_t u[3];
+  std::memcpy(u, packed, sizeof(u));
+  const uint32_t s_hi = (u[2] & 0x0F0F0F0Fu) | (((u[0] >> 6) & 0x03030303u) << 4);
+  const uint32_t m_hi = ((u[2] >> 4) & 0x0F0F0F0Fu) | (((u[1] >> 6) & 0x03030303u) << 4);
+  scales = (static_cast<uint64_t>(s_hi) << 32) | (u[0] & 0x3F3F3F3Fu);
+  mins = (static_cast<uint64_t>(m_hi) << 32) | (u[1] & 0x3F3F3F3Fu);
+}
 
 // Direct quantized dot product: dot(weight_row[dt], act_row[F32]) without full dequant buffer.
 // Automatically dispatches to AVX2+FMA+F16C (x86_64), ARM64 NEON (aarch64), or scalar fallback.

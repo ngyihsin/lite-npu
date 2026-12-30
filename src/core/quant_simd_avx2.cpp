@@ -5,6 +5,8 @@
 #if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 
+#include "core/quant_int8_avx2.hpp"
+
 namespace litenpu::core {
 
 namespace {
@@ -464,6 +466,14 @@ float VecDotToF32Avx2(DataType weight_type,
   return 0.0f;
 }
 
+void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
+  QuantizeInt8RowAvx2Impl(src, k_elems, qs, scales, sums);
+}
+
+float VecDotInt8Avx2(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
+  return VecDotInt8Avx2Impl(weight_type, weight_row, act, k_elems);
+}
+
 }  // namespace litenpu::core
 
 #else
@@ -475,6 +485,14 @@ float VecDotToF32Avx2(DataType weight_type,
                       const float* act_row,
                       size_t k_elems) noexcept {
   return VecDotToF32Scalar(weight_type, weight_row, act_row, k_elems);
+}
+
+void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
+  QuantizeInt8RowScalar(src, k_elems, qs, scales, sums);
+}
+
+float VecDotInt8Avx2(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
+  return VecDotInt8Scalar(weight_type, weight_row, act, k_elems);
 }
 
 }  // namespace litenpu::core
