@@ -603,6 +603,12 @@ WeightGroup UnpackWeightGroup(DataType dt, const void* row, size_t group) noexce
       for (size_t i = 0; i < 32u; ++i) g.w[i] = kIq4Levels[nibble(b.qs, i)];
       break;
     }
+    case DataType::MXFP4: {
+      const auto& b = static_cast<const BlockMXFP4*>(row)[group];
+      g.scale[0] = g.scale[1] = static_cast<double>(Mxfp4Scale(b));
+      for (size_t i = 0; i < 32u; ++i) g.w[i] = kMxfp4Levels[nibble(b.qs, i)];
+      break;
+    }
     case DataType::IQ4_XS: {
       const auto& b = static_cast<const BlockIQ4_XS*>(row)[group / 8u];
       const size_t j = group % 8u;
@@ -617,6 +623,8 @@ WeightGroup UnpackWeightGroup(DataType dt, const void* row, size_t group) noexce
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       (void)VisitIqBlock(dt, false, [&](auto* type) {
         const auto& b = static_cast<decltype(type)>(row)[group / 8u];
         uint64_t words[4];
@@ -889,6 +897,9 @@ void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
+    case DataType::MXFP4:
       for (size_t i = 0; i < n_elems; i += kQuantBlockSize) {
         const WeightGroup g = UnpackWeightGroup(dt, src, i / kQuantBlockSize);
         for (size_t j = 0; j < kQuantBlockSize && i + j < n_elems; ++j) {
@@ -952,6 +963,9 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
+    case DataType::MXFP4:
     case DataType::I32:
       return false;
   }
@@ -1268,6 +1282,9 @@ float VecDotToF32Scalar(DataType weight_type,
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
+    case DataType::MXFP4:
       for (size_t i = 0; i < k_elems; i += kQuantBlockSize) {
         const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, i / kQuantBlockSize);
         for (size_t j = 0; j < kQuantBlockSize && i + j < k_elems; ++j) {
@@ -1423,6 +1440,7 @@ bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept {
     case DataType::Q5_0:
     case DataType::Q5_1:
     case DataType::IQ4_NL:
+    case DataType::MXFP4:
       return Int8ActivationsEnabled() && k_elems % kQuantBlockSize == 0;
     case DataType::Q4_K:
     case DataType::Q5_K:
@@ -1437,6 +1455,8 @@ bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept {
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       return Int8ActivationsEnabled() && k_elems % kQuantKBlockSize == 0;
     default:
       return false;

@@ -663,7 +663,8 @@ constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataTyp
                                          DataType::Q5_1, DataType::Q4_K, DataType::Q5_K, DataType::Q6_K,
                                          DataType::Q2_K, DataType::Q3_K, DataType::IQ4_NL, DataType::IQ4_XS,
                                          DataType::IQ1_S, DataType::IQ1_M, DataType::IQ2_XXS, DataType::IQ2_XS,
-                                         DataType::IQ2_S, DataType::IQ3_XXS, DataType::IQ3_S};
+                                         DataType::IQ2_S, DataType::IQ3_XXS, DataType::IQ3_S, DataType::TQ1_0,
+                                         DataType::TQ2_0, DataType::MXFP4};
 
 // IQ1_M spreads the FP16 scale of a block over the high bits of four 16-bit words at the end.
 void SetIq1MScale(uint8_t* block, uint16_t scale) {
@@ -691,10 +692,14 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
         const uint16_t d = core::Fp32ToFp16(0.01f * static_cast<float>(b + 1));
         const uint16_t m = core::Fp32ToFp16(-0.02f * static_cast<float>(b + 1));
         uint8_t* p = w.data() + b * block_bytes;
-        const bool scale_last = dt == DataType::Q6_K || dt == DataType::Q3_K;
+        const bool scale_last = dt == DataType::Q6_K || dt == DataType::Q3_K || dt == DataType::TQ1_0 || dt == DataType::TQ2_0;
         const size_t at = scale_last ? block_bytes - 2 : dt == DataType::Q2_K ? block_bytes - 4 : 0;
         if (dt == DataType::IQ1_M) {
           SetIq1MScale(p, d);
+          continue;
+        }
+        if (dt == DataType::MXFP4) {
+          p[0] = static_cast<uint8_t>(118u + p[0] % 8u);  // around 1/100
           continue;
         }
         std::memcpy(p + at, &d, 2);
@@ -772,6 +777,9 @@ TEST_CASE(ExpandedWeightsMatchGgufPackage) {
       {DataType::IQ2_S, 0, -1, 0xF49302C3u, 512},
       {DataType::IQ3_XXS, 0, -1, 0x99348B53u, 512},
       {DataType::IQ3_S, 0, -1, 0x49EC12FAu, 512},
+      {DataType::TQ1_0, 52, -1, 0xFA02B13Du, 512},
+      {DataType::TQ2_0, 64, -1, 0xA2A281A9u, 512},
+      {DataType::MXFP4, -1, -1, 0x8EE773AFu, 512},
   };
   for (const Case& c : cases) {
     const size_t block_bytes = DataTypeBlockBytes(c.dt);
@@ -788,6 +796,10 @@ TEST_CASE(ExpandedWeightsMatchGgufPackage) {
     for (size_t b = 0; b < c.blocks; ++b) {
       if (c.dt == DataType::IQ1_M) {
         SetIq1MScale(&row[b * block_bytes], 0x2C3B);
+        continue;
+      }
+      if (c.scale_at < 0) {  // MXFP4: every byte is a valid scale; the smallest two are denormal
+        if (b < 3u) row[b * block_bytes] = static_cast<uint8_t>(b);
         continue;
       }
       const uint8_t scale[2] = {0x3B, 0x2C};

@@ -164,8 +164,8 @@ struct AvxWeights256 {
   alignas(32) float min[16];  // only set for Q2_K
 };
 
-inline __m256i Iq4Lookup(const uint8_t* q) noexcept {
-  const __m256i levels = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Levels)));
+inline __m256i Iq4Lookup(const uint8_t* q, const int8_t* table = kIq4Levels) noexcept {
+  const __m256i levels = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(table)));
   return _mm256_shuffle_epi8(levels, UnpackNibbles(q));
 }
 
@@ -174,6 +174,11 @@ inline __m256i Unpack2Bits(const uint8_t* qs, size_t g) noexcept {
   const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + (g / 4u) * 32u));
   return _mm256_and_si256(_mm256_srli_epi16(raw, static_cast<int>(2u * (g % 4u))), _mm256_set1_epi8(3));
 }
+
+inline __m256i Lookup32(const BlockIQ4_NL& b) noexcept { return Iq4Lookup(b.qs); }
+inline __m256i Lookup32(const BlockMXFP4& b) noexcept { return Iq4Lookup(b.qs, kMxfp4Levels); }
+inline float Scale32(const BlockIQ4_NL& b) noexcept { return AvxHalfToFloat(b.d); }
+inline float Scale32(const BlockMXFP4& b) noexcept { return Mxfp4Scale(b); }
 
 inline void Unpack256(const BlockQ2_K& b, AvxWeights256& out) noexcept {
   const float d = AvxHalfToFloat(b.d);
@@ -240,13 +245,15 @@ inline float DotBlocks256(const void* row, const Int8Row& act, size_t k) noexcep
   return HsumPs8(_mm256_add_ps(acc[0], acc[1]));
 }
 
-inline float DotBlocksIq4Nl(const void* row, const Int8Row& act, size_t k) noexcept {
-  const auto* blocks = static_cast<const BlockIQ4_NL*>(row);
+// IQ4_NL and MXFP4.
+template <typename Block>
+inline float DotLookup32(const void* row, const Int8Row& act, size_t k) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
   __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
   for (size_t b = 0; b < k / kQuantBlockSize; ++b) {
     PrefetchWeights(blocks + b, sizeof(blocks[b]));
-    const __m256 dot = DotS8S8(Iq4Lookup(blocks[b].qs), LoadAct(act, b * kQuantBlockSize));
-    acc[b & 1u] = _mm256_fmadd_ps(_mm256_set1_ps(AvxHalfToFloat(blocks[b].d) * act.scales[b]), dot, acc[b & 1u]);
+    const __m256 dot = DotS8S8(Lookup32(blocks[b]), LoadAct(act, b * kQuantBlockSize));
+    acc[b & 1u] = _mm256_fmadd_ps(_mm256_set1_ps(Scale32(blocks[b]) * act.scales[b]), dot, acc[b & 1u]);
   }
   return HsumPs8(_mm256_add_ps(acc[0], acc[1]));
 }
@@ -294,7 +301,9 @@ inline float VecDotInt8Avx2Impl(DataType weight_type, const void* row, const Int
     case DataType::Q3_K:
       return DotBlocks256<BlockQ3_K>(row, act, k);
     case DataType::IQ4_NL:
-      return DotBlocksIq4Nl(row, act, k);
+      return DotLookup32<BlockIQ4_NL>(row, act, k);
+    case DataType::MXFP4:
+      return DotLookup32<BlockMXFP4>(row, act, k);
     case DataType::IQ4_XS:
       return DotBlocks256<BlockIQ4_XS>(row, act, k);
     case DataType::IQ1_S:
@@ -304,6 +313,8 @@ inline float VecDotInt8Avx2Impl(DataType weight_type, const void* row, const Int
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
         return DotBlocks256<std::remove_const_t<std::remove_pointer_t<decltype(block)>>>(row, act, k);
       });

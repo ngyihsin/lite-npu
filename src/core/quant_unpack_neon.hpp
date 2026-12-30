@@ -18,11 +18,16 @@ struct NeonWeights256 {
   float min[16];  // only set for Q2_K
 };
 
-inline int8x16x2_t NeonIq4Lookup(const uint8_t* q) noexcept {
-  const int8x16_t levels = vld1q_s8(kIq4Levels);
+inline int8x16x2_t NeonIq4Lookup(const uint8_t* q, const int8_t* table = kIq4Levels) noexcept {
+  const int8x16_t levels = vld1q_s8(table);
   const uint8x16_t raw = vld1q_u8(q);
   return {{vqtbl1q_s8(levels, vandq_u8(raw, vdupq_n_u8(0x0F))), vqtbl1q_s8(levels, vshrq_n_u8(raw, 4))}};
 }
+
+inline int8x16x2_t NeonLookup32(const BlockIQ4_NL& b) noexcept { return NeonIq4Lookup(b.qs); }
+inline int8x16x2_t NeonLookup32(const BlockMXFP4& b) noexcept { return NeonIq4Lookup(b.qs, kMxfp4Levels); }
+inline float NeonScale32(const BlockIQ4_NL& b) noexcept { return Fp16ToFp32(b.d); }
+inline float NeonScale32(const BlockMXFP4& b) noexcept { return Mxfp4Scale(b); }
 
 // The 2-bit fields of weights 16 * i to 16 * i + 15 of a block with 64 bytes of them.
 inline int8x16_t NeonUnpack2Bits(const uint8_t* qs, size_t i) noexcept {

@@ -51,13 +51,19 @@ inline uint8x16_t ExpandBitsTo0x10(const uint8_t* bits) noexcept {
 inline int8x16_t AsS8(uint8x16_t v) noexcept { return vreinterpretq_s8_u8(v); }
 
 // Shared shape of the 32-weight formats: value = d * (q + offset) + m, with unsigned q.
+template <typename Block>
+inline float NeonBlockScale(const Block& b) noexcept {
+  return NeonHalfToFloat(b.d);
+}
+inline float NeonBlockScale(const BlockMXFP4& b) noexcept { return Mxfp4Scale(b); }
+
 template <typename Block, typename Unpack, typename Bias>
 inline float NeonDotBlocks32(const void* row, const Int8Row& act, size_t k, Unpack unpack, Bias bias) noexcept {
   const auto* blocks = static_cast<const Block*>(row);
   float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
   float bias_sum = 0.0f;
   for (size_t b = 0; b < k / kQuantBlockSize; ++b) {
-    const float d = NeonHalfToFloat(blocks[b].d);
+    const float d = NeonBlockScale(blocks[b]);
     const int8x16x2_t w = unpack(blocks[b]);
     acc[b & 1u] = vfmaq_n_f32(acc[b & 1u], DotS8x32(w.val[0], w.val[1], act.qs + b * kQuantBlockSize),
                               d * act.scales[b]);
@@ -214,6 +220,10 @@ inline float VecDotInt8NeonImpl(DataType weight_type, const void* row, const Int
       return NeonDotBlocks32<BlockIQ4_NL>(
           row, act, k, [](const BlockIQ4_NL& b) { return NeonIq4Lookup(b.qs); },
           [](const BlockIQ4_NL&, float) { return 0.0f; });
+    case DataType::MXFP4:
+      return NeonDotBlocks32<BlockMXFP4>(
+          row, act, k, [](const BlockMXFP4& b) { return NeonLookup32(b); },
+          [](const BlockMXFP4&, float) { return 0.0f; });
     case DataType::IQ4_XS:
       return NeonDotBlocks256<BlockIQ4_XS>(row, act, k);
     case DataType::IQ1_S:
@@ -223,6 +233,8 @@ inline float VecDotInt8NeonImpl(DataType weight_type, const void* row, const Int
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
         return NeonDotBlocks256<std::remove_const_t<std::remove_pointer_t<decltype(block)>>>(row, act, k);
       });
