@@ -539,7 +539,7 @@ TEST_CASE(ScaleAddMatchesExpandedValues) {
 // from the values the cache really holds.
 TEST_CASE(AttentionWithSmallKvCacheTypes) {
   constexpr uint32_t kDim = 64, kHeads = 4, kKvHeads = 2, kLen = 9, kTok = 3;
-  const auto view = [](DataType dt, void* data, uint32_t heads, uint32_t len) {
+  const auto view = [&](DataType dt, void* data, uint32_t heads, uint32_t len) {
     return core::KernelTensorView::FromDesc(data, TensorDesc::Make3D(dt, kDim, heads, len));
   };
   const auto wave = [](size_t n, float f) {
