@@ -67,6 +67,7 @@ struct LoadedModelData {
   uint32_t head_dim = 0;
   uint32_t rope_n_dims = 0;
   float rope_freq_scale = 1.0f;
+  uint32_t sliding_window = 0;  // positions each token attends to; 0 = all
   bool rope_neox = false;
   bool tied_embeddings = false;
   llm::GgufTokenizer tokenizer;
@@ -278,8 +279,15 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       fa.causal = 1u;
 
       xpcom::ComPtr<ITensor> attn_3d, attn_2d, attn_proj, h_after_attn;
-      XPCOM_TRY(graph->FlashAttention(
-          q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa, attn_3d.Put()));
+      if (model_->sliding_window == 0u) {
+        XPCOM_TRY(graph->FlashAttention(
+            q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa, attn_3d.Put()));
+      } else {
+        auto ext = xpcom::QueryInterface<IAttentionExt>(graph.Get());
+        if (!ext) return xpcom::Result::ErrNotImplemented;
+        XPCOM_TRY(ext->WindowedFlashAttention(q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa,
+                                              model_->sliding_window, attn_3d.Put()));
+      }
       if (RotatesCache(params_.v_cache_type)) XPCOM_TRY(Rotate(graph.Get(), attn_3d));
       XPCOM_TRY(MakeReshapedView(
           dev, attn_3d.Get(), TensorDesc::Make2D(DataType::F32, q_dim, n_tok), attn_2d));
@@ -1053,6 +1061,11 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
         if (factor > 0.0f) {
           data->rope_freq_scale = 1.0f / factor;
         }
+      }
+      // Mistral models use the llama architecture. Qwen files are left alone: their configurations name a window
+      // size even though the window is switched off.
+      if (arch == "llama") {
+        if (const auto* v = gguf.FindMeta("llama.attention.sliding_window")) data->sliding_window = v->AsU32();
       }
       data->rope_neox = ArchitectureUsesNeoxRope(arch);
 

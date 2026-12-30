@@ -274,7 +274,7 @@ class HexagonTensor final : public xpcom::Implements<HexagonTensor, ITensor> {
 };
 
 class HexagonComputeGraph final
-    : public xpcom::Implements<HexagonComputeGraph, IComputeGraph, IRoPEFreqExt> {
+    : public xpcom::Implements<HexagonComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt> {
  public:
   HexagonComputeGraph(xpcom::ComPtr<INpuDevice> device,
                       std::shared_ptr<HexagonSession> session)
@@ -463,6 +463,15 @@ class HexagonComputeGraph final
                                                   ITensor* v_cache,
                                                   FlashAttnParams params,
                                                   ITensor** out_tensor) override {
+    return WindowedFlashAttention(q, k_cache, v_cache, params, 0u, out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) WindowedFlashAttention(ITensor* q,
+                                                          ITensor* k_cache,
+                                                          ITensor* v_cache,
+                                                          FlashAttnParams params,
+                                                          uint32_t window,
+                                                          ITensor** out_tensor) override {
     XPCOM_ENSURE_ARG_POINTER(q);
     XPCOM_ENSURE_ARG_POINTER(k_cache);
     XPCOM_ENSURE_ARG_POINTER(v_cache);
@@ -477,6 +486,7 @@ class HexagonComputeGraph final
     desc.params[1] = params.kv_len;
     desc.params[2] = core::PackFloatParam(params.scale);
     desc.params[3] = static_cast<int32_t>(params.causal);
+    desc.params[4] = static_cast<int32_t>(std::min<uint32_t>(window, INT32_MAX));
     RecordOpWithDesc(desc, {q, k_cache, v_cache}, {*out_tensor});
     return xpcom::Result::Ok;
   }

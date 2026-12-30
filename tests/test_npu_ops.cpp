@@ -567,41 +567,45 @@ TEST_CASE(AttentionWithSmallKvCacheTypes) {
       ASSERT_EQ(set(kv, k), HTP_STATUS_OK);
       ASSERT_EQ(set(vv, v), HTP_STATUS_OK);
 
-      std::vector<float> out(kDim * kHeads * kTok);
-      HtpOpDesc op{};
-      op.opcode = HTP_OP_FLASH_ATTN;
-      op.params[0] = kLen - kTok;
-      op.params[1] = kLen;
-      op.params[2] = core::PackFloatParam(0.0f);
-      op.params[3] = 1;
-      const core::KernelTensorView srcs[] = {view(DataType::F32, q.data(), kHeads, kTok), kv, vv};
-      const core::KernelTensorView dsts[] = {view(DataType::F32, out.data(), kHeads, kTok)};
-      ASSERT_EQ(core::ExecuteHtpOp(op, srcs, 3, dsts, 1, nullptr), HTP_STATUS_OK);
+      for (uint32_t window : {0u, 1u, 4u, 8u, 100u}) {
+        std::vector<float> out(kDim * kHeads * kTok);
+        HtpOpDesc op{};
+        op.opcode = HTP_OP_FLASH_ATTN;
+        op.params[0] = kLen - kTok;
+        op.params[1] = kLen;
+        op.params[2] = core::PackFloatParam(0.0f);
+        op.params[3] = 1;
+        op.params[4] = static_cast<int32_t>(window);
+        const core::KernelTensorView srcs[] = {view(DataType::F32, q.data(), kHeads, kTok), kv, vv};
+        const core::KernelTensorView dsts[] = {view(DataType::F32, out.data(), kHeads, kTok)};
+        ASSERT_EQ(core::ExecuteHtpOp(op, srcs, 3, dsts, 1, nullptr), HTP_STATUS_OK);
 
-      std::vector<float> kf(k.size()), vf(v.size());
-      for (size_t r = 0; r < kKvHeads * kLen; ++r) {
-        core::DequantizeRowToF32(kt, kc.data() + r * kv.nb[1], kf.data() + r * kDim, kDim);
-        core::DequantizeRowToF32(vt, vc.data() + r * vv.nb[1], vf.data() + r * kDim, kDim);
-      }
-      const double tolerance = (vt == DataType::Q4_0) ? 0.7 : (vt == DataType::F32) ? 0.0 : 0.05;
-      for (size_t i = 0; i < v.size(); ++i) EXPECT_NEAR(vf[i], v[i], tolerance);  // the cache holds the input
-      for (uint32_t t = 0; t < kTok; ++t) {
-        for (uint32_t h = 0; h < kHeads; ++h) {
-          const uint32_t visible = kLen - kTok + t + 1;
-          std::vector<double> w(visible);
-          double top = -1e300, sum = 0.0;
-          for (uint32_t p = 0; p < visible; ++p) {
-            for (uint32_t d = 0; d < kDim; ++d) {
-              w[p] += static_cast<double>(q[(t * kHeads + h) * kDim + d]) * kf[(p * kKvHeads + h / 2) * kDim + d];
+        std::vector<float> kf(k.size()), vf(v.size());
+        for (size_t r = 0; r < kKvHeads * kLen; ++r) {
+          core::DequantizeRowToF32(kt, kc.data() + r * kv.nb[1], kf.data() + r * kDim, kDim);
+          core::DequantizeRowToF32(vt, vc.data() + r * vv.nb[1], vf.data() + r * kDim, kDim);
+        }
+        const double tolerance = (vt == DataType::Q4_0) ? 0.7 : (vt == DataType::F32) ? 0.0 : 0.05;
+        for (size_t i = 0; i < v.size(); ++i) EXPECT_NEAR(vf[i], v[i], tolerance);  // the cache holds the input
+        for (uint32_t t = 0; t < kTok; ++t) {
+          for (uint32_t h = 0; h < kHeads; ++h) {
+            const uint32_t visible = kLen - kTok + t + 1;
+            const uint32_t first = (window == 0 || window >= visible) ? 0 : visible - window;
+            std::vector<double> w(visible);
+            double top = -1e300, sum = 0.0;
+            for (uint32_t p = first; p < visible; ++p) {
+              for (uint32_t d = 0; d < kDim; ++d) {
+                w[p] += static_cast<double>(q[(t * kHeads + h) * kDim + d]) * kf[(p * kKvHeads + h / 2) * kDim + d];
+              }
+              w[p] /= std::sqrt(static_cast<double>(kDim));
+              top = std::max(top, w[p]);
             }
-            w[p] /= std::sqrt(static_cast<double>(kDim));
-            top = std::max(top, w[p]);
-          }
-          for (double& x : w) sum += (x = std::exp(x - top));
-          for (uint32_t d = 0; d < kDim; ++d) {
-            double want = 0.0;
-            for (uint32_t p = 0; p < visible; ++p) want += w[p] / sum * vf[(p * kKvHeads + h / 2) * kDim + d];
-            EXPECT_NEAR(out[(t * kHeads + h) * kDim + d], want, 2e-4);
+            for (uint32_t p = first; p < visible; ++p) sum += (w[p] = std::exp(w[p] - top));
+            for (uint32_t d = 0; d < kDim; ++d) {
+              double want = 0.0;
+              for (uint32_t p = first; p < visible; ++p) want += w[p] / sum * vf[(p * kKvHeads + h / 2) * kDim + d];
+              EXPECT_NEAR(out[(t * kHeads + h) * kDim + d], want, 2e-4);
+            }
           }
         }
       }
@@ -632,10 +636,11 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   EXPECT_EQ(set_rows(unknown, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
   EXPECT_EQ(set_rows(unknown, unknown, 64), HTP_STATUS_NO_SUPPORT);
 
-  const auto attend = [&](DataType k, DataType v, uint32_t dim) {
+  const auto attend = [&](DataType k, DataType v, uint32_t dim, int32_t window = 0) {
     HtpOpDesc op{};
     op.opcode = HTP_OP_FLASH_ATTN;
     op.params[1] = 1;
+    op.params[4] = window;
     const core::KernelTensorView srcs[] = {view(DataType::F32, dim, 1, 0), view(k, dim, 4, 1024),
                                            view(v, dim, 4, 2048)};
     const core::KernelTensorView dsts[] = {view(DataType::F32, dim, 1, 3072)};
@@ -646,6 +651,7 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   EXPECT_EQ(attend(DataType::F32, DataType::Q4_0, 48), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(attend(DataType::I32, DataType::F32, 64), HTP_STATUS_INVAL_PARAMS);
   EXPECT_EQ(attend(DataType::F32, unknown, 64), HTP_STATUS_INVAL_PARAMS);
+  EXPECT_EQ(attend(DataType::F32, DataType::F32, 64, -1), HTP_STATUS_INVAL_PARAMS);
 }
 
 constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,

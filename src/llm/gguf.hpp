@@ -121,6 +121,7 @@ struct SyntheticLlamaConfig {
   int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
   std::string rope_scaling_type;
   std::vector<float> rope_freqs;
+  uint32_t sliding_window = 0;  // 0 = omit metadata key
   std::vector<std::string> custom_vocab;
   std::vector<std::string> custom_merges;
   std::vector<float> custom_scores;

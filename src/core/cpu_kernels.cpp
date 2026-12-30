@@ -658,10 +658,11 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
                              int32_t kv_len,
                              float scale,
                              uint32_t causal,
+                             int32_t window,  // positions seen, counting the query's own; 0 = all
                              const KernelTensorView& out,
                              ThreadPool* pool) {
   if (q.data == nullptr || k_cache.data == nullptr || v_cache.data == nullptr ||
-      out.data == nullptr || q.dtype != DataType::F32 || out.dtype != DataType::F32) {
+      out.data == nullptr || q.dtype != DataType::F32 || out.dtype != DataType::F32 || window < 0) {
     return HTP_STATUS_INVAL_PARAMS;
   }
   const uint32_t head_dim = q.ne[0];
@@ -689,9 +690,9 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
 
   const uint32_t gqa_group = n_heads / n_kv_heads;
   const size_t total_jobs = static_cast<size_t>(n_tok) * n_heads;
-  // Each job visits up to kv_len entries: one dot product, one scaled add and two exp() calls.
+  // Each job visits up to kv_len or window entries: one dot product, one scaled add and two exp() calls.
   const double entry_ns = 15.0 + 3.0 * DotNsPerElem() * head_dim;
-  const size_t min_jobs = MinChunkItems(entry_ns * static_cast<double>(std::max<int32_t>(kv_len, 1)));
+  const size_t min_jobs = MinChunkItems(entry_ns * static_cast<double>(std::max(window > 0 ? std::min(kv_len, window) : kv_len, 1)));
 
   ParallelFor(pool, total_jobs, min_jobs, [&](size_t job_begin, size_t job_end) {
     float acc_stack[256];
@@ -707,6 +708,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
       const uint32_t h = static_cast<uint32_t>(job % n_heads);
       const int32_t q_pos = start_pos + static_cast<int32_t>(m);
       const int32_t max_t = (causal != 0) ? std::min(kv_len, q_pos + 1) : kv_len;
+      const int32_t min_t = (window > 0) ? std::max(0, q_pos - window + 1) : 0;
 
       const uint32_t kv_h = h / gqa_group;
       const auto* q_vec = reinterpret_cast<const float*>(
@@ -715,7 +717,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
           MutBytePtr(out) + static_cast<size_t>(m) * out.nb[2] +
           static_cast<size_t>(h) * out.nb[1]);
 
-      if (max_t <= 0) {
+      if (max_t <= min_t) {
         std::memset(out_vec, 0, head_dim * sizeof(float));
         continue;
       }
@@ -727,7 +729,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
 
       const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
       const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
-      for (int32_t t = 0; t < max_t; ++t) {
+      for (int32_t t = min_t; t < max_t; ++t) {
         const uint8_t* k_vec = k_head_base + static_cast<size_t>(t) * k_cache.nb[2];
         const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
         const float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
@@ -822,6 +824,7 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                                   op.params[1],
                                   UnpackFloatParam(op.params[2]),
                                   static_cast<uint32_t>(op.params[3]),
+                                  op.params[4],
                                   dsts[0],
                                   pool);
       default:
