@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <numeric>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "llm/gguf.hpp"
+#include "llm/chat_prompt.hpp"
 #include "llm/chat_template.hpp"
 #include "llm/sampler.hpp"
 #include "llm/tokenizer.hpp"
@@ -68,6 +70,17 @@ struct LoadedModelData {
   bool tied_embeddings = false;
   llm::GgufTokenizer tokenizer;
   llm::ChatTemplate chat_template;
+  // The Jinja templates in the file: for all conversations, and for those with tools if there is another one. They
+  // are read when they are first used, so that one with an error does not keep the model from loading.
+  struct JinjaTemplate {
+    std::string source;
+    std::once_flag once;
+    bool ok = false;
+    std::string error;
+    llm::ChatPrompt prompt;
+  };
+  mutable JinjaTemplate jinja;
+  mutable JinjaTemplate jinja_with_tools;
   xpcom::ComPtr<ITensor> token_embd;
   xpcom::ComPtr<ITensor> rope_freqs;
   std::vector<LayerWeights> layers;
@@ -860,7 +873,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   bool rng_seeded_ = false;
 };
 
-class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IModelContextExt> {
+class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IChatTemplateExExt,
+                                                         IModelContextExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -941,6 +955,52 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
                                reinterpret_cast<void**>(out_context));
   }
 
+  XPCOM_METHOD_IMPL(xpcom::Result) GetTemplateSource(xpcom::IBuffer** out_source) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_source);
+    *out_source = nullptr;
+    if (data_->jinja.source.empty()) return xpcom::Result::ErrNotFound;
+    return xpcom::CreateStringBuffer(data_->jinja.source, out_source);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FormatChatEx(ChatFormatParams* params,
+                                                xpcom::IBuffer** out_tokens,
+                                                xpcom::IBuffer** out_text,
+                                                xpcom::IBuffer** out_error) const override {
+    for (xpcom::IBuffer** out : {out_tokens, out_text, out_error}) {
+      if (out != nullptr) *out = nullptr;
+    }
+    XPCOM_ENSURE_ARG_POINTER(params);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    ChatFormatParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    try {
+      std::vector<int32_t> tokens;
+      std::string text;
+      std::string error;
+      const xpcom::Result hr = RenderChat(p, tokens, text, error);
+      if (xpcom::Failed(hr)) {
+        if (out_error != nullptr) (void)xpcom::CreateStringBuffer(error, out_error);
+        return hr;
+      }
+      if (out_text != nullptr) XPCOM_TRY(xpcom::CreateStringBuffer(text, out_text));
+      if (out_tokens != nullptr) {
+        const auto* bytes = reinterpret_cast<const char*>(tokens.data());
+        const xpcom::Result made =
+            xpcom::CreateStringBuffer(xpcom::StringView(bytes, tokens.size() * sizeof(int32_t)), out_tokens);
+        if (xpcom::Failed(made)) {
+          if (out_text != nullptr) (*out_text)->Release();
+          if (out_text != nullptr) *out_text = nullptr;
+          return made;
+        }
+      }
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
   XPCOM_METHOD_IMPL(xpcom::Result) GetChatFormat(xpcom::IBuffer** out_name) const override {
     XPCOM_ENSURE_ARG_POINTER(out_name);
     *out_name = nullptr;
@@ -990,6 +1050,73 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
   }
 
  private:
+  xpcom::Result RenderChat(const ChatFormatParams& p,
+                           std::vector<int32_t>& tokens,
+                           std::string& text,
+                           std::string& error) const {
+    llm::ChatPromptRequest request;
+    request.add_generation_prompt = p.add_generation_prompt != 0;
+    request.enable_thinking = p.enable_thinking != 0;
+    request.local_time = p.local_time != 0 ? p.local_time : llm::LocalTime();
+    const auto parse = [&](const char* what, xpcom::StringView json, llm::Json& out) {
+      if (json.Empty() || llm::ParseJson(json.ToStd(), out, error)) return true;
+      error = std::string(what) + ": " + error;
+      return false;
+    };
+    if (!parse("messages", p.messages_json, request.messages) || !parse("tools", p.tools_json, request.tools) ||
+        !parse("variables", p.variables_json, request.variables)) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+
+    const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+    const auto token_text = [&](int32_t id) {
+      return id >= 0 && static_cast<size_t>(id) < tokenizer.VocabSize() ? tokenizer.TokenToPiece(id, true) : std::string();
+    };
+    const std::string bos = token_text(tokenizer.BosId());
+    const auto init = [&](llm::ChatPrompt& prompt, std::string_view source) {
+      return prompt.Init(source, bos, token_text(tokenizer.EosId()), error);
+    };
+    llm::ChatPrompt own;
+    const llm::ChatPrompt* prompt = &own;
+    if (!p.template_source.Empty()) {
+      if (!init(own, p.template_source.ToStd())) return xpcom::Result::ErrFailure;
+    } else {
+      const bool with_tools = !request.tools.array.empty() && !data_->jinja_with_tools.source.empty();
+      LoadedModelData::JinjaTemplate& jinja = with_tools ? data_->jinja_with_tools : data_->jinja;
+      if (jinja.source.empty()) {
+        error = "the model has no chat template";
+        return xpcom::Result::ErrNotFound;
+      }
+      std::call_once(jinja.once, [&] {
+        jinja.ok = init(jinja.prompt, jinja.source);
+        jinja.error = std::exchange(error, {});
+      });
+      if (!jinja.ok) {
+        error = jinja.error;
+        return xpcom::Result::ErrFailure;
+      }
+      prompt = &jinja.prompt;
+    }
+
+    llm::jinja::Text out;
+    if (!prompt->Render(request, out, error)) return xpcom::Result::ErrFailure;
+    text = out.Bytes();
+    // The start token comes from the template or from the tokenizer's settings, but only once.
+    std::string_view rest = text;
+    std::vector<std::pair<size_t, bool>> parts;
+    for (const auto& run : out.Runs()) parts.emplace_back(run.end, run.from_template);
+    if (tokenizer.AddBosByDefault() && tokenizer.BosId() >= 0) {
+      tokens.push_back(tokenizer.BosId());
+      if (!bos.empty() && !parts.empty() && parts[0].second && parts[0].first >= bos.size() &&
+          rest.substr(0, bos.size()) == bos) {
+        rest.remove_prefix(bos.size());
+        for (auto& part : parts) part.first -= bos.size();
+      }
+    }
+    tokenizer.EncodeMarkedText(rest, parts, tokens);
+    return xpcom::Result::Ok;
+  }
+
   std::shared_ptr<LoadedModelData> data_;
 };
 
@@ -1144,6 +1271,12 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       return xpcom::Result::ErrNotImplemented;
     }
     data->chat_template = llm::DetectChatTemplate(gguf);
+    for (auto [key, jinja] : {std::pair{"tokenizer.chat_template", &data->jinja},
+                              std::pair{"tokenizer.chat_template.tool_use", &data->jinja_with_tools}}) {
+      const auto* meta = gguf.FindMeta(key);
+      const std::string* source = meta != nullptr ? meta->AsString() : nullptr;
+      if (source != nullptr) jinja->source = *source;
+    }
     data->info.bos_token_id = data->tokenizer.BosId();
     data->info.eos_token_id = data->tokenizer.EosId();
     data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());

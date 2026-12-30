@@ -474,8 +474,36 @@ jobs:
             python3 scripts/verify_chat_format.py \
               --litenpu-runner ./build/test_real_gguf \
               --llama-dir "${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800" \
-              --model "$HOME/.cache/litenpu-real-gguf/$model.gguf"
+              --model "$HOME/.cache/litenpu-real-gguf/$model.gguf" --builtin-format
           done
+      # The templates of other models, with the vocabulary of this one.
+      - name: Verify other chat templates against llama.cpp
+        run: |
+          set -euo pipefail
+          TEMPLATE_DIR="${RUNNER_TEMP:-/tmp}/litenpu-chat-templates"
+          mkdir -p "$TEMPLATE_DIR"
+          cat > "$TEMPLATE_DIR/sums" <<'EOF'
+          ecd6ae513fe103f0eb62e8ab5bfa8d0fe45c1074fa398b089c93a7e70c15cfd6  google-gemma-2-2b-it.jinja
+          85a08664d16d8f3be4416c92427b3ac10df1024ac566cc0b4bc3bab409393f98  google-gemma-4-31B-it.jinja
+          e4676cb56dffea7782fd3e2b577cfaf1e123537e6ef49b3ec7caa6c095c62272  mistralai-Mistral-Nemo-Instruct-2407.jinja
+          5b8f31f11198696548d544dbe424a3c1ef244d00a475f4e1bffb351fda085608  Mistral-Small-3.2-24B-Instruct-2506.jinja
+          a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146  openai-gpt-oss-120b.jinja
+          d9f5f351b276cf9e81d009db08830db7d38e94927aecd09a7beb43e2aafee94e  deepseek-ai-DeepSeek-V3.1.jinja
+          7ce09d55d3690e06c70b5c07228cc7e8c99c43a23cdc027762be4011efcdea6c  NousResearch-Hermes-3-Llama-3.1-8B-tool_use.jinja
+          d287fb2edf144207f868ae1b282755dc19db2a3f1c5b3a3d57e9e5abffa98392  Qwen3-Coder.jinja
+          EOF
+          args=()
+          while read -r _ name; do
+            curl -fsSL --retry 3 --retry-delay 5 -o "$TEMPLATE_DIR/$name" \
+              "https://raw.githubusercontent.com/ggml-org/llama.cpp/b13800/models/templates/$name"
+            args+=(--template-file "$TEMPLATE_DIR/$name")
+          done < "$TEMPLATE_DIR/sums"
+          (cd "$TEMPLATE_DIR" && sha256sum --quiet -c sums)
+          python3 scripts/verify_chat_format.py \
+            --litenpu-runner ./build/test_real_gguf \
+            --llama-dir "${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800" \
+            --model "$HOME/.cache/litenpu-real-gguf/Qwen3-0.6B-Q4_K_M.gguf" \
+            --no-tools google-gemma-2-2b-it.jinja "${args[@]}"
       - name: Smoke-test litenpu_cli on real GGUF
         run: |
           # The second answer needs the first turn.

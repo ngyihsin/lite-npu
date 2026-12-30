@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <type_traits>
@@ -261,6 +262,52 @@ inline xpcom::Result FormatChatToVector(IModel* model,
   out_tokens.resize(count);
   return chat->FormatChat(
       slice, format_name, add_generation_prompt, MutableInt32Slice(out_tokens.data(), count), &count);
+}
+
+// Writes messages as the JSON that ChatFormatParams takes. For tool calls and the like, write the JSON yourself.
+inline std::string ChatMessagesToJson(const std::vector<ChatMessage>& messages) {
+  std::string json = "[";
+  for (const ChatMessage& m : messages) {
+    if (json.size() > 1u) json += ",";
+    json += "{\"role\":\"";
+    json += m.role == ChatRole::System ? "system" : m.role == ChatRole::User ? "user" : "assistant";
+    json += "\",\"content\":\"";
+    for (const char c : m.content.ToStd()) {
+      if (static_cast<unsigned char>(c) < 0x20u) {
+        constexpr char kHex[] = "0123456789abcdef";
+        json += "\\u00";
+        json += kHex[static_cast<unsigned char>(c) >> 4];
+        json += kHex[static_cast<unsigned char>(c) & 15u];
+        continue;
+      }
+      if (c == '"' || c == '\\') json += '\\';
+      json += c;
+    }
+    json += "\"}";
+  }
+  return json + "]";
+}
+
+// Lays out a conversation with the model's own Jinja template, through IChatTemplateExExt.
+inline xpcom::Result FormatChatExToVector(IModel* model,
+                                          ChatFormatParams params,
+                                          std::vector<int32_t>& out_tokens,
+                                          std::string* out_error = nullptr,
+                                          std::string* out_text = nullptr) {
+  XPCOM_ENSURE_ARG_POINTER(model);
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto chat = xpcom::QueryInterface<IChatTemplateExExt>(model, &hr);
+  if (!chat) return hr;
+  xpcom::ComPtr<xpcom::IBuffer> tokens;
+  xpcom::ComPtr<xpcom::IBuffer> text;
+  xpcom::ComPtr<xpcom::IBuffer> error;
+  hr = chat->FormatChatEx(&params, tokens.Put(), text.Put(), error.Put());
+  if (out_error != nullptr) *out_error = error ? error->ToString() : std::string();
+  if (xpcom::Failed(hr)) return hr;
+  if (out_text != nullptr) *out_text = text->ToString();
+  out_tokens.resize(tokens->Size() / sizeof(int32_t));
+  if (!out_tokens.empty()) std::memcpy(out_tokens.data(), tokens->Data(), tokens->Size());
+  return hr;
 }
 
 // Like GenerateWithCallback, through IGenerationExt. The token ID is -1 in a last call that only delivers

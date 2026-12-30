@@ -88,7 +88,9 @@ void PrintUsage(const char* argv0) {
             << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
             << "       " << argv0
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
-            << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n";
+            << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n"
+            << "       " << argv0 << " --model <path.gguf> --format-chat-json < NUL-separated groups of 5: messages,"
+            << " tools, variables (JSON), template (empty = the model's own), flags (g = generation prompt, t = thinking)\n";
 }
 
 std::vector<std::string> ReadNulSeparatedStdin();
@@ -115,6 +117,38 @@ int PrintChatTokens(const std::string& model_path) {
   }
   for (size_t i = 0; i < tokens.size(); ++i) std::cout << (i > 0 ? "," : "[") << tokens[i];
   std::cout << "]\n";
+  return 0;
+}
+
+// For each request on stdin, prints a line with the token IDs of the conversation, or with "error: " and the reason.
+int PrintJinjaChatTokens(const std::string& model_path) {
+  const std::vector<std::string> fields = ReadNulSeparatedStdin();
+  auto rt = sdk::AcquireRuntime();
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  if (!model) {
+    std::cerr << "Cannot load " << model_path << "\n";
+    return 1;
+  }
+  for (size_t i = 0; i + 4 < fields.size(); i += 5) {
+    ChatFormatParams params{};
+    params.messages_json = fields[i];
+    params.tools_json = fields[i + 1];
+    params.variables_json = fields[i + 2];
+    params.template_source = fields[i + 3];
+    params.add_generation_prompt = fields[i + 4].find('g') != std::string::npos ? 1u : 0u;
+    params.enable_thinking = fields[i + 4].find('t') != std::string::npos ? 1u : 0u;
+    std::vector<int32_t> tokens;
+    std::string error;
+    if (xpcom::Failed(sdk::FormatChatExToVector(model.Get(), params, tokens, &error))) {
+      std::replace(error.begin(), error.end(), '\n', ' ');
+      std::cout << "error: " << error << "\n";
+      continue;
+    }
+    std::cout << "[";
+    for (size_t k = 0; k < tokens.size(); ++k) std::cout << (k > 0 ? "," : "") << tokens[k];
+    std::cout << "]\n";
+  }
   return 0;
 }
 
@@ -199,6 +233,7 @@ int main(int argc, char** argv) {
   std::string logits_out;
   std::string kv_type = "F32";
   bool format_chat = false;
+  bool format_chat_json = false;
   size_t n_last = 0;
   std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
@@ -227,6 +262,8 @@ int main(int argc, char** argv) {
       kv_type = argv[++i];
     } else if (arg == "--format-chat") {
       format_chat = true;
+    } else if (arg == "--format-chat-json") {
+      format_chat_json = true;
     } else if (arg == "--last" && i + 1 < argc) {
       n_last = static_cast<size_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
@@ -247,8 +284,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (format_chat && !model_path.empty()) {
-    const int rc = PrintChatTokens(model_path);
+  if ((format_chat || format_chat_json) && !model_path.empty()) {
+    const int rc = format_chat ? PrintChatTokens(model_path) : PrintJinjaChatTokens(model_path);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
   if (prompts_stdin) {

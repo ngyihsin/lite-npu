@@ -6,6 +6,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "llm/gguf.hpp"
@@ -31,6 +32,11 @@ class GgufTokenizer {
   // Appends text encoded so that it contains no control tokens, whatever it spells. Appended after nothing or
   // after a control token.
   void EncodePlainText(std::string_view text, std::vector<int32_t>& out) const;
+  // As above, but a control token may come from text that lies wholly inside one of the parts of text whose flag is
+  // true. Each part ends at the given place, where the next one starts.
+  void EncodeMarkedText(std::string_view text,
+                        const std::vector<std::pair<size_t, bool>>& parts,
+                        std::vector<int32_t>& out) const;
   // Returns the ID of a token spelled exactly like this, or -1.
   int32_t FindToken(std::string_view name) const;
   std::string Decode(const int32_t* tokens, size_t count, bool skip_special = false) const;
@@ -57,12 +63,16 @@ class GgufTokenizer {
 
   void FixTokenTypes();
   void SetStripping(const GgufFile& gguf);
-  void EncodeText(std::string_view text, bool parse_control, std::vector<int32_t>& out) const;
+  void EncodeText(std::string_view text,
+                  const std::vector<std::pair<size_t, bool>>& parts,
+                  std::vector<int32_t>& out) const;
   void EncodeBpeSegment(std::string_view segment, std::vector<int32_t>& out) const;
   void EncodeSpmSegment(std::string_view segment,
                         bool add_leading_space,
                         std::vector<int32_t>& out) const;
-  void EncodeGreedySegment(std::string_view segment, bool parse_control, std::vector<int32_t>& out) const;
+  void EncodeGreedySegment(std::string_view segment,
+                           const std::vector<std::pair<size_t, bool>>& parts,
+                           std::vector<int32_t>& out) const;
   // Finds a token that ordinary text may become, so never a control token. Returns -1 if there is none.
   int32_t FindTextToken(const std::string& name) const;
   bool IsControlToken(int32_t id) const noexcept;

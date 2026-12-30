@@ -23,6 +23,7 @@ interface IQnnContext;
 interface IQnnBackend;
 interface IRoPEFreqExt;
 interface IChatTemplateExt;
+interface IChatTemplateExExt;
 interface IGenerationExt;
 interface IModelContextExt;
 interface IKvCacheExt;
@@ -316,4 +317,17 @@ interface IModelLoaderExt : ISupports {
   /// Like IModelLoader::LoadFromFile, with more options. With lock_memory, fails with ErrOutOfMemory if the
   /// system does not allow locking that much, and with ErrNotImplemented if the device cannot use mapped weights.
   Result LoadFromFileEx(in INpuDevice* device, in StringView gguf_path, in ModelLoadExParams* params, out IModel* out_model);
+};
+
+/// Extension interface queried via QueryInterface on IModel. Runs the Jinja chat template in the model file.
+[uuid("8f10a100-1111-4000-8000-00000000001b")]
+interface IChatTemplateExExt : ISupports {
+  /// Fails with ErrNotFound if the model has no chat template.
+  Result GetTemplateSource(out IBuffer* out_source) const;
+
+  /// Lays out a conversation as token IDs, stored as int32 in out_tokens. Only text that the template itself
+  /// writes can become a control token: text from messages, tools and variables never does. out_text gets the
+  /// same as text. It fails with ErrNotFound without a template, with ErrInvalidArg for bad JSON, and with
+  /// ErrFailure if the template fails. out_error then gets the reason. Each of the three may be null.
+  Result FormatChatEx(in ChatFormatParams* params, out IBuffer* out_tokens, out IBuffer* out_text, out IBuffer* out_error) const;
 };
