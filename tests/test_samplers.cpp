@@ -368,6 +368,9 @@ TEST_CASE(SamplerParametersAreChecked) {
     p = Params(SamplerKind::Penalties);
     p.repeat_penalty = 0.0f;
     EXPECT_EQ(s.ErrorOf(p), "repeat_penalty must be more than 0");
+    p = Params(SamplerKind::Temperature);
+    p.dynatemp_exponent = -1.0f;
+    EXPECT_EQ(s.ErrorOf(p), "dynatemp_exponent must not be negative");
     p = Params(SamplerKind::Dry);
     p.dry_base = 0.5f;
     EXPECT_EQ(s.ErrorOf(p), "dry_base must be at least 1");

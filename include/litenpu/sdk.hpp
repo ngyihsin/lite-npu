@@ -324,6 +324,31 @@ inline xpcom::ComPtr<IChatReplyParser> CreateReplyParser(IModel* model,
   return parser;
 }
 
+// Creates the sampler for GenerationExParams::grammar from a grammar in GBNF. With triggers, it only starts at the first
+// of them, see SamplerParams.
+inline xpcom::ComPtr<ISampler> CreateGrammar(IModel* model,
+                                             xpcom::StringView grammar,
+                                             xpcom::Result* out_result = nullptr,
+                                             std::string* out_error = nullptr,
+                                             const std::vector<std::string>& trigger_words = {}) {
+  xpcom::Result hr = xpcom::Result::ErrInvalidPointer;
+  xpcom::ComPtr<ISampler> sampler;
+  xpcom::ComPtr<xpcom::IBuffer> error;
+  xpcom::ComPtr<ISamplerFactoryExt> factory;
+  if (model != nullptr) factory = xpcom::QueryInterface<ISamplerFactoryExt>(model, &hr);
+  if (factory) {
+    const std::vector<xpcom::StringView> words(trigger_words.begin(), trigger_words.end());
+    SamplerParams params{};
+    params.kind = SamplerKind::Grammar;
+    params.grammar = grammar;
+    params.grammar_trigger_words = StringViewSlice(words.data(), words.size());
+    hr = factory->CreateSampler(&params, sampler.Put(), error.Put());
+  }
+  if (out_error != nullptr) *out_error = error ? error->ToString() : std::string();
+  if (out_result != nullptr) *out_result = hr;
+  return sampler;
+}
+
 // Creates a chain with these samplers, through ISamplerFactoryExt. The last one should select a token.
 inline xpcom::ComPtr<ISamplerChain> CreateSamplerChain(IModel* model,
                                                        const std::vector<SamplerParams>& samplers,

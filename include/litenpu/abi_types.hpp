@@ -660,6 +660,7 @@ enum class SamplerKind : uint32_t {
   Distribution = 12,  // seed: a random token, according to the probabilities
   Mirostat = 13,      // mirostat_*, seed: a random token, with a constant surprise on average
   MirostatV2 = 14,    // the same, version 2
+  Grammar = 15,       // grammar*: only leaves tokens that fit a grammar
 };
 
 // For ISamplerFactoryExt::CreateSampler. All of it is read during the call and not kept.
@@ -690,6 +691,10 @@ struct SamplerParams {
   uint32_t seed = 42;
   StringViewSlice dry_breakers{};  // texts that no repeated sequence crosses
   TokenBiasSlice logit_bias{};
+  xpcom::StringView grammar{};             // in GBNF, the notation of llama.cpp; the text has to fit the rule "root"
+  // If there are any of these, everything is allowed up to the first one. The grammar starts with it, not after it.
+  StringViewSlice grammar_trigger_words{};  // texts; also names of control tokens
+  Int32Slice grammar_trigger_tokens{};
 };
 
 // Parameters of IGenerationExt::GenerateEx. Always passed by pointer, so fields can be added at the end:
@@ -714,6 +719,11 @@ struct GenerationExParams {
   // Picks the tokens instead of the fields from temperature to repeat_last_n and seed, which are then not used. Only
   // borrowed for the call. GenerateEx first resets it and lets it accept the whole prompt, then each token it picked.
   ISampler* sampler = nullptr;
+  // Limits what the model may write, usually a sampler of the kind Grammar. Borrowed too. GenerateEx resets it and lets
+  // it accept only the new tokens, not the prompt. It is separate from the sampler because it is slow for a whole
+  // vocabulary: it first only checks the token that was picked, and if that is not allowed, one is picked again.
+  // The text then also ends at the model's own end tokens if stop_token_id is another one.
+  ISampler* grammar = nullptr;
 };
 
 // Filled in by IKvCacheExt::GetKvCacheStats. Passed by pointer; the caller sets struct_size.
@@ -983,6 +993,7 @@ static_assert(std::is_standard_layout_v<ContextExParams>);
 static_assert(std::is_trivially_copyable_v<ContextExParams>);
 static_assert(std::is_standard_layout_v<GenerationExParams> && std::is_trivially_copyable_v<GenerationExParams>);
 static_assert(offsetof(GenerationExParams, sampler) == offsetof(GenerationExParams, context_keep) + 4u);
+static_assert(offsetof(GenerationExParams, grammar) == offsetof(GenerationExParams, sampler) + sizeof(void*));
 static_assert(std::is_standard_layout_v<TokenCandidate> && std::is_trivially_copyable_v<TokenCandidate>);
 static_assert(sizeof(TokenCandidate) == 12);
 static_assert(std::is_standard_layout_v<TokenCandidates> && std::is_trivially_copyable_v<TokenCandidates>);
@@ -990,6 +1001,7 @@ static_assert(offsetof(TokenCandidates, data) == 8);
 static_assert(std::is_standard_layout_v<TokenBias> && std::is_trivially_copyable_v<TokenBias>);
 static_assert(std::is_standard_layout_v<SamplerParams> && std::is_trivially_copyable_v<SamplerParams>);
 static_assert(offsetof(SamplerParams, dry_breakers) == 96);
+static_assert(offsetof(SamplerParams, grammar) == 96u + sizeof(StringViewSlice) + sizeof(TokenBiasSlice));
 static_assert(std::is_standard_layout_v<ChatMessage>);
 static_assert(std::is_trivially_copyable_v<ChatMessage>);
 static_assert(std::is_trivially_copyable_v<ChatMessageSlice>);

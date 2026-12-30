@@ -7,6 +7,7 @@
 #include <memory>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -124,7 +125,7 @@ class Sampler {
   virtual ~Sampler() = default;
   // c.selected is -1, and no logit is NaN.
   virtual Result Apply(TokenCandidates& c) = 0;
-  virtual void Accept(int32_t) {}
+  virtual Result Accept(int32_t) { return Result::Ok; }
   virtual void Reset() {}
 };
 
@@ -168,7 +169,10 @@ class PenaltiesSampler final : public Sampler {
     c.sorted = 0u;
     return Result::Ok;
   }
-  void Accept(int32_t token) override { history_.Add(token); }
+  Result Accept(int32_t token) override {
+    history_.Add(token);
+    return Result::Ok;
+  }
   void Reset() override { history_.Clear(); }
 
  private:
@@ -179,6 +183,8 @@ class PenaltiesSampler final : public Sampler {
   std::unordered_map<int32_t, uint32_t> counts_;
 };
 
+constexpr size_t kMaxTriggers = 64;
+constexpr size_t kMaxTriggerBytes = 1024;
 constexpr size_t kMaxBreakers = 64;
 constexpr size_t kMaxBreakerBytes = 40;
 constexpr size_t kMaxBreakerTokens = 20;  // after the first
@@ -238,7 +244,10 @@ class DrySampler final : public Sampler {
     c.sorted = 0u;
     return Result::Ok;
   }
-  void Accept(int32_t token) override { history_.Add(token); }
+  Result Accept(int32_t token) override {
+    history_.Add(token);
+    return Result::Ok;
+  }
   void Reset() override { history_.Clear(); }
 
  private:
@@ -590,6 +599,117 @@ class MirostatSampler final : public Sampler {
   std::mt19937 rng_;
 };
 
+// Bans the tokens that a grammar does not allow. With triggers, it waits for one of them first.
+class GrammarSampler final : public Sampler {
+ public:
+  GrammarSampler(GrammarMatcher matcher,
+                 std::shared_ptr<const GrammarVocab> vocab,
+                 std::vector<std::string> trigger_words,
+                 std::unordered_set<int32_t> trigger_tokens)
+      : matcher_(std::move(matcher)),
+        vocab_(std::move(vocab)),
+        trigger_words_(std::move(trigger_words)),
+        trigger_tokens_(std::move(trigger_tokens)),
+        waiting_(!trigger_words_.empty() || !trigger_tokens_.empty()) {
+    if (trigger_words_.empty()) return;
+    for (const std::string& word : trigger_words_) longest_word_ = std::max(longest_word_, word.size());
+    may_complete_word_.assign(vocab_->Size(), 0u);
+    for (const GrammarVocab::Entry& entry : vocab_->Sorted()) {
+      const std::string_view text = vocab_->Text(entry.id);
+      for (const std::string& word : trigger_words_) {
+        bool completes = text.find(word) != std::string_view::npos;
+        for (size_t n = 1; !completes && n < word.size() && n <= text.size(); ++n) {
+          completes = text.compare(0, n, word, word.size() - n, n) == 0;
+        }
+        if (completes) may_complete_word_[static_cast<size_t>(entry.id)] = 1u;
+      }
+    }
+  }
+
+  Result Apply(TokenCandidates& c) override {
+    // Looking up a few tokens is faster than testing all.
+    const bool all = !waiting_ && c.size > 32u;
+    if (all) matcher_.FindAllowed(allowed_);
+    for (size_t i = 0; i < c.size; ++i) {
+      TokenCandidate& t = c.data[i];
+      if (t.logit == -kInfinity) continue;
+      const bool exists = t.id >= 0 && static_cast<size_t>(t.id) < vocab_->Size();
+      if (exists && (all ? allowed_[static_cast<size_t>(t.id)] != 0u : Allows(t.id))) continue;
+      t.logit = -kInfinity;
+      c.sorted = 0u;
+    }
+    return Result::Ok;
+  }
+
+  Result Accept(int32_t token) override {
+    if (!waiting_) return matcher_.Accept(token) ? Result::Ok : Result::ErrInvalidArg;
+    if (const auto next = Trigger(token)) {
+      if (!next->Fits()) return Result::ErrInvalidArg;
+      matcher_.Set(*next);
+      waiting_ = false;
+      recent_.clear();
+      return Result::Ok;
+    }
+    // Remember what the start of a trigger word can be in.
+    if (vocab_->IsControl(token)) recent_.clear();
+    const std::string_view text = vocab_->Text(token);
+    if (text.empty() || longest_word_ == 0u) return Result::Ok;
+    recent_.push_back(token);
+    size_t length = 0;
+    size_t first = recent_.size();
+    while (first > 0u && length + 1u < longest_word_) length += vocab_->Text(recent_[--first]).size();
+    recent_.erase(recent_.begin(), recent_.begin() + static_cast<std::ptrdiff_t>(first));
+    return Result::Ok;
+  }
+
+  void Reset() override {
+    matcher_.Reset();
+    waiting_ = !trigger_words_.empty() || !trigger_tokens_.empty();
+    recent_.clear();
+  }
+
+ private:
+  bool Allows(int32_t token) {
+    if (!waiting_) return matcher_.Allows(token);
+    const auto next = Trigger(token);
+    return !next || next->Fits();
+  }
+
+  // The state of the grammar if this token is or completes a trigger, which may be one that does not fit.
+  std::optional<GrammarMatcher::State> Trigger(int32_t token) {
+    if (trigger_tokens_.count(token) != 0u) return matcher_.Next(matcher_.Current(), token, vocab_->Text(token));
+    if (longest_word_ == 0u || may_complete_word_[static_cast<size_t>(token)] == 0u) return std::nullopt;
+    std::string text;
+    for (int32_t t : recent_) text += vocab_->Text(t);
+    text += vocab_->Text(token);
+    size_t start = std::string::npos;
+    for (const std::string& word : trigger_words_) start = std::min(start, text.find(word));
+    if (start == std::string::npos) return std::nullopt;
+
+    // The grammar starts with the trigger, maybe in the middle of a token.
+    GrammarMatcher::State state = matcher_.Current();
+    size_t begin = 0;
+    for (size_t i = 0; i <= recent_.size(); ++i) {
+      const int32_t t = i < recent_.size() ? recent_[i] : token;
+      const std::string_view part = vocab_->Text(t);
+      const size_t end = begin + part.size();
+      if (end > start) state = matcher_.Next(state, t, part.substr(start > begin ? start - begin : 0u));
+      begin = end;
+    }
+    return state;
+  }
+
+  GrammarMatcher matcher_;
+  std::shared_ptr<const GrammarVocab> vocab_;
+  std::vector<std::string> trigger_words_;
+  std::unordered_set<int32_t> trigger_tokens_;
+  bool waiting_;
+  size_t longest_word_ = 0;
+  std::vector<uint8_t> may_complete_word_;
+  std::vector<int32_t> recent_;  // the last tokens while waiting
+  std::vector<uint8_t> allowed_;
+};
+
 bool IsValid(const TokenCandidates* c) {
   return c->struct_size >= sizeof(TokenCandidates) && (c->data != nullptr || c->size == 0u) &&
          c->size <= static_cast<size_t>(std::numeric_limits<int32_t>::max());
@@ -614,14 +734,13 @@ class SamplerImpl final : public xpcom::Implements<SamplerImpl, ISampler> {
   }
   XPCOM_METHOD_IMPL(Result) Accept(int32_t token_id) override {
     if (token_id < 0 || static_cast<size_t>(token_id) >= vocab_size_) return Result::ErrInvalidArg;
-    return Try([&] {
-      sampler_->Accept(token_id);
-      return Result::Ok;
-    });
+    return Try([&] { return sampler_->Accept(token_id); });
   }
   XPCOM_METHOD_IMPL(Result) Reset() override {
-    sampler_->Reset();
-    return Result::Ok;
+    return Try([&] {
+      sampler_->Reset();
+      return Result::Ok;
+    });
   }
 
  private:
@@ -702,6 +821,7 @@ std::string FindError(const SamplerParams& p, size_t vocab_size) {
         std::pair{"mirostat_eta", p.mirostat_eta}}) {
     if (!std::isfinite(value)) return std::string(name) + " is not a finite number";
   }
+  if (p.dynatemp_exponent < 0.0f) return "dynatemp_exponent must not be negative";
   if (p.repeat_penalty <= 0.0f) return "repeat_penalty must be more than 0";
   if (p.dry_multiplier < 0.0f) return "dry_multiplier must not be negative";
   if (p.dry_base < 1.0f) return "dry_base must be at least 1";
@@ -722,12 +842,67 @@ std::string FindError(const SamplerParams& p, size_t vocab_size) {
     }
     if (std::isnan(b.bias) || b.bias == kInfinity) return "logit_bias: a bias must be a number or minus infinity";
   }
+  if (p.grammar_trigger_words.data == nullptr && p.grammar_trigger_words.length != 0u) {
+    return "grammar_trigger_words has no data";
+  }
+  if (p.grammar_trigger_words.length > kMaxTriggers) {
+    return "more than " + std::to_string(kMaxTriggers) + " grammar_trigger_words";
+  }
+  for (size_t i = 0; i < p.grammar_trigger_words.length; ++i) {
+    const size_t length = p.grammar_trigger_words.data[i].length;
+    if (length == 0u) return "one of the grammar_trigger_words is empty";
+    if (length > kMaxTriggerBytes) {
+      return "one of the grammar_trigger_words is longer than " + std::to_string(kMaxTriggerBytes) + " bytes";
+    }
+  }
+  if (p.grammar_trigger_tokens.data == nullptr && p.grammar_trigger_tokens.length != 0u) {
+    return "grammar_trigger_tokens has no data";
+  }
+  for (size_t i = 0; i < p.grammar_trigger_tokens.length; ++i) {
+    const int32_t id = p.grammar_trigger_tokens.data[i];
+    if (id < 0 || static_cast<size_t>(id) >= vocab_size) {
+      return "grammar_trigger_tokens: there is no token " + std::to_string(id);
+    }
+  }
   return {};
+}
+
+std::unique_ptr<Sampler> MakeGrammar(const SamplerParams& p,
+                                     const GgufTokenizer& tokenizer,
+                                     std::shared_ptr<const GrammarVocab> vocab,
+                                     std::string& out_error) {
+  Grammar grammar;
+  out_error = grammar.Parse(p.grammar.length != 0u ? std::string_view(p.grammar.data, p.grammar.length) : std::string_view(),
+                            tokenizer);
+  if (!out_error.empty()) {
+    out_error = "grammar: " + out_error;
+    return nullptr;
+  }
+  GrammarMatcher matcher(std::move(grammar), vocab);
+  if (!matcher.IsUsable()) {
+    out_error = "grammar: there are too many ways to start";
+    return nullptr;
+  }
+  std::vector<std::string> words;
+  std::unordered_set<int32_t> tokens(p.grammar_trigger_tokens.data,
+                                     p.grammar_trigger_tokens.data + p.grammar_trigger_tokens.length);
+  for (size_t i = 0; i < p.grammar_trigger_words.length; ++i) {
+    std::string word = p.grammar_trigger_words.data[i].ToString();
+    // The name of a control token never occurs in the text.
+    const int32_t id = tokenizer.FindToken(word);
+    if (id >= 0 && tokenizer.IsControlToken(id)) {
+      tokens.insert(id);
+    } else {
+      words.push_back(std::move(word));
+    }
+  }
+  return std::make_unique<GrammarSampler>(std::move(matcher), std::move(vocab), std::move(words), std::move(tokens));
 }
 
 std::unique_ptr<Sampler> MakeSampler(const SamplerParams& p, const GgufTokenizer& tokenizer, size_t vocab_size) {
   switch (p.kind) {
-    case SamplerKind::None: break;
+    case SamplerKind::None:
+    case SamplerKind::Grammar: break;
     case SamplerKind::Penalties: return std::make_unique<PenaltiesSampler>(p);
     case SamplerKind::Dry: {
       std::vector<std::string> breakers;
@@ -765,6 +940,7 @@ Result CreateSamplerChain(ISamplerChain** out_chain) noexcept {
 
 Result CreateSampler(const GgufTokenizer& tokenizer,
                      size_t vocab_size,
+                     const std::function<std::shared_ptr<const GrammarVocab>()>& grammar_vocab,
                      const SamplerParams* params,
                      ISampler** out_sampler,
                      xpcom::IBuffer** out_error) noexcept {
@@ -781,7 +957,10 @@ Result CreateSampler(const GgufTokenizer& tokenizer,
       SamplerParams p{};
       std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
       error = FindError(p, vocab_size);
-      if (error.empty()) sampler = MakeSampler(p, tokenizer, vocab_size);
+      if (error.empty()) {
+        sampler = p.kind == SamplerKind::Grammar ? MakeGrammar(p, tokenizer, grammar_vocab(), error)
+                                                 : MakeSampler(p, tokenizer, vocab_size);
+      }
       if (error.empty() && !sampler) error = "there is no sampler of this kind";
     }
     if (!sampler) {

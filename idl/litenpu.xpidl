@@ -266,6 +266,9 @@ interface IGenerationExt : ISupports {
   /// If params->sampler is set, it picks the tokens. It is only borrowed for the call. GenerateEx calls its Reset,
   /// then Accept for every token of the prompt, also those reused from the KV cache, and then for each picked token.
   /// Fails with ErrNotFound if the sampler selects no token.
+  /// If params->grammar is set, only what it allows is picked. It is borrowed as well. GenerateEx calls its Reset, and
+  /// then Accept only for the picked tokens, never for the prompt. Fails with ErrNotFound if it allows no token.
+  /// A grammar in params->sampler would get the prompt too, so it has to be in params->grammar.
   Result GenerateEx(in Int32Slice prompt_tokens, in GenerationExParams* params, in ITokenStreamCallback* callback, out IBuffer* out_text, out GenerationStats out_stats);
 
   /// How many prompt tokens the last GenerateEx call took from the KV cache.
@@ -370,6 +373,7 @@ interface ISampler : ISupports {
   Result Apply(in TokenCandidates* candidates);
 
   /// Tells the sampler which token was used. Samplers that look at earlier tokens only know those they accepted.
+  /// A grammar fails with ErrInvalidArg for a token that it does not allow, and stays as it was.
   Result Accept(in int32 token_id);
 
   /// Forgets the accepted tokens, and starts the random numbers again from the seed.
