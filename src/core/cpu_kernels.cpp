@@ -260,14 +260,16 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
   if (k % DataTypeBlockSize(to) != 0u || k % DataTypeBlockSize(from) != 0u) {
     return HTP_STATUS_INVAL_PARAMS;
   }
+  // False for types that can be read but not written, such as Q2_K.
   const auto store_row = [&](const uint8_t* s, uint8_t* d) {
     if (from == to) {
       std::memcpy(d, s, dst_cache.nb[1]);
     } else if (from == DataType::F32) {
-      (void)QuantizeRowFromF32(to, reinterpret_cast<const float*>(s), d, k);
+      return QuantizeRowFromF32(to, reinterpret_cast<const float*>(s), d, k);
     } else {
       DequantizeRowToF32(from, s, reinterpret_cast<float*>(d), k);
     }
+    return true;
   };
 
   // Decide whether start_row indexes axis 2 (KV cache [head_dim, n_kv_heads, max_seq_len, 1])
@@ -288,7 +290,7 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
         uint8_t* d = MutBytePtr(dst_cache) +
                      static_cast<size_t>(static_cast<uint32_t>(start_row) + t) * dst_cache.nb[2] +
                      static_cast<size_t>(h) * dst_cache.nb[1];
-        store_row(s, d);
+        if (!store_row(s, d)) return HTP_STATUS_NO_SUPPORT;
       }
     }
     return HTP_STATUS_OK;
@@ -302,7 +304,7 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
     const uint8_t* s = BytePtr(src_rows) + static_cast<size_t>(r) * src_rows.nb[1];
     uint8_t* d = MutBytePtr(dst_cache) +
                  static_cast<size_t>(static_cast<uint32_t>(start_row) + r) * dst_cache.nb[1];
-    store_row(s, d);
+    if (!store_row(s, d)) return HTP_STATUS_NO_SUPPORT;
   }
   return HTP_STATUS_OK;
 }

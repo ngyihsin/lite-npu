@@ -489,6 +489,133 @@ void QuantizeF32ToQ6_K(const float* src, BlockQ6_K* dst, size_t n_elems) noexcep
   }
 }
 
+namespace {
+
+// Unpacks 32 weights starting at element 32 * group of a row whose value is scale * w + min. The products are
+// exact in double.
+struct WeightGroup {
+  int32_t w[32];
+  double scale[2];  // for the first and last 16 weights
+  double min[2];
+};
+
+WeightGroup UnpackWeightGroup(DataType dt, const void* row, size_t group) noexcept {
+  WeightGroup g{};
+  const auto nibble = [](const uint8_t* q, size_t i) { return (i < 16u) ? (q[i] & 0x0F) : (q[i - 16u] >> 4); };
+  const auto bit = [](const uint8_t* q, size_t i) { return (q[i / 8u] >> (i % 8u)) & 1; };
+  const auto unpack32 = [&](const auto& b, int offset) {
+    g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
+    for (size_t i = 0; i < 32u; ++i) g.w[i] = nibble(b.qs, i) + offset;
+  };
+  // Q4_K / Q5_K store the low nibbles of 32 weights, then the high nibbles, in the same 32 bytes.
+  const auto unpack_k = [&](const auto& b, const uint8_t* qh) {
+    const size_t j = group % 8u;
+    uint64_t scales = 0;
+    uint64_t mins = 0;
+    UnpackScalesMinsK4(b.scales, scales, mins);
+    g.scale[0] = g.scale[1] =
+        static_cast<double>(Fp16ToFp32(b.d)) * static_cast<double>((scales >> (8u * j)) & 0xFFu);
+    g.min[0] = g.min[1] = -static_cast<double>(Fp16ToFp32(b.dmin)) * static_cast<double>((mins >> (8u * j)) & 0xFFu);
+    for (size_t i = 0; i < 32u; ++i) {
+      g.w[i] = (b.qs[(j / 2u) * 32u + i] >> (4u * (j % 2u))) & 0x0F;
+      if (qh != nullptr) g.w[i] |= ((qh[i] >> j) & 1) << 4;
+    }
+  };
+  switch (dt) {
+    case DataType::Q8_0: {
+      const auto& b = static_cast<const BlockQ8_0*>(row)[group];
+      g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
+      for (size_t i = 0; i < 32u; ++i) g.w[i] = b.qs[i];
+      break;
+    }
+    case DataType::Q4_0:
+      unpack32(static_cast<const BlockQ4_0*>(row)[group], -8);
+      break;
+    case DataType::Q4_1: {
+      const auto& b = static_cast<const BlockQ4_1*>(row)[group];
+      unpack32(b, 0);
+      g.min[0] = g.min[1] = static_cast<double>(Fp16ToFp32(b.m));
+      break;
+    }
+    case DataType::Q5_0: {
+      const auto& b = static_cast<const BlockQ5_0*>(row)[group];
+      unpack32(b, -16);
+      for (size_t i = 0; i < 32u; ++i) g.w[i] += bit(b.qh, i) << 4;
+      break;
+    }
+    case DataType::Q5_1: {
+      const auto& b = static_cast<const BlockQ5_1*>(row)[group];
+      unpack32(b, 0);
+      for (size_t i = 0; i < 32u; ++i) g.w[i] += bit(b.qh, i) << 4;
+      g.min[0] = g.min[1] = static_cast<double>(Fp16ToFp32(b.m));
+      break;
+    }
+    case DataType::Q4_K:
+      unpack_k(static_cast<const BlockQ4_K*>(row)[group / 8u], nullptr);
+      break;
+    case DataType::Q5_K: {
+      const auto& b = static_cast<const BlockQ5_K*>(row)[group / 8u];
+      unpack_k(b, b.qh);
+      break;
+    }
+    case DataType::Q6_K: {
+      const auto& b = static_cast<const BlockQ6_K*>(row)[group / 8u];
+      const size_t half = (group % 8u) / 4u;
+      const size_t j = group % 4u;
+      for (size_t i = 0; i < 32u; ++i) {
+        const int lo = (b.ql[half * 64u + (j % 2u) * 32u + i] >> (4u * (j / 2u))) & 0x0F;
+        const int hi = (b.qh[half * 32u + i] >> (2u * j)) & 3;
+        g.w[i] = (lo | (hi << 4)) - 32;
+      }
+      const double d = static_cast<double>(Fp16ToFp32(b.d));
+      g.scale[0] = d * b.scales[(group % 8u) * 2u];
+      g.scale[1] = d * b.scales[(group % 8u) * 2u + 1u];
+      break;
+    }
+    case DataType::Q2_K: {
+      const auto& b = static_cast<const BlockQ2_K*>(row)[group / 8u];
+      const size_t j = group % 8u;
+      for (size_t i = 0; i < 32u; ++i) g.w[i] = (b.qs[(j / 4u) * 32u + i] >> (2u * (j % 4u))) & 3;
+      for (size_t h = 0; h < 2u; ++h) {
+        const uint8_t s = b.scales[2u * j + h];
+        g.scale[h] = static_cast<double>(Fp16ToFp32(b.d)) * (s & 0x0F);
+        g.min[h] = -static_cast<double>(Fp16ToFp32(b.dmin)) * (s >> 4);
+      }
+      break;
+    }
+    case DataType::Q3_K: {
+      const auto& b = static_cast<const BlockQ3_K*>(row)[group / 8u];
+      const size_t j = group % 8u;
+      for (size_t i = 0; i < 32u; ++i) {
+        const int lo = (b.qs[(j / 4u) * 32u + i] >> (2u * (j % 4u))) & 3;
+        g.w[i] = (lo | (((b.hmask[i] >> j) & 1) << 2)) - 4;
+      }
+      for (size_t h = 0; h < 2u; ++h) {
+        g.scale[h] = static_cast<double>(Fp16ToFp32(b.d)) * Q3KScale(b, 2u * j + h);
+      }
+      break;
+    }
+    case DataType::IQ4_NL: {
+      const auto& b = static_cast<const BlockIQ4_NL*>(row)[group];
+      g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
+      for (size_t i = 0; i < 32u; ++i) g.w[i] = kIq4Levels[nibble(b.qs, i)];
+      break;
+    }
+    case DataType::IQ4_XS: {
+      const auto& b = static_cast<const BlockIQ4_XS*>(row)[group / 8u];
+      const size_t j = group % 8u;
+      g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d)) * Iq4XsScale(b, j);
+      for (size_t i = 0; i < 32u; ++i) g.w[i] = kIq4Levels[nibble(b.qs + 16u * j, i)];
+      break;
+    }
+    default:
+      break;
+  }
+  return g;
+}
+
+}  // namespace
+
 void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems) noexcept {
   switch (dt) {
     case DataType::F32: {
@@ -729,6 +856,17 @@ void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems
       }
       return;
     }
+    case DataType::Q2_K:
+    case DataType::Q3_K:
+    case DataType::IQ4_NL:
+    case DataType::IQ4_XS:
+      for (size_t i = 0; i < n_elems; i += kQuantBlockSize) {
+        const WeightGroup g = UnpackWeightGroup(dt, src, i / kQuantBlockSize);
+        for (size_t j = 0; j < kQuantBlockSize && i + j < n_elems; ++j) {
+          dst[i + j] = static_cast<float>(g.scale[j / 16u] * g.w[j] + g.min[j / 16u]);
+        }
+      }
+      return;
     case DataType::I32: {
       const auto* s = static_cast<const int32_t*>(src);
       for (size_t i = 0; i < n_elems; ++i) {
@@ -774,6 +912,10 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
     case DataType::Q6_K:
       QuantizeF32ToQ6_K(src, static_cast<BlockQ6_K*>(dst), n_elems);
       return true;
+    case DataType::Q2_K:
+    case DataType::Q3_K:
+    case DataType::IQ4_NL:
+    case DataType::IQ4_XS:
     case DataType::I32:
       return false;
   }
@@ -1079,6 +1221,17 @@ float VecDotToF32Scalar(DataType weight_type,
       }
       return static_cast<float>(acc);
     }
+    case DataType::Q2_K:
+    case DataType::Q3_K:
+    case DataType::IQ4_NL:
+    case DataType::IQ4_XS:
+      for (size_t i = 0; i < k_elems; i += kQuantBlockSize) {
+        const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, i / kQuantBlockSize);
+        for (size_t j = 0; j < kQuantBlockSize && i + j < k_elems; ++j) {
+          acc += (g.scale[j / 16u] * g.w[j] + g.min[j / 16u]) * static_cast<double>(act_row[i + j]);
+        }
+      }
+      return static_cast<float>(acc);
     case DataType::I32:
       return 0.0f;
   }
@@ -1184,92 +1337,6 @@ bool HasDotProd() noexcept {
 }
 #endif
 
-// Unpacks 32 weights starting at element 32 * group of a row whose value is scale * w + min.
-struct WeightGroup {
-  int32_t w[32];
-  double scale[2];  // for the first and last 16 weights
-  double min;
-};
-
-WeightGroup UnpackWeightGroup(DataType dt, const void* row, size_t group) noexcept {
-  WeightGroup g{};
-  const auto nibble = [](const uint8_t* q, size_t i) { return (i < 16u) ? (q[i] & 0x0F) : (q[i - 16u] >> 4); };
-  const auto bit = [](const uint8_t* q, size_t i) { return (q[i / 8u] >> (i % 8u)) & 1; };
-  const auto unpack32 = [&](const auto& b, int offset) {
-    g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
-    for (size_t i = 0; i < 32u; ++i) g.w[i] = nibble(b.qs, i) + offset;
-  };
-  // Q4_K / Q5_K store the low nibbles of 32 weights, then the high nibbles, in the same 32 bytes.
-  const auto unpack_k = [&](const auto& b, const uint8_t* qh) {
-    const size_t j = group % 8u;
-    uint64_t scales = 0;
-    uint64_t mins = 0;
-    UnpackScalesMinsK4(b.scales, scales, mins);
-    g.scale[0] = g.scale[1] =
-        static_cast<double>(Fp16ToFp32(b.d)) * static_cast<double>((scales >> (8u * j)) & 0xFFu);
-    g.min = -static_cast<double>(Fp16ToFp32(b.dmin)) * static_cast<double>((mins >> (8u * j)) & 0xFFu);
-    for (size_t i = 0; i < 32u; ++i) {
-      g.w[i] = (b.qs[(j / 2u) * 32u + i] >> (4u * (j % 2u))) & 0x0F;
-      if (qh != nullptr) g.w[i] |= ((qh[i] >> j) & 1) << 4;
-    }
-  };
-  switch (dt) {
-    case DataType::Q8_0: {
-      const auto& b = static_cast<const BlockQ8_0*>(row)[group];
-      g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
-      for (size_t i = 0; i < 32u; ++i) g.w[i] = b.qs[i];
-      break;
-    }
-    case DataType::Q4_0:
-      unpack32(static_cast<const BlockQ4_0*>(row)[group], -8);
-      break;
-    case DataType::Q4_1: {
-      const auto& b = static_cast<const BlockQ4_1*>(row)[group];
-      unpack32(b, 0);
-      g.min = static_cast<double>(Fp16ToFp32(b.m));
-      break;
-    }
-    case DataType::Q5_0: {
-      const auto& b = static_cast<const BlockQ5_0*>(row)[group];
-      unpack32(b, -16);
-      for (size_t i = 0; i < 32u; ++i) g.w[i] += bit(b.qh, i) << 4;
-      break;
-    }
-    case DataType::Q5_1: {
-      const auto& b = static_cast<const BlockQ5_1*>(row)[group];
-      unpack32(b, 0);
-      for (size_t i = 0; i < 32u; ++i) g.w[i] += bit(b.qh, i) << 4;
-      g.min = static_cast<double>(Fp16ToFp32(b.m));
-      break;
-    }
-    case DataType::Q4_K:
-      unpack_k(static_cast<const BlockQ4_K*>(row)[group / 8u], nullptr);
-      break;
-    case DataType::Q5_K: {
-      const auto& b = static_cast<const BlockQ5_K*>(row)[group / 8u];
-      unpack_k(b, b.qh);
-      break;
-    }
-    case DataType::Q6_K: {
-      const auto& b = static_cast<const BlockQ6_K*>(row)[group / 8u];
-      const size_t half = (group % 8u) / 4u;
-      const size_t j = group % 4u;
-      for (size_t i = 0; i < 32u; ++i) {
-        const int lo = (b.ql[half * 64u + (j % 2u) * 32u + i] >> (4u * (j / 2u))) & 0x0F;
-        const int hi = (b.qh[half * 32u + i] >> (2u * j)) & 3;
-        g.w[i] = (lo | (hi << 4)) - 32;
-      }
-      const double d = static_cast<double>(Fp16ToFp32(b.d));
-      g.scale[0] = d * b.scales[(group % 8u) * 2u];
-      g.scale[1] = d * b.scales[(group % 8u) * 2u + 1u];
-      break;
-    }
-    default:
-      break;
-  }
-  return g;
-}
-
 }  // namespace
 
 bool Int8ActivationsEnabled() noexcept {
@@ -1312,10 +1379,14 @@ bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept {
     case DataType::Q4_1:
     case DataType::Q5_0:
     case DataType::Q5_1:
+    case DataType::IQ4_NL:
       return Int8ActivationsEnabled() && k_elems % kQuantBlockSize == 0;
     case DataType::Q4_K:
     case DataType::Q5_K:
     case DataType::Q6_K:
+    case DataType::Q2_K:
+    case DataType::Q3_K:
+    case DataType::IQ4_XS:
       return Int8ActivationsEnabled() && k_elems % kQuantKBlockSize == 0;
     default:
       return false;
@@ -1348,11 +1419,14 @@ float VecDotInt8Scalar(DataType weight_type, const void* weight_row, const Int8R
   for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
     const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, b);
     int32_t dot[2] = {0, 0};
+    int32_t sum[2] = {0, 0};
     for (size_t i = 0; i < kQuantBlockSize; ++i) {
-      dot[i / 16u] += g.w[i] * act.qs[b * kQuantBlockSize + i];
+      const int32_t a = act.qs[b * kQuantBlockSize + i];
+      dot[i / 16u] += g.w[i] * a;
+      sum[i / 16u] += a;
     }
-    acc += static_cast<double>(act.scales[b]) * (g.scale[0] * dot[0] + g.scale[1] * dot[1]) +
-           g.min * static_cast<double>(act.sums[b]);
+    acc += static_cast<double>(act.scales[b]) *
+           (g.scale[0] * dot[0] + g.scale[1] * dot[1] + g.min[0] * sum[0] + g.min[1] * sum[1]);
   }
   return static_cast<float>(acc);
 }

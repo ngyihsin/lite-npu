@@ -156,6 +156,88 @@ inline float DotBlocksQ6K(const void* row, const Int8Row& act, size_t k) noexcep
   return HsumPs8(acc);
 }
 
+// 256 weights as signed bytes, with a scale and an offset for every 16: value = scale * w + min.
+struct AvxWeights256 {
+  __m256i w[8];
+  alignas(32) float scale[16];
+  alignas(32) float min[16];  // only set for Q2_K
+};
+
+inline __m256i Iq4Lookup(const uint8_t* q) noexcept {
+  const __m256i levels = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kIq4Levels)));
+  return _mm256_shuffle_epi8(levels, UnpackNibbles(q));
+}
+
+// The 2-bit fields of 32 weights, for group g of a block with 64 bytes of them.
+inline __m256i Unpack2Bits(const uint8_t* qs, size_t g) noexcept {
+  const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + (g / 4u) * 32u));
+  return _mm256_and_si256(_mm256_srli_epi16(raw, static_cast<int>(2u * (g % 4u))), _mm256_set1_epi8(3));
+}
+
+inline void Unpack256(const BlockQ2_K& b, AvxWeights256& out) noexcept {
+  const float d = AvxHalfToFloat(b.d);
+  const float dmin = AvxHalfToFloat(b.dmin);
+  for (size_t g = 0; g < 8u; ++g) out.w[g] = Unpack2Bits(b.qs, g);
+  for (size_t i = 0; i < 16u; ++i) {
+    out.scale[i] = d * static_cast<float>(b.scales[i] & 0x0F);
+    out.min[i] = -dmin * static_cast<float>(b.scales[i] >> 4);
+  }
+}
+
+inline void Unpack256(const BlockQ3_K& b, AvxWeights256& out) noexcept {
+  const float d = AvxHalfToFloat(b.d);
+  const __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.hmask));
+  for (size_t g = 0; g < 8u; ++g) {
+    const __m256i bit = _mm256_set1_epi8(static_cast<char>(1u << g));
+    // Subtract 4 where the high bit is clear.
+    const __m256i clear = _mm256_cmpeq_epi8(_mm256_and_si256(high, bit), _mm256_setzero_si256());
+    out.w[g] = _mm256_sub_epi8(Unpack2Bits(b.qs, g), _mm256_and_si256(clear, _mm256_set1_epi8(4)));
+  }
+  for (size_t i = 0; i < 16u; ++i) out.scale[i] = d * static_cast<float>(Q3KScale(b, i));
+}
+
+inline void Unpack256(const BlockIQ4_XS& b, AvxWeights256& out) noexcept {
+  const float d = AvxHalfToFloat(b.d);
+  for (size_t g = 0; g < 8u; ++g) {
+    out.w[g] = Iq4Lookup(b.qs + 16u * g);
+    out.scale[2u * g] = out.scale[2u * g + 1u] = d * static_cast<float>(Iq4XsScale(b, g));
+  }
+}
+
+// Q2_K, Q3_K and IQ4_XS.
+template <typename Block>
+inline float DotBlocks256(const void* row, const Int8Row& act, size_t k) noexcept {
+  constexpr bool kHasMins = sizeof(Block) == sizeof(BlockQ2_K);
+  const auto* blocks = static_cast<const Block*>(row);
+  __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+  AvxWeights256 u;
+  for (size_t b = 0; b < k / kQuantKBlockSize; ++b) {
+    PrefetchWeights(blocks + b, sizeof(blocks[b]));
+    Unpack256(blocks[b], u);
+    for (size_t g = 0; g < 8u; ++g) {
+      const __m256i a = LoadAct(act, b * kQuantKBlockSize + g * 32u);
+      const auto per_half = [&](const float* v) {  // v[0] for the first 16 weights, v[1] for the others
+        return _mm256_set_m128(_mm_set1_ps(v[2u * g + 1u]), _mm_set1_ps(v[2u * g]));
+      };
+      __m256 sum = _mm256_mul_ps(per_half(u.scale), DotS8S8(u.w[g], a));
+      if constexpr (kHasMins) sum = _mm256_fmadd_ps(per_half(u.min), DotU8S8(_mm256_set1_epi8(1), a), sum);
+      acc[g & 1u] = _mm256_fmadd_ps(_mm256_set1_ps(act.scales[b * 8u + g]), sum, acc[g & 1u]);
+    }
+  }
+  return HsumPs8(_mm256_add_ps(acc[0], acc[1]));
+}
+
+inline float DotBlocksIq4Nl(const void* row, const Int8Row& act, size_t k) noexcept {
+  const auto* blocks = static_cast<const BlockIQ4_NL*>(row);
+  __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+  for (size_t b = 0; b < k / kQuantBlockSize; ++b) {
+    PrefetchWeights(blocks + b, sizeof(blocks[b]));
+    const __m256 dot = DotS8S8(Iq4Lookup(blocks[b].qs), LoadAct(act, b * kQuantBlockSize));
+    acc[b & 1u] = _mm256_fmadd_ps(_mm256_set1_ps(AvxHalfToFloat(blocks[b].d) * act.scales[b]), dot, acc[b & 1u]);
+  }
+  return HsumPs8(_mm256_add_ps(acc[0], acc[1]));
+}
+
 inline float DotBlocksQ8_0(const void* row, const Int8Row& act, size_t k) noexcept {
   const auto* blocks = static_cast<const BlockQ8_0*>(row);
   __m256 acc = _mm256_setzero_ps();
@@ -194,6 +276,14 @@ inline float VecDotInt8Avx2Impl(DataType weight_type, const void* row, const Int
       return DotBlocksK<BlockQ5_K>(row, act, k);
     case DataType::Q6_K:
       return DotBlocksQ6K(row, act, k);
+    case DataType::Q2_K:
+      return DotBlocks256<BlockQ2_K>(row, act, k);
+    case DataType::Q3_K:
+      return DotBlocks256<BlockQ3_K>(row, act, k);
+    case DataType::IQ4_NL:
+      return DotBlocksIq4Nl(row, act, k);
+    case DataType::IQ4_XS:
+      return DotBlocks256<BlockIQ4_XS>(row, act, k);
     default:
       return 0.0f;
   }

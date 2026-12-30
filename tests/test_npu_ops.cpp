@@ -635,6 +635,7 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   const auto unknown = static_cast<DataType>(999);
   EXPECT_EQ(set_rows(unknown, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
   EXPECT_EQ(set_rows(unknown, unknown, 64), HTP_STATUS_NO_SUPPORT);
+  EXPECT_EQ(set_rows(DataType::IQ4_NL, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);  // can only be read
 
   const auto attend = [&](DataType k, DataType v, uint32_t dim, int32_t window = 0, int32_t start = 0) {
     HtpOpDesc op{};
@@ -659,14 +660,15 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
 }
 
 constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,
-                                         DataType::Q5_1, DataType::Q4_K, DataType::Q5_K, DataType::Q6_K};
+                                         DataType::Q5_1, DataType::Q4_K, DataType::Q5_K, DataType::Q6_K,
+                                         DataType::Q2_K, DataType::Q3_K, DataType::IQ4_NL, DataType::IQ4_XS};
 
 TEST_CASE(Int8ActivationKernelsMatchReference) {
   std::mt19937 rng(7);
   std::uniform_int_distribution<int> byte(0, 255);
   std::normal_distribution<float> normal;
   for (DataType dt : kInt8WeightTypes) {
-    const size_t block = (dt == DataType::Q4_K || dt == DataType::Q5_K || dt == DataType::Q6_K) ? 256u : 32u;
+    const size_t block = DataTypeBlockSize(dt);
     for (size_t blocks : {1u, 2u, 3u, 7u}) {
       const size_t k = block * blocks;
       const size_t row_bytes = static_cast<size_t>(ComputeRowBytes(dt, k));
@@ -679,7 +681,10 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
         const uint16_t d = core::Fp32ToFp16(0.01f * static_cast<float>(b + 1));
         const uint16_t m = core::Fp32ToFp16(-0.02f * static_cast<float>(b + 1));
         uint8_t* p = w.data() + b * block_bytes;
-        std::memcpy(dt == DataType::Q6_K ? p + block_bytes - 2 : p, &d, 2);
+        const bool scale_last = dt == DataType::Q6_K || dt == DataType::Q3_K;
+        const size_t at = scale_last ? block_bytes - 2 : dt == DataType::Q2_K ? block_bytes - 4 : 0;
+        std::memcpy(p + at, &d, 2);
+        if (dt == DataType::Q2_K) std::memcpy(p + at + 2, &m, 2);
         if (dt == DataType::Q4_1 || dt == DataType::Q5_1 || dt == DataType::Q4_K || dt == DataType::Q5_K) {
           std::memcpy(p + 2, &m, 2);
         }
@@ -695,6 +700,20 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
       EXPECT_TRUE(qs == qs_ref);
       EXPECT_TRUE(scales == scales_ref);
       EXPECT_TRUE(sums == sums_ref);
+
+      // The F32 activation kernels, also with an incomplete last block.
+      for (size_t n : {k, k - 13u, k - 32u}) {
+        double size = 1e-3;
+        std::vector<float> values(k);
+        core::DequantizeRowToF32(dt, w.data(), values.data(), k);
+        double exact = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+          exact += static_cast<double>(values[i]) * x[i];
+          size += std::fabs(static_cast<double>(values[i]) * x[i]);
+        }
+        EXPECT_NEAR(core::VecDotToF32Scalar(dt, w.data(), x.data(), n), exact, size * 2e-6);
+        EXPECT_NEAR(core::VecDotToF32(dt, w.data(), x.data(), n), exact, size * 2e-6);
+      }
 
       // Reference: the exact F32 kernel applied to the rounded activations.
       std::vector<float> rounded(k), wf(k);
@@ -714,6 +733,44 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
       EXPECT_NEAR(core::VecDotInt8Neon(dt, w.data(), act, k), ref, tol);
 #endif
     }
+  }
+}
+
+// Hashes of the values that llama.cpp's gguf Python package gives for the same bytes.
+TEST_CASE(ExpandedWeightsMatchGgufPackage) {
+  struct Case {
+    DataType dt;
+    int scale_at;
+    int min_at;
+    uint32_t hash;
+  };
+  const Case cases[] = {
+      {DataType::Q2_K, 80, 82, 0x8CC9A8B8u},
+      {DataType::Q3_K, 108, -1, 0xA2714732u},
+      {DataType::IQ4_NL, 0, -1, 0xBD766F72u},
+      {DataType::IQ4_XS, 0, -1, 0x301A3AB2u},
+  };
+  for (const Case& c : cases) {
+    const size_t block_bytes = DataTypeBlockBytes(c.dt);
+    const size_t n = 2u * DataTypeBlockSize(c.dt);
+    std::vector<uint8_t> row(2u * block_bytes);
+    for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<uint8_t>(i * 167u + 13u + (i >> 3) * 59u);
+    for (size_t b = 0; b < 2u; ++b) {
+      const uint8_t scale[2] = {0x3B, 0x2C};
+      const uint8_t min[2] = {0xA7, 0xB1};
+      std::memcpy(&row[b * block_bytes + static_cast<size_t>(c.scale_at)], scale, 2);
+      if (c.min_at >= 0) std::memcpy(&row[b * block_bytes + static_cast<size_t>(c.min_at)], min, 2);
+    }
+    std::vector<float> values(n);
+    core::DequantizeRowToF32(c.dt, row.data(), values.data(), n);
+    uint32_t hash = 2166136261u;
+    for (float v : values) {
+      v += 0.0f;  // -0 and 0 count as equal
+      uint32_t bits = 0;
+      std::memcpy(&bits, &v, 4);
+      for (int i = 0; i < 4; ++i) hash = (hash ^ ((bits >> (8 * i)) & 0xFFu)) * 16777619u;
+    }
+    EXPECT_EQ(hash, c.hash);
   }
 }
 

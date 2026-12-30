@@ -53,9 +53,13 @@ enum GgmlTensorType : uint32_t {
   GGML_TYPE_Q5_0 = 6,
   GGML_TYPE_Q5_1 = 7,
   GGML_TYPE_Q8_0 = 8,
+  GGML_TYPE_Q2_K = 10,
+  GGML_TYPE_Q3_K = 11,
   GGML_TYPE_Q4_K = 12,
   GGML_TYPE_Q5_K = 13,
   GGML_TYPE_Q6_K = 14,
+  GGML_TYPE_IQ4_NL = 20,
+  GGML_TYPE_IQ4_XS = 23,
   GGML_TYPE_I32 = 26,
   GGML_TYPE_BF16 = 30,
 };
@@ -117,6 +121,18 @@ bool MapGgmlType(uint32_t t, DataType& out) noexcept {
     case GGML_TYPE_Q6_K:
       out = DataType::Q6_K;
       return true;
+    case GGML_TYPE_Q2_K:
+      out = DataType::Q2_K;
+      return true;
+    case GGML_TYPE_Q3_K:
+      out = DataType::Q3_K;
+      return true;
+    case GGML_TYPE_IQ4_NL:
+      out = DataType::IQ4_NL;
+      return true;
+    case GGML_TYPE_IQ4_XS:
+      out = DataType::IQ4_XS;
+      return true;
     case GGML_TYPE_I32:
       out = DataType::I32;
       return true;
@@ -150,6 +166,14 @@ uint32_t ToGgmlType(DataType dt) noexcept {
       return GGML_TYPE_Q5_K;
     case DataType::Q6_K:
       return GGML_TYPE_Q6_K;
+    case DataType::Q2_K:
+      return GGML_TYPE_Q2_K;
+    case DataType::Q3_K:
+      return GGML_TYPE_Q3_K;
+    case DataType::IQ4_NL:
+      return GGML_TYPE_IQ4_NL;
+    case DataType::IQ4_XS:
+      return GGML_TYPE_IQ4_XS;
     case DataType::I32:
       return GGML_TYPE_I32;
     case DataType::BF16:

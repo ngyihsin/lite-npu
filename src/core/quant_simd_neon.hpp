@@ -7,6 +7,8 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 
+#include "core/quant_unpack_neon.hpp"
+
 namespace litenpu::core::detail {
 
 inline void GetScaleMinK4Neon(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
@@ -73,6 +75,43 @@ inline uint8x16_t Expand16BitsToMask0x10Neon(uint32_t bits16) noexcept {
   const uint8x16_t mask = vld1q_u8(kBitMask);
   const uint8x16_t eq = vtstq_u8(bytes, mask);
   return vandq_u8(eq, vdupq_n_u8(0x10));
+}
+
+// Q2_K, Q3_K and IQ4_XS.
+template <typename Block>
+inline float VecDotBlocks256Neon(DataType dt, const void* row, const float* x, size_t k) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
+  const size_t full = k / kQuantKBlockSize;
+  float32x4_t acc = vdupq_n_f32(0.0f);
+  NeonWeights256 u;
+  for (size_t b = 0; b < full; ++b) {
+    NeonUnpack256(blocks[b], u);
+    for (size_t i = 0; i < 16u; ++i) {
+      const float* xi = x + b * kQuantKBlockSize + i * 16u;
+      acc = vfmaq_n_f32(acc, DotS8x16Neon(u.w[i], xi), u.scale[i]);
+      if constexpr (sizeof(Block) == sizeof(BlockQ2_K)) {
+        const float32x4_t sum = vaddq_f32(vaddq_f32(vld1q_f32(xi), vld1q_f32(xi + 4)),
+                                          vaddq_f32(vld1q_f32(xi + 8), vld1q_f32(xi + 12)));
+        acc = vfmaq_n_f32(acc, sum, u.min[i]);
+      }
+    }
+  }
+  const size_t done = full * kQuantKBlockSize;
+  return vaddvq_f32(acc) + (done < k ? VecDotToF32Scalar(dt, blocks + full, x + done, k - done) : 0.0f);
+}
+
+inline float VecDotIq4NlNeon(const BlockIQ4_NL* blocks, const float* x, size_t k) noexcept {
+  const size_t full = k / kQuantBlockSize;
+  float32x4_t acc = vdupq_n_f32(0.0f);
+  for (size_t b = 0; b < full; ++b) {
+    const int8x16x2_t w = NeonIq4Lookup(blocks[b].qs);
+    const float* xb = x + b * kQuantBlockSize;
+    acc = vfmaq_n_f32(acc, vaddq_f32(DotS8x16Neon(w.val[0], xb), DotS8x16Neon(w.val[1], xb + 16)),
+                      Fp16ToFp32(blocks[b].d));
+  }
+  const size_t done = full * kQuantBlockSize;
+  return vaddvq_f32(acc) +
+         (done < k ? VecDotToF32Scalar(DataType::IQ4_NL, blocks + full, x + done, k - done) : 0.0f);
 }
 
 inline float VecDotToF32Neon(DataType weight_type,
@@ -404,6 +443,14 @@ inline float VecDotToF32Neon(DataType weight_type,
       return vaddvq_f32(vaddq_f32(acc0, acc1)) +
              VecDotToF32Scalar(DataType::F16, w + i, act_row + i, k_elems - i);
     }
+    case DataType::Q2_K:
+      return VecDotBlocks256Neon<BlockQ2_K>(weight_type, weight_row, act_row, k_elems);
+    case DataType::Q3_K:
+      return VecDotBlocks256Neon<BlockQ3_K>(weight_type, weight_row, act_row, k_elems);
+    case DataType::IQ4_XS:
+      return VecDotBlocks256Neon<BlockIQ4_XS>(weight_type, weight_row, act_row, k_elems);
+    case DataType::IQ4_NL:
+      return VecDotIq4NlNeon(static_cast<const BlockIQ4_NL*>(weight_row), act_row, k_elems);
     case DataType::I32:
       return VecDotToF32Scalar(weight_type, weight_row, act_row, k_elems);
   }

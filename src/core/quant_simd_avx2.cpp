@@ -380,6 +380,44 @@ float VecDotQ5_KAvx2(const BlockQ5_K* blocks, const float* x, size_t k) noexcept
   return total;
 }
 
+// Q2_K, Q3_K and IQ4_XS.
+template <typename Block>
+float VecDotBlocks256Avx2(DataType dt, const void* row, const float* x, size_t k) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
+  const size_t full_blocks = k / kQuantKBlockSize;
+  __m256 acc = _mm256_setzero_ps();
+  AvxWeights256 u;
+  for (size_t b = 0; b < full_blocks; ++b) {
+    Unpack256(blocks[b], u);
+    for (size_t i = 0; i < 16u; ++i) {
+      const float* xi = x + b * kQuantKBlockSize + i * 16u;
+      const __m128i w = (i % 2u == 0) ? _mm256_castsi256_si128(u.w[i / 2u]) : _mm256_extracti128_si256(u.w[i / 2u], 1);
+      acc = _mm256_fmadd_ps(_mm256_set1_ps(u.scale[i]), DotS8x16(w, xi), acc);
+      if constexpr (sizeof(Block) == sizeof(BlockQ2_K)) {
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(u.min[i]), _mm256_add_ps(_mm256_loadu_ps(xi), _mm256_loadu_ps(xi + 8)),
+                              acc);
+      }
+    }
+  }
+  const size_t done = full_blocks * kQuantKBlockSize;
+  return Hsum256(acc) + (done < k ? VecDotToF32Scalar(dt, blocks + full_blocks, x + done, k - done) : 0.0f);
+}
+
+float VecDotIq4NlAvx2(const BlockIQ4_NL* blocks, const float* x, size_t k) noexcept {
+  const size_t full_blocks = k / kQuantBlockSize;
+  __m256 acc = _mm256_setzero_ps();
+  for (size_t b = 0; b < full_blocks; ++b) {
+    const __m256i w = Iq4Lookup(blocks[b].qs);
+    const float* xb = x + b * kQuantBlockSize;
+    const __m256 sum = _mm256_add_ps(DotS8x16(_mm256_castsi256_si128(w), xb),
+                                     DotS8x16(_mm256_extracti128_si256(w, 1), xb + 16));
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(Fp16ToFp32Fast(blocks[b].d)), sum, acc);
+  }
+  const size_t done = full_blocks * kQuantBlockSize;
+  return Hsum256(acc) +
+         (done < k ? VecDotToF32Scalar(DataType::IQ4_NL, blocks + full_blocks, x + done, k - done) : 0.0f);
+}
+
 float VecDotQ6_KAvx2(const BlockQ6_K* blocks, const float* x, size_t k) noexcept {
   const size_t full_blocks = k / kQuantKBlockSize;
   const __m128i mask_lo = _mm_set1_epi8(0x0F);
@@ -460,6 +498,14 @@ float VecDotToF32Avx2(DataType weight_type,
       return VecDotQ5_KAvx2(static_cast<const BlockQ5_K*>(weight_row), act_row, k_elems);
     case DataType::Q6_K:
       return VecDotQ6_KAvx2(static_cast<const BlockQ6_K*>(weight_row), act_row, k_elems);
+    case DataType::Q2_K:
+      return VecDotBlocks256Avx2<BlockQ2_K>(weight_type, weight_row, act_row, k_elems);
+    case DataType::Q3_K:
+      return VecDotBlocks256Avx2<BlockQ3_K>(weight_type, weight_row, act_row, k_elems);
+    case DataType::IQ4_XS:
+      return VecDotBlocks256Avx2<BlockIQ4_XS>(weight_type, weight_row, act_row, k_elems);
+    case DataType::IQ4_NL:
+      return VecDotIq4NlAvx2(static_cast<const BlockIQ4_NL*>(weight_row), act_row, k_elems);
     case DataType::I32:
       return 0.0f;
   }
