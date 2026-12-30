@@ -414,8 +414,8 @@ void GgufTokenizer::EncodeBpeSegment(std::string_view segment, std::vector<int32
         size_t p = 0;
         while (p < nd.text.size()) {
           const size_t cl = Utf8CharLen(nd.text, p);
-          const int32_t token = FindTextToken(nd.text.substr(p, cl));
-          if (token >= 0) out.push_back(token);  // these vocabularies have no token for unknown text
+          const int32_t part = FindTextToken(nd.text.substr(p, cl));
+          if (part >= 0) out.push_back(part);  // these vocabularies have no token for unknown text
           p += cl;
         }
       }

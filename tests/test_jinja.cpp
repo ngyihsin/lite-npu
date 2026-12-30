@@ -72,7 +72,9 @@ TEST_CASE(JinjaExpressions) {
   EXPECT_EQ(Render("{{ 'a' ~ 1 ~ none ~ true }} {{ 'b' + 'c' }} {{ 'ab' * 2 }}"), "a1NoneTrue bc abab");
   EXPECT_EQ(Render("{{ 1 < 2 < 3 }} {{ 'a' in 'cat' }} {{ 4 not in [1] }} {{ not 0 }}"), "True True True True");
   EXPECT_EQ(Render("{{ 'x' if false else 'y' }}{{ 'x' if false }}|{{ none or 'd' }}"), "y|d");
-  EXPECT_EQ(Render("{{ s[1:] }} {{ s[::-1] }} {{ s[-1] }} {{ l[:-1] }}", R"({"s": "h\u00e9j", "l": [1, "a", null]})"),
+  // Outside of the macro, because MSVC would change the escapes in a raw string there.
+  const char* text_and_list = R"({"s": "h\u00e9j", "l": [1, "a", null]})";
+  EXPECT_EQ(Render("{{ s[1:] }} {{ s[::-1] }} {{ s[-1] }} {{ l[:-1] }}", text_and_list),
             "\xC3\xA9j j\xC3\xA9h j [1, 'a']");
   EXPECT_EQ(Render("{{ {'a': [1.0, none], 'b': \"it's\"} }}"), "{'a': [1.0, None], 'b': \"it's\"}");
   EXPECT_EQ(Render("{{ missing }}|{{ missing is defined }}|{{ d.x is defined }}", R"({"d": {"x": 1}})"), "|False|True");
@@ -96,7 +98,8 @@ TEST_CASE(JinjaStatements) {
 }
 
 TEST_CASE(JinjaFiltersAndMethods) {
-  EXPECT_EQ(Render("{{ d|tojson }} {{ d|tojson(indent=2) }}", R"({"d": {"k": "<\u00e9\n", "n": [1.5, true, null]}})"),
+  const char* dict = R"({"d": {"k": "<\u00e9\n", "n": [1.5, true, null]}})";
+  EXPECT_EQ(Render("{{ d|tojson }} {{ d|tojson(indent=2) }}", dict),
             "{\"k\": \"<\xC3\xA9\\n\", \"n\": [1.5, true, null]} "
             "{\n  \"k\": \"<\xC3\xA9\\n\",\n  \"n\": [\n    1.5,\n    true,\n    null\n  ]\n}");
   EXPECT_EQ(Render("{{ l|map(attribute='a')|join('-') }} {{ l|selectattr('a', 'equalto', 2)|list|length }}",
@@ -153,7 +156,8 @@ TEST_CASE(JsonReadsAndWrites) {
     std::string error;
     return ParseJson(text, json, error) ? JsonToString(json) : "ERROR";
   };
-  EXPECT_EQ(round(R"( {"b": [1, -2.50, 1e3, true, null], "a": "\ud83d\ude00\n\"" } )"),
+  const char* json = R"( {"b": [1, -2.50, 1e3, true, null], "a": "\ud83d\ude00\n\"" } )";
+  EXPECT_EQ(round(json),
             "{\"b\": [1, -2.5, 1000.0, true, null], \"a\": \"\xF0\x9F\x98\x80\\n\\\"\"}");
   for (const char* bad : {"", "{", "[1,]", "{\"a\":}", "01", "1 2", "\"\\x\"", "\"a", "nul", "{a: 1}", "[1", "\"\n\""}) {
     EXPECT_EQ(round(bad), "ERROR");
