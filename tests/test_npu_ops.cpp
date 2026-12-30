@@ -635,7 +635,7 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
   const auto unknown = static_cast<DataType>(999);
   EXPECT_EQ(set_rows(unknown, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
   EXPECT_EQ(set_rows(unknown, unknown, 64), HTP_STATUS_NO_SUPPORT);
-  EXPECT_EQ(set_rows(DataType::IQ4_NL, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);  // can only be read
+  EXPECT_EQ(set_rows(DataType::MXFP4, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);  // can only be read
 
   const auto attend = [&](DataType k, DataType v, uint32_t dim, int32_t window = 0, int32_t start = 0) {
     HtpOpDesc op{};
@@ -792,9 +792,17 @@ TEST_CASE(EncodersMatchLlamaCpp) {
     }
     x[i] = static_cast<float>(f);
   }
+  std::vector<float> importance(x.size());
+  v = 7;
+  for (size_t i = 0; i < x.size(); ++i) {
+    v = v * 1103515245u + 12345u;
+    const uint32_t r = (v >> 16) & 0x7FFFu;
+    importance[i] = r % 16u == 0u || i / 256u == 10u ? 0.0f : static_cast<float>(r) / 4096.0f;
+  }
   const struct {
     DataType dt;
     uint32_t hash;
+    bool weighted = false;
   } cases[] = {
       {DataType::Q8_0, 0xA010BC4Au},
       {DataType::Q4_0, 0xEAE115E4u},
@@ -806,13 +814,30 @@ TEST_CASE(EncodersMatchLlamaCpp) {
       {DataType::Q4_K, 0xAB13ABA8u},
       {DataType::Q5_K, 0xAAAF69CEu},
       {DataType::Q6_K, 0xF41B0D85u},
+      {DataType::IQ4_NL, 0x7B903191u},
+      {DataType::IQ4_XS, 0x0578B6BCu},
+      {DataType::Q4_0, 0xC9056610u, true},
+      {DataType::Q4_1, 0x7AA363DAu, true},
+      {DataType::Q5_0, 0x434BFB04u, true},
+      {DataType::Q5_1, 0xC4D16BBAu, true},
+      {DataType::Q2_K, 0xE6E17F8Eu, true},
+      {DataType::Q3_K, 0x582D9A01u, true},
+      {DataType::Q4_K, 0xC49170A6u, true},
+      {DataType::Q5_K, 0x562BE596u, true},
+      {DataType::Q6_K, 0xA3A5DCE3u, true},
+      {DataType::IQ4_NL, 0x350D41BCu, true},
+      {DataType::IQ4_XS, 0xADCD50D8u, true},
   };
   for (const auto& c : cases) {
     std::vector<uint8_t> row(static_cast<size_t>(ComputeRowBytes(c.dt, x.size())));
-    ASSERT_TRUE(core::QuantizeRowFromF32(c.dt, x.data(), row.data(), x.size()));
+    const size_t row_bytes = static_cast<size_t>(ComputeRowBytes(c.dt, 256));
+    for (size_t b = 0; b < kBlocks; ++b) {
+      const float* columns = c.weighted ? importance.data() + 256u * b : nullptr;
+      ASSERT_TRUE(core::QuantizeRowWithImportance(c.dt, x.data() + 256u * b, columns, row.data() + row_bytes * b, 256));
+    }
     uint32_t hash = 2166136261u;
     for (uint8_t b : row) hash = (hash ^ b) * 16777619u;
-    if (hash != c.hash) std::fprintf(stderr, "  %s: 0x%08X\n", DataTypeName(c.dt), hash);
+    if (hash != c.hash) std::fprintf(stderr, "  %s%s: 0x%08X\n", DataTypeName(c.dt), c.weighted ? " weighted" : "", hash);
     EXPECT_EQ(hash, c.hash);
   }
 }

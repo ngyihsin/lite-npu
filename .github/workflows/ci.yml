@@ -322,15 +322,27 @@ jobs:
             LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/llama-quantize" "$@" > "$WORK_DIR/log" 2>&1 \
               || { cat "$WORK_DIR/log"; exit 1; }
           }
+          compare() {
+            reference "${@:2}" "$WORK_DIR/f16.gguf" "$WORK_DIR/expected.gguf" "$1"
+            ./build/litenpu_quantize "${@:2}" "$WORK_DIR/f16.gguf" "$WORK_DIR/actual.gguf" "$1" > "$WORK_DIR/log" \
+              || { cat "$WORK_DIR/log"; exit 1; }
+            cmp "$WORK_DIR/expected.gguf" "$WORK_DIR/actual.gguf"
+            echo "$model $1 ${2:-}: same"
+          }
           for model in stories15M-q4_0 SmolLM2-135M-Q4_K_M; do
             reference --allow-requantize "$CACHE_DIR/$model.gguf" "$WORK_DIR/f16.gguf" F16
-            for type in F32 BF16 Q8_0 Q6_K Q5_K_M Q5_K_S Q5_1 Q5_0 Q4_K_M Q4_K_S Q4_1 Q4_0 Q3_K_L Q3_K_M Q3_K_S Q2_K; do
-              reference "$WORK_DIR/f16.gguf" "$WORK_DIR/expected.gguf" "$type"
-              ./build/litenpu_quantize "$WORK_DIR/f16.gguf" "$WORK_DIR/actual.gguf" "$type" > "$WORK_DIR/log" \
-                || { cat "$WORK_DIR/log"; exit 1; }
-              cmp "$WORK_DIR/expected.gguf" "$WORK_DIR/actual.gguf"
-              echo "$model $type: same"
+            for format in gguf dat; do
+              LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/llama-imatrix" -m "$CACHE_DIR/$model.gguf" \
+                -f tests/data/long_prompt.txt -o "$WORK_DIR/imatrix.$format" --output-format $format \
+                -c 128 --no-ppl > "$WORK_DIR/log" 2>&1 || { cat "$WORK_DIR/log"; exit 1; }
             done
+            for type in F32 BF16 Q8_0 Q6_K Q5_K_M Q5_K_S Q5_1 Q5_0 Q4_K_M Q4_K_S Q4_1 Q4_0 IQ4_NL IQ4_XS Q3_K_L Q3_K_M Q3_K_S Q2_K; do
+              compare "$type"
+            done
+            for type in Q6_K Q5_K_M Q5_1 Q5_0 Q4_K_M Q4_1 Q4_0 IQ4_NL IQ4_XS Q3_K_M Q2_K Q2_K_S; do
+              compare "$type" --imatrix "$WORK_DIR/imatrix.gguf"
+            done
+            compare Q4_K_M --imatrix "$WORK_DIR/imatrix.dat"
           done
           rm -rf "$WORK_DIR"
 

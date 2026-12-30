@@ -14,6 +14,7 @@
 #include "core/quant.hpp"
 #include "core/thread_pool.hpp"
 #include "llm/gguf.hpp"
+#include "llm/importance_matrix.hpp"
 
 namespace litenpu::llm {
 
@@ -37,6 +38,9 @@ enum class Mix : uint32_t {  // values of general.file_type
   Q5_K_S = 16,
   Q5_K_M = 17,
   Q6_K = 18,
+  Q2_K_S = 21,
+  IQ4_NL = 25,
+  IQ4_XS = 30,
   BF16 = 32,
 };
 
@@ -47,15 +51,16 @@ struct MixInfo {
 };
 
 constexpr MixInfo kMixes[] = {
-    {"Q2_K", Mix::Q2_K, DataType::Q2_K},     {"Q3_K_S", Mix::Q3_K_S, DataType::Q3_K},
-    {"Q3_K_M", Mix::Q3_K_M, DataType::Q3_K}, {"Q3_K_L", Mix::Q3_K_L, DataType::Q3_K},
-    {"Q4_0", Mix::Q4_0, DataType::Q4_0},     {"Q4_1", Mix::Q4_1, DataType::Q4_1},
-    {"Q4_K_S", Mix::Q4_K_S, DataType::Q4_K}, {"Q4_K_M", Mix::Q4_K_M, DataType::Q4_K},
-    {"Q5_0", Mix::Q5_0, DataType::Q5_0},     {"Q5_1", Mix::Q5_1, DataType::Q5_1},
-    {"Q5_K_S", Mix::Q5_K_S, DataType::Q5_K}, {"Q5_K_M", Mix::Q5_K_M, DataType::Q5_K},
-    {"Q6_K", Mix::Q6_K, DataType::Q6_K},     {"Q8_0", Mix::Q8_0, DataType::Q8_0},
-    {"F16", Mix::F16, DataType::F16},        {"BF16", Mix::BF16, DataType::BF16},
-    {"F32", Mix::F32, DataType::F32},
+    {"Q2_K_S", Mix::Q2_K_S, DataType::Q2_K},    {"Q2_K", Mix::Q2_K, DataType::Q2_K},
+    {"Q3_K_S", Mix::Q3_K_S, DataType::Q3_K},    {"Q3_K_M", Mix::Q3_K_M, DataType::Q3_K},
+    {"Q3_K_L", Mix::Q3_K_L, DataType::Q3_K},    {"IQ4_XS", Mix::IQ4_XS, DataType::IQ4_XS},
+    {"IQ4_NL", Mix::IQ4_NL, DataType::IQ4_NL},  {"Q4_0", Mix::Q4_0, DataType::Q4_0},
+    {"Q4_1", Mix::Q4_1, DataType::Q4_1},        {"Q4_K_S", Mix::Q4_K_S, DataType::Q4_K},
+    {"Q4_K_M", Mix::Q4_K_M, DataType::Q4_K},    {"Q5_0", Mix::Q5_0, DataType::Q5_0},
+    {"Q5_1", Mix::Q5_1, DataType::Q5_1},        {"Q5_K_S", Mix::Q5_K_S, DataType::Q5_K},
+    {"Q5_K_M", Mix::Q5_K_M, DataType::Q5_K},    {"Q6_K", Mix::Q6_K, DataType::Q6_K},
+    {"Q8_0", Mix::Q8_0, DataType::Q8_0},        {"F16", Mix::F16, DataType::F16},
+    {"BF16", Mix::BF16, DataType::BF16},        {"F32", Mix::F32, DataType::F32},
 };
 
 [[noreturn]] void Fail(const std::string& message) { throw std::runtime_error(message); }
@@ -93,6 +98,7 @@ struct ModelShape {
   uint32_t heads_per_kv_head = 1;
   bool tied_embeddings = true;
   bool is_70b = false;
+  bool has_importance = false;
 };
 
 ModelShape ReadShape(const GgufFile& gguf) {
@@ -132,6 +138,8 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
   if (Contains(name, "attn_v.weight")) {
     const bool shared = shape.heads_per_kv_head >= 4u;
     DataType type = base;
+    if (mix == Mix::Q2_K_S && shared) type = DataType::Q4_K;
+    if ((mix == Mix::IQ4_NL || mix == Mix::IQ4_XS) && shared) type = DataType::Q5_K;
     if (mix == Mix::Q2_K) type = shared ? DataType::Q4_K : DataType::Q3_K;
     if (mix == Mix::Q3_K_M) type = layer < 2 ? DataType::Q5_K : DataType::Q4_K;
     if (mix == Mix::Q3_K_L) type = DataType::Q5_K;
@@ -145,7 +153,13 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
     if (mix == Mix::Q3_K_M) return layer < n / 16 ? DataType::Q5_K : DataType::Q4_K;
     if (mix == Mix::Q3_K_L) return DataType::Q5_K;
     if ((mix == Mix::Q4_K_M || mix == Mix::Q5_K_M) && more_bits) return DataType::Q6_K;
-    if (mix == Mix::Q4_K_S && layer < n / 8) return DataType::Q5_K;
+    if (layer < n / 8) {
+      if (mix == Mix::Q4_K_S) return DataType::Q5_K;
+      if (mix == Mix::Q2_K_S) return DataType::Q4_K;
+      if ((mix == Mix::IQ4_NL || mix == Mix::IQ4_XS) && !shape.has_importance) return DataType::Q5_K;
+      if (mix == Mix::Q4_0 && shape.has_importance) return DataType::Q4_1;
+      if (mix == Mix::Q5_0 && shape.has_importance) return DataType::Q5_1;
+    }
     return base;
   }
   if (Contains(name, "attn_output.weight")) {
@@ -162,6 +176,7 @@ DataType FitToRow(DataType type, uint64_t cols) noexcept {
   if (fits(type)) return type;
   DataType smaller_blocks = DataType::F16;
   if (type == DataType::Q2_K || type == DataType::Q3_K) smaller_blocks = DataType::Q4_0;
+  if (type == DataType::IQ4_XS) smaller_blocks = DataType::IQ4_NL;
   if (type == DataType::Q4_K) smaller_blocks = DataType::Q5_0;
   if (type == DataType::Q5_K) smaller_blocks = DataType::Q5_1;
   if (type == DataType::Q6_K) smaller_blocks = DataType::Q8_0;
@@ -173,10 +188,15 @@ struct PlannedTensor {
   DataType type = DataType::F32;
   uint64_t bytes = 0;
   bool fallback = false;
+  const std::vector<float>* importance = nullptr;
 };
 
-std::vector<PlannedTensor> PlanTensors(const GgufFile& gguf, const MixInfo& mix, const QuantizeOptions& options) {
-  const ModelShape shape = ReadShape(gguf);
+std::vector<PlannedTensor> PlanTensors(const GgufFile& gguf,
+                                       const MixInfo& mix,
+                                       const ImportanceMatrix& importance,
+                                       const QuantizeOptions& options) {
+  ModelShape shape = ReadShape(gguf);
+  shape.has_importance = !importance.columns.empty();
   std::vector<PlannedTensor> plan;
   plan.reserve(gguf.tensors.size());
   for (const GgufTensorInfo& t : gguf.tensors) {
@@ -192,6 +212,21 @@ std::vector<PlannedTensor> PlanTensors(const GgufFile& gguf, const MixInfo& mix,
     if (p.type != t.dtype && IsQuantized(t.dtype) && !options.allow_requantize) {
       Fail(t.name + " is already quantized (" + DataTypeName(t.dtype) +
            "). Start from an F16, BF16 or F32 model, or allow requantizing, which loses quality");
+    }
+    if (p.type != t.dtype && IsQuantized(p.type)) {
+      const bool is_embedding = t.name == "token_embd.weight";
+      if (const auto found = importance.columns.find(t.name); found != importance.columns.end()) {
+        if (found->second.size() == t.ne[0]) {
+          p.importance = &found->second;
+        } else if (!is_embedding) {
+          Fail("the importance matrix belongs to another model: " + t.name + " has " + std::to_string(t.ne[0]) +
+               " columns, not " + std::to_string(found->second.size()));
+        }
+      }
+      if (mix.mix == Mix::Q2_K_S && p.type == DataType::Q2_K && p.importance == nullptr && !is_embedding) {
+        Fail(shape.has_importance ? "the importance matrix has no data for " + t.name
+                                  : std::string("Q2_K_S needs an importance matrix"));
+      }
     }
     p.bytes = p.type == t.dtype ? t.byte_size : ComputeTensorBytes(p.type, t.ne);
     plan.push_back(p);
@@ -209,7 +244,16 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment) noexcept {
   return (value + alignment - 1u) / alignment * alignment;
 }
 
-std::string BuildHeader(const GgufFile& gguf, const std::vector<PlannedTensor>& plan, Mix mix) {
+// The last part of a path, cut to the length that llama-quantize stores.
+std::string FileNameForMetadata(const std::string& path) {
+  return std::filesystem::path(path).filename().string().substr(0, 127);
+}
+
+std::string BuildHeader(const GgufFile& gguf,
+                        const std::vector<PlannedTensor>& plan,
+                        Mix mix,
+                        const ImportanceMatrix& importance,
+                        const std::string& importance_path) {
   std::string kvs;
   uint64_t n_kvs = 0;
   const auto put = [](std::string& to, auto value) { to.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
@@ -219,15 +263,25 @@ std::string BuildHeader(const GgufFile& gguf, const std::vector<PlannedTensor>& 
   };
   const std::string kVersionKey = "general.quantization_version";
   const std::string kFileTypeKey = "general.file_type";
+  const std::string kImportanceFileKey = "quantize.imatrix.file";
+  const std::string kImportanceDatasetKey = "quantize.imatrix.dataset";
+  const std::string kImportanceEntriesKey = "quantize.imatrix.entries_count";
+  const std::string kImportanceChunksKey = "quantize.imatrix.chunks_count";
+  const bool has_importance = !importance.columns.empty();
   for (const GgufRawKv& kv : gguf.raw_kvs) {
     if (kv.key == kVersionKey || kv.key == kFileTypeKey || kv.key == "split.no" || kv.key == "split.count" ||
         kv.key == "split.tensors.count") {
+      continue;
+    }
+    if (has_importance && (kv.key == kImportanceFileKey || (kv.key == kImportanceDatasetKey && !importance.dataset.empty()) ||
+                           kv.key == kImportanceEntriesKey || (kv.key == kImportanceChunksKey && importance.chunks != 0u))) {
       continue;
     }
     kvs.append(reinterpret_cast<const char*>(kv.encoded.data), kv.encoded.length);
     ++n_kvs;
   }
   constexpr uint32_t kTypeUint32 = 4;
+  constexpr uint32_t kTypeString = 8;
   constexpr uint32_t kQuantizationVersion = 2;
   const auto put_number = [&](const std::string& key, uint32_t value) {
     put_string(kvs, key);
@@ -237,6 +291,18 @@ std::string BuildHeader(const GgufFile& gguf, const std::vector<PlannedTensor>& 
   };
   put_number(kVersionKey, kQuantizationVersion);
   put_number(kFileTypeKey, static_cast<uint32_t>(mix));
+  const auto put_text = [&](const std::string& key, const std::string& value) {
+    put_string(kvs, key);
+    put(kvs, kTypeString);
+    put_string(kvs, value);
+    ++n_kvs;
+  };
+  if (has_importance) {
+    put_text(kImportanceFileKey, FileNameForMetadata(importance_path));
+    if (!importance.dataset.empty()) put_text(kImportanceDatasetKey, FileNameForMetadata(importance.dataset));
+    put_number(kImportanceEntriesKey, static_cast<uint32_t>(importance.columns.size()));
+    if (importance.chunks != 0u) put_number(kImportanceChunksKey, importance.chunks);
+  }
 
   std::string header = "GGUF";
   put(header, uint32_t{3});
@@ -265,6 +331,7 @@ void WriteConverted(const PlannedTensor& p, core::ThreadPool& pool, std::ofstrea
   const size_t bytes_out = static_cast<size_t>(ComputeRowBytes(p.type, cols));
   constexpr uint64_t kWeightsAtOnce = 1u << 23;
   const uint64_t rows_at_once = std::clamp<uint64_t>(kWeightsAtOnce / cols, 1u, rows);
+  const float* importance = p.importance != nullptr ? p.importance->data() : nullptr;
   std::vector<uint8_t> converted(static_cast<size_t>(rows_at_once) * bytes_out);
 
   for (uint64_t first = 0; first < rows; first += rows_at_once) {
@@ -279,7 +346,9 @@ void WriteConverted(const PlannedTensor& p, core::ThreadPool& pool, std::ofstrea
         core::DequantizeRowToF32(t.dtype, source + r * bytes_in, row.data(), cols);
         if (!std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); })) finite = false;
         if (!finite) return;
-        if (!core::QuantizeRowFromF32(p.type, row.data(), converted.data() + r * bytes_out, cols)) encoded = false;
+        if (!core::QuantizeRowWithImportance(p.type, row.data(), importance, converted.data() + r * bytes_out, cols)) {
+          encoded = false;
+        }
       }
     });
     if (!finite) Fail(t.name + " contains a value that is not a finite number");
@@ -308,8 +377,12 @@ void Quantize(const QuantizeOptions& options) {
   if (opened == xpcom::Result::ErrNotFound) Fail("cannot find " + options.input + " or one of its parts");
   if (xpcom::Failed(opened)) Fail(options.input + " is not a GGUF model that can be read");
 
-  const std::vector<PlannedTensor> plan = PlanTensors(gguf, mix, options);
-  const std::string header = BuildHeader(gguf, plan, mix.mix);
+  ImportanceMatrix importance;
+  std::string reason;
+  if (!options.imatrix.empty() && !LoadImportanceMatrix(options.imatrix, importance, &reason)) Fail(reason);
+
+  const std::vector<PlannedTensor> plan = PlanTensors(gguf, mix, importance, options);
+  const std::string header = BuildHeader(gguf, plan, mix.mix, importance, options.imatrix);
 
   // The inputs stay mapped while the output is written, so it goes to another file first.
   std::error_code not_there;
@@ -326,7 +399,8 @@ void Quantize(const QuantizeOptions& options) {
   for (size_t i = 0; i < plan.size(); ++i) {
     const PlannedTensor& p = plan[i];
     if (options.on_tensor) {
-      options.on_tensor({i, plan.size(), p.source->name, p.source->dtype, p.type, p.source->byte_size, p.bytes, p.fallback});
+      options.on_tensor({i, plan.size(), p.source->name, p.source->dtype, p.type, p.source->byte_size, p.bytes, p.fallback,
+                         p.importance != nullptr});
     }
     if (p.type == p.source->dtype) {
       out.write(reinterpret_cast<const char*>(p.source->data_ptr), static_cast<std::streamsize>(p.bytes));

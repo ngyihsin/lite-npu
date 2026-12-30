@@ -15,6 +15,7 @@ void PrintUsage(std::FILE* to) {
                "Converts the weights of a GGUF model to another type, usually from F16, BF16 or F32 to a smaller one.\n"
                "For a split model, give its first file; the output is always one file.\n\n"
                "Options:\n"
+               "  --imatrix <file>    Importance matrix from llama-imatrix. Raises the quality of small types\n"
                "  --pure              Use the same type for all matrices, not the usual mix\n"
                "  --allow-requantize  Accept a model that is already quantized. This loses quality\n"
                "  --threads <n>       Threads to use (default: one per core)\n"
@@ -40,6 +41,12 @@ int main(int argc, char** argv) {
       options.pure = true;
     } else if (arg == "--allow-requantize") {
       options.allow_requantize = true;
+    } else if (arg == "--imatrix") {
+      options.imatrix = i + 1 < argc ? argv[++i] : "";
+      if (options.imatrix.empty()) {
+        std::fprintf(stderr, "Error: --imatrix needs a file\n");
+        return 2;
+      }
     } else if (arg == "--threads") {
       const char* text = i + 1 < argc ? argv[++i] : "";
       char* end = nullptr;
@@ -68,10 +75,12 @@ int main(int argc, char** argv) {
   uint64_t before = 0;
   uint64_t after = 0;
   size_t fallbacks = 0;
+  size_t weighted = 0;
   options.on_tensor = [&](const litenpu::llm::QuantizeTensorReport& t) {
     before += t.bytes_before;
     after += t.bytes_after;
     fallbacks += t.fallback ? 1u : 0u;
+    weighted += t.weighted ? 1u : 0u;
     std::printf("[%4zu/%4zu] %-32s %-5s -> %-5s %9.2f MiB%s\n", t.index + 1u, t.count, t.name.c_str(),
                 litenpu::DataTypeName(t.from), litenpu::DataTypeName(t.to), MiB(t.bytes_after),
                 t.fallback ? "  (row length does not fit the usual type)" : "");
@@ -85,6 +94,7 @@ int main(int argc, char** argv) {
   }
   std::printf("\nWeights: %.2f MiB -> %.2f MiB\n", MiB(before), MiB(after));
   if (fallbacks != 0u) std::printf("%zu tensors have another type than usual, because of their row length\n", fallbacks);
+  if (!options.imatrix.empty()) std::printf("%zu tensors were converted with the importance matrix\n", weighted);
   std::printf("Wrote %s\n", options.output.c_str());
   return 0;
 }

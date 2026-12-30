@@ -61,6 +61,8 @@ ctest --test-dir build --output-on-failure
 
 # Make a model smaller: convert an F16, BF16 or F32 GGUF file to Q4_K_M (--help lists the types)
 ./build/litenpu_quantize /path/to/model-f16.gguf /path/to/model-q4_k_m.gguf Q4_K_M
+# Small types lose less quality with an importance matrix, which llama-imatrix from llama.cpp makes from a sample text
+./build/litenpu_quantize --imatrix /path/to/imatrix.gguf /path/to/model-f16.gguf /path/to/model-iq4_xs.gguf IQ4_XS
 
 # Verify a real GGUF model end-to-end (Hexagon/CPU parity + tokenization & greedy parity vs llama.cpp)
 python3 scripts/verify_real_gguf.py \

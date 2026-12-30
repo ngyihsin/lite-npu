@@ -752,7 +752,11 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
       QuantizeF32ToQ6_K(src, static_cast<BlockQ6_K*>(dst), n_elems);
       return true;
     case DataType::IQ4_NL:
+      QuantizeF32ToIQ4_NL(src, static_cast<BlockIQ4_NL*>(dst), n_elems);
+      return true;
     case DataType::IQ4_XS:
+      QuantizeF32ToIQ4_XS(src, static_cast<BlockIQ4_XS*>(dst), n_elems);
+      return true;
     case DataType::IQ1_S:
     case DataType::IQ1_M:
     case DataType::IQ2_XXS:
