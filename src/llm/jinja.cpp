@@ -2083,14 +2083,17 @@ class Interpreter {
   template <typename Fn>
   Value Capture(Fn&& fn) {
     Text text;
-    Text* const before = std::exchange(out_, &text);
-    try {
+    {
+      // Not with catch and throw: macros can nest deeply, and MSVC frees the stack of a caught exception only after the
+      // last handler.
+      struct Restore {
+        Text*& out;
+        Text* const before;
+        ~Restore() { out = before; }
+      } const restore{out_, out_};
+      out_ = &text;
       fn();
-    } catch (...) {
-      out_ = before;
-      throw;
     }
-    out_ = before;
     return Of(std::move(text));
   }
 

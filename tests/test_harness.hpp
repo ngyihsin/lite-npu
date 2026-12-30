@@ -34,6 +34,7 @@ inline int RunAll(const char* suite_name) {
   int failed = 0;
   for (const auto& tc : Registry()) {
     const int before = FailureCount();
+    std::fprintf(stderr, "[RUN] %s::%s\n", suite_name, tc.name.c_str());  // shows where a crash was
     tc.fn();
     if (FailureCount() == before) {
       ++passed;
