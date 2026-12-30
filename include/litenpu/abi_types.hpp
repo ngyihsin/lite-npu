@@ -695,6 +695,9 @@ struct SamplerParams {
   // If there are any of these, everything is allowed up to the first one. The grammar starts with it, not after it.
   StringViewSlice grammar_trigger_words{};  // texts; also names of control tokens
   Int32Slice grammar_trigger_tokens{};
+  // Instead of grammar: a JSON Schema that the text has to be valid for. Keywords that cannot be enforced are an error.
+  xpcom::StringView json_schema{};
+  uint32_t ignore_unsupported_schema_keywords = 0;  // 1 = no error; the text may then break those keywords
 };
 
 // Parameters of IGenerationExt::GenerateEx. Always passed by pointer, so fields can be added at the end:

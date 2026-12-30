@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -88,7 +89,8 @@ void PrintUsage(const char* argv0) {
             << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
             << "       " << argv0
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
-            << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] < NUL-separated messages, tools (JSON)\n"
+            << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] [--sample-seed <N>]"
+            << " < NUL-separated messages, tools, JSON Schema of the reply (JSON; the last two are optional)\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat-json < NUL-separated groups of 5: messages,"
             << " tools, variables (JSON), template (empty = the model's own), flags (g = generation prompt, t = thinking)\n";
@@ -155,9 +157,9 @@ int PrintJinjaChatTokens(const std::string& model_path) {
 
 // Answers the conversation on stdin, NUL-separated messages and tools, both JSON. Prints each delta of the reply and
 // then the whole message, one per line.
-int AnswerChat(const std::string& model_path, uint32_t max_tokens) {
+int AnswerChat(const std::string& model_path, uint32_t max_tokens, std::optional<uint64_t> sample_seed) {
   std::vector<std::string> fields = ReadNulSeparatedStdin();
-  fields.resize(2);
+  fields.resize(3);
   auto rt = sdk::AcquireRuntime();
   auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}) : nullptr;
   auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
@@ -185,7 +187,17 @@ int AnswerChat(const std::string& model_path, uint32_t max_tokens) {
   if (!parser || !ctx) return 1;
   GenerationExParams gen{};
   gen.max_new_tokens = max_tokens;
-  gen.temperature = 0.0f;
+  gen.temperature = sample_seed ? 1.0f : 0.0f;
+  gen.seed = sample_seed.value_or(0u);
+  xpcom::ComPtr<ISampler> grammar;
+  if (!fields[2].empty()) {
+    grammar = sdk::CreateJsonGrammar(model.Get(), fields[2], nullptr, &error);
+    if (!grammar) {
+      std::cerr << "Cannot use the schema: " << error << "\n";
+      return 1;
+    }
+    gen.grammar = grammar.Get();
+  }
   std::string text;
   bool ok = true;
   const xpcom::Result hr = sdk::GenerateExWithCallback(
@@ -288,6 +300,7 @@ int main(int argc, char** argv) {
   bool format_chat = false;
   bool format_chat_json = false;
   bool answer_chat = false;
+  std::optional<uint64_t> sample_seed;
   size_t n_last = 0;
   std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
@@ -320,6 +333,8 @@ int main(int argc, char** argv) {
       format_chat_json = true;
     } else if (arg == "--answer-chat") {
       answer_chat = true;
+    } else if (arg == "--sample-seed" && i + 1 < argc) {
+      sample_seed = std::stoull(argv[++i]);
     } else if (arg == "--last" && i + 1 < argc) {
       n_last = static_cast<size_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
@@ -341,7 +356,7 @@ int main(int argc, char** argv) {
   }
 
   if ((format_chat || format_chat_json || answer_chat) && !model_path.empty()) {
-    const int rc = answer_chat   ? AnswerChat(model_path, max_tokens)
+    const int rc = answer_chat   ? AnswerChat(model_path, max_tokens, sample_seed)
                    : format_chat ? PrintChatTokens(model_path)
                                  : PrintJinjaChatTokens(model_path);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;

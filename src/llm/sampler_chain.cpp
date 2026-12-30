@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "llm/json_schema.hpp"
 #include "xpcom/implements.hpp"
 
 // These samplers give the same results as those of llama.cpp (src/llama-sampler.cpp), so they compute in float where it
@@ -871,9 +872,23 @@ std::unique_ptr<Sampler> MakeGrammar(const SamplerParams& p,
                                      const GgufTokenizer& tokenizer,
                                      std::shared_ptr<const GrammarVocab> vocab,
                                      std::string& out_error) {
+  const auto view = [](xpcom::StringView s) {
+    return s.length != 0u ? std::string_view(s.data, s.length) : std::string_view();
+  };
+  std::string source;
+  if (p.json_schema.length != 0u) {
+    if (p.grammar.length != 0u) {
+      out_error = "only one of grammar and json_schema can be used";
+      return nullptr;
+    }
+    out_error = JsonSchemaToGbnf(view(p.json_schema), p.ignore_unsupported_schema_keywords != 0u, source);
+    if (!out_error.empty()) {
+      out_error = "json_schema: " + out_error;
+      return nullptr;
+    }
+  }
   Grammar grammar;
-  out_error = grammar.Parse(p.grammar.length != 0u ? std::string_view(p.grammar.data, p.grammar.length) : std::string_view(),
-                            tokenizer);
+  out_error = grammar.Parse(p.json_schema.length != 0u ? std::string_view(source) : view(p.grammar), tokenizer);
   if (!out_error.empty()) {
     out_error = "grammar: " + out_error;
     return nullptr;

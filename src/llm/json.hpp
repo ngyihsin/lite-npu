@@ -17,6 +17,7 @@ struct Json {
   int64_t integer = 0;
   double number = 0.0;
   std::string string;
+  std::string literal;   // for a Float that was parsed: how it was written
   bool has_text = false;  // an object that a template shows as string when it uses it as text
   std::vector<Json> array;
   std::vector<std::pair<std::string, Json>> object;

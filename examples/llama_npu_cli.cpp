@@ -128,6 +128,8 @@ struct SamplingOptions {
   std::vector<std::string> dry_breakers = {"\n", ":", "\"", "*"};
   std::vector<litenpu::TokenBias> logit_bias;
   std::string grammar;
+  std::string json_schema;
+  bool ignore_schema_keywords = false;
   uint32_t mirostat = 0;  // 1 or 2 = instead of the samplers in order
   std::vector<litenpu::SamplerKind> order = {
       litenpu::SamplerKind::Penalties, litenpu::SamplerKind::Dry,  litenpu::SamplerKind::TopNSigma,
@@ -231,6 +233,9 @@ void PrintUsage(const char* argv0) {
       << "  --logit-bias <id><+/-x>   Change the logit of a token, such as 42-1.5; 42-inf bans it (repeatable)\n"
       << "  --grammar <gbnf>          Only write what fits this grammar\n"
       << "  --grammar-file <file>     The same, from a file\n"
+      << "  --json-schema <schema>    Only write JSON that is valid for this JSON Schema, such as '{}' for any JSON\n"
+      << "  --json-schema-file <file> The same, from a file\n"
+      << "  --json-schema-lenient     Ignore keywords that cannot be enforced, instead of an error\n"
       << "  --samplers <names>        Which to use and in what order, by default penalties;dry;top_n_sigma;\n"
       << "                            top_k;typ_p;top_p;min_p;xtc;temperature\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
@@ -755,6 +760,10 @@ int main(int argc, char** argv) {
       options.thinking = false;
       continue;
     }
+    if (arg == "--json-schema-lenient") {
+      options.sampling.ignore_schema_keywords = true;
+      continue;
+    }
     if (arg == "--chat") {
       chat = true;
       continue;
@@ -869,10 +878,14 @@ int main(int argc, char** argv) {
     } else if (arg == "--grammar") {
       text(options.sampling.grammar);
       ok = ok && !options.sampling.grammar.empty();
-    } else if (arg == "--grammar-file") {
+    } else if (arg == "--json-schema") {
+      text(options.sampling.json_schema);
+      ok = ok && !options.sampling.json_schema.empty();
+    } else if (arg == "--grammar-file" || arg == "--json-schema-file") {
+      std::string& target = arg == "--grammar-file" ? options.sampling.grammar : options.sampling.json_schema;
       std::ifstream in(ok ? value : "", std::ios::binary);
-      options.sampling.grammar.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-      ok = ok && !options.sampling.grammar.empty();
+      target.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      ok = ok && !target.empty();
     } else if (arg == "--samplers") {
       ok = ok && ParseSamplerOrder(value, options.sampling.order);
     } else if (arg == "--seed") {
@@ -1008,9 +1021,13 @@ int main(int argc, char** argv) {
     if (!sampler) return 1;
     options.gen.sampler = sampler.Get();
     xpcom::ComPtr<ISampler> grammar;
-    if (!options.sampling.grammar.empty()) {
+    if (!options.sampling.grammar.empty() || !options.sampling.json_schema.empty()) {
       std::string error;
-      grammar = sdk::CreateGrammar(model.Get(), options.sampling.grammar, &hr, &error);
+      SamplerParams params{};
+      params.grammar = options.sampling.grammar;
+      params.json_schema = options.sampling.json_schema;
+      params.ignore_unsupported_schema_keywords = options.sampling.ignore_schema_keywords ? 1u : 0u;
+      grammar = sdk::CreateGrammar(model.Get(), params, &hr, &error);
       if (!grammar) {
         std::cerr << "Cannot start: " << (error.empty() ? xpcom::ResultToString(hr) : error.c_str()) << "\n";
         return 1;
