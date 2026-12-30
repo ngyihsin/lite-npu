@@ -27,6 +27,8 @@ interface IGenerationExt;
 interface IModelContextExt;
 interface IKvCacheExt;
 interface IAttentionExt;
+interface IHostMemoryExt;
+interface IModelLoaderExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -298,4 +300,20 @@ interface IKvCacheExt : ISupports {
 interface IAttentionExt : ISupports {
   /// FlashAttention with more options. Fields beyond params->struct_size take their defaults.
   Result FlashAttentionEx(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in FlashAttnExParams* params, out ITensor* out_tensor);
+};
+
+/// Optional extension of INpuDevice for devices that can compute on ordinary memory.
+[uuid("8f10a100-1111-4000-8000-000000000019")]
+interface IHostMemoryExt : ISupports {
+  /// Makes a read-only device buffer from part of memory without copying it. The buffer keeps a reference to
+  /// memory. Write and MapMutable fail on it. Fails with ErrOutOfRange if the part is not inside memory.
+  Result WrapMemory(in IBuffer* memory, in WrapMemoryParams* params, out IDeviceBuffer* out_buffer);
+};
+
+/// Optional extension of IModelLoader.
+[uuid("8f10a100-1111-4000-8000-00000000001a")]
+interface IModelLoaderExt : ISupports {
+  /// Like IModelLoader::LoadFromFile, with more options. With lock_memory, fails with ErrOutOfMemory if the
+  /// system does not allow locking that much, and with ErrNotImplemented if the device cannot use mapped weights.
+  Result LoadFromFileEx(in INpuDevice* device, in StringView gguf_path, in ModelLoadExParams* params, out IModel* out_model);
 };

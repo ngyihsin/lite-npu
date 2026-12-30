@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "litenpu/abi_types.hpp"
+#include "xpcom/com_ptr.hpp"
+#include "xpcom/implements.hpp"
 #include "xpcom/slice.hpp"
 
 namespace litenpu::llm {
@@ -20,6 +22,7 @@ struct GgufTensorInfo {
   uint64_t relative_offset = 0;
   uint64_t byte_size = 0;
   const uint8_t* data_ptr = nullptr;
+  uint32_t shard = 0;  // index of the file it is in
 };
 
 struct GgufMetadataValue {
@@ -77,6 +80,11 @@ class MappedFile {
   xpcom::Result Open(const std::string& path) noexcept;
   void Close() noexcept;
 
+  // Asks the system to read the file in soon, for weights that are used in place.
+  void Prefetch() const noexcept;
+  // Keeps the file in RAM until it is closed. False if the system does not allow it.
+  bool Lock() const noexcept;
+
   bool IsOpen() const noexcept { return data_ != nullptr; }
   xpcom::ByteSlice Bytes() const noexcept { return xpcom::ByteSlice(data_, size_); }
 
@@ -90,6 +98,29 @@ class MappedFile {
   int fd_ = -1;
 #endif
 };
+
+// A mapped file that lives as long as something refers to it.
+class MappedFileBuffer final : public xpcom::Implements<MappedFileBuffer, xpcom::IBuffer> {
+ public:
+  explicit MappedFileBuffer(MappedFile file) noexcept : file_(std::move(file)) {}
+
+  XPCOM_METHOD_IMPL(const uint8_t*) Data() const override { return file_.Bytes().data; }
+  XPCOM_METHOD_IMPL(size_t) Size() const override { return file_.Bytes().length; }
+  const MappedFile& File() const noexcept { return file_; }
+
+ private:
+  MappedFile file_;
+};
+
+// True for one file of a model that is split over several.
+bool IsGgufShard(const GgufFile& gguf);
+
+// Maps and parses a model file. For the first file of a split model, named like name-00001-of-00003.gguf, it also
+// maps the others in the same folder and lists all their tensors in out. ErrNotFound if a file is missing,
+// ErrInvalidArg if the files do not belong together or path is not the first one.
+xpcom::Result OpenGgufFiles(const std::string& path,
+                            GgufFile& out,
+                            std::vector<xpcom::ComPtr<MappedFileBuffer>>& files);
 
 // Parses a GGUF v2/v3 binary buffer in memory (non-owning tensor data_ptr views).
 bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error = nullptr);

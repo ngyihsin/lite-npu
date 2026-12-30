@@ -88,6 +88,8 @@ void PrintUsage(const char* argv0) {
       << "  --prompt-cache <file>     Load the KV cache from this file if it exists, and save it there at the end\n"
       << "  --context-shift           When the context is full, drop older tokens and go on (always on in chat)\n"
       << "  --keep <n>                Tokens at the start that --context-shift never drops (default 1)\n"
+      << "  --no-mmap                 Copy the weights instead of using them in the model file (CPU)\n"
+      << "  --mlock                   Keep the weights in RAM (CPU)\n"
       << "  --temp <t> --top-k <n> --top-p <p> --min-p <p> --seed <n>\n"
       << "  --repeat-penalty <x> --repeat-last-n <n> --freq-penalty <x> --pres-penalty <x>\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
@@ -499,6 +501,7 @@ int main(int argc, char** argv) {
   DataType quant = DataType::Q4_0;
   HexagonPowerMode power = HexagonPowerMode::Burst;
   std::string prompt_cache;
+  ModelLoadExParams load_params{};
   ChatOptions options;
   options.gen.context_keep = 1;
 
@@ -510,6 +513,14 @@ int main(int argc, char** argv) {
     }
     if (arg == "--qnn-demo") {
       qnn_demo = true;
+      continue;
+    }
+    if (arg == "--no-mmap") {
+      load_params.prefer_zero_copy_weights = 0;
+      continue;
+    }
+    if (arg == "--mlock") {
+      load_params.lock_memory = 1;
       continue;
     }
     if (arg == "--context-shift") {
@@ -669,10 +680,6 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> demo_gguf;
     xpcom::ComPtr<IModel> model;
-    ModelLoadParams load_params{};
-    load_params.prefer_zero_copy_weights = true;
-    load_params.enable_weight_tiling = true;
-
     if (demo_mode) {
       llm::SyntheticLlamaConfig mcfg{};
       mcfg.weight_type = quant;
@@ -681,10 +688,15 @@ int main(int argc, char** argv) {
           rt.Get(),
           dev.Get(),
           xpcom::ByteSlice(demo_gguf.data(), demo_gguf.size()),
-          load_params,
+          {},
           &hr);
     } else {
-      model = sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, load_params, &hr);
+      model = sdk::LoadModelFromFileEx(rt.Get(), dev.Get(), model_path, load_params, &hr);
+      if (hr == xpcom::Result::ErrOutOfMemory && load_params.lock_memory != 0u) {
+        std::cerr << "The system may not allow --mlock for this much memory (see 'ulimit -l' on Linux).\n";
+      } else if (hr == xpcom::Result::ErrNotImplemented && load_params.lock_memory != 0u) {
+        std::cerr << "--mlock only works with --backend cpu.\n";
+      }
     }
 
     if (!model) {

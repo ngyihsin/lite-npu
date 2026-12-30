@@ -233,6 +233,22 @@ jobs:
             --model "$CACHE_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
             --prompt "The capital of France is" \
             --tokens 8
+
+          # The same model in several files, with and without weights in the first one.
+          SPLIT_DIR="${RUNNER_TEMP:-/tmp}/litenpu-split"
+          mkdir -p "$SPLIT_DIR"
+          for option in "" --no-tensor-first-split; do
+            rm -f "$SPLIT_DIR"/*
+            LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/llama-gguf-split" --split $option --split-max-tensors 100 \
+              "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf" "$SPLIT_DIR/model" > /dev/null
+            python3 scripts/verify_real_gguf.py \
+              --litenpu-runner ./build/test_real_gguf \
+              --llama-dir "$LLAMA_DIR" \
+              --model "$(ls "$SPLIT_DIR"/model-00001-of-*.gguf)" \
+              --prompt "The capital of France is" \
+              --tokens 8
+          done
+          rm -rf "$SPLIT_DIR"
       # Qwen3 covers per-head Q/K normalization; Llama 3.2 covers rope_freqs.weight, whose effect grows with
       # position and so needs a long prompt. Both are compared with an F32 reference (see the script).
       - name: Verify Qwen3 and Llama 3.2, and the accuracy of int8 activations

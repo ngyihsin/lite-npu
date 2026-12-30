@@ -79,17 +79,36 @@ struct LoadedModelData {
   xpcom::ComPtr<ITensor> output_weight;
 };
 
-xpcom::Result UploadTensor(INpuDevice* device,
+// Where the weights go, and the mapped files they come from.
+struct WeightTarget {
+  INpuDevice* device = nullptr;
+  ModelLoadExParams params{};
+  // Both are only set if the device can use weights in the mapped files.
+  xpcom::ComPtr<IHostMemoryExt> host_memory;
+  std::vector<xpcom::ComPtr<llm::MappedFileBuffer>> files;
+};
+
+xpcom::Result UploadTensor(const WeightTarget& target,
                            const llm::GgufTensorInfo& info,
-                           const ModelLoadParams& params,
                            xpcom::ComPtr<ITensor>& out_tensor) {
+  INpuDevice* device = target.device;
+  const ModelLoadExParams& params = target.params;
   uint32_t bflags = kBufferWeights;
   if (params.prefer_zero_copy_weights) {
     bflags |= kBufferZeroCopyRpcMem;
   }
   xpcom::ComPtr<IDeviceBuffer> buf;
-  XPCOM_TRY(device->AllocateBuffer(static_cast<size_t>(info.byte_size), bflags, buf.Put()));
-  XPCOM_TRY(buf->Write(0, xpcom::ByteSlice(info.data_ptr, static_cast<size_t>(info.byte_size))));
+  // GGUF files align tensors to 32 bytes by default. Copy those of a file that does not.
+  if (target.host_memory && reinterpret_cast<uintptr_t>(info.data_ptr) % 32u == 0u) {
+    llm::MappedFileBuffer* file = target.files[info.shard].Get();
+    WrapMemoryParams wrap{};
+    wrap.byte_offset = static_cast<uint64_t>(info.data_ptr - file->Data());
+    wrap.byte_size = info.byte_size;
+    XPCOM_TRY(target.host_memory->WrapMemory(file, &wrap, buf.Put()));
+  } else {
+    XPCOM_TRY(device->AllocateBuffer(static_cast<size_t>(info.byte_size), bflags, buf.Put()));
+    XPCOM_TRY(buf->Write(0, xpcom::ByteSlice(info.data_ptr, static_cast<size_t>(info.byte_size))));
+  }
 
   uint32_t tflags = HTP_TENSOR_WEIGHT;
   if (params.enable_weight_tiling) {
@@ -978,22 +997,46 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
   std::shared_ptr<LoadedModelData> data_;
 };
 
-class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLoader> {
+class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLoader, IModelLoaderExt> {
  public:
   XPCOM_METHOD_IMPL(xpcom::Result) LoadFromFile(INpuDevice* device,
                                                 xpcom::StringView gguf_path,
                                                 ModelLoadParams params,
                                                 IModel** out_model) override {
-    XPCOM_ENSURE_ARG_POINTER(device);
+    ModelLoadExParams ex = ToExParams(params);
+    return LoadFromFileEx(device, gguf_path, &ex, out_model);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) LoadFromFileEx(INpuDevice* device,
+                                                  xpcom::StringView gguf_path,
+                                                  ModelLoadExParams* params,
+                                                  IModel** out_model) override {
     XPCOM_ENSURE_ARG_POINTER(out_model);
     *out_model = nullptr;
+    XPCOM_ENSURE_ARG_POINTER(device);
+    XPCOM_ENSURE_ARG_POINTER(params);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
 
     try {
-      // OS mmap avoids copying the entire GGUF file into an extra heap buffer before
-      // uploading individual tensors into device buffers.
-      llm::MappedFile mapped;
-      XPCOM_TRY(mapped.Open(gguf_path.ToString()));
-      return LoadFromMemory(device, mapped.Bytes(), params, out_model);
+      WeightTarget target;
+      target.device = device;
+      std::memcpy(&target.params, params, std::min<size_t>(params->struct_size, sizeof(target.params)));
+      const bool lock = target.params.lock_memory != 0u;
+      if (lock && target.params.prefer_zero_copy_weights == 0u) return xpcom::Result::ErrInvalidArg;
+      if (target.params.prefer_zero_copy_weights != 0u) {
+        target.host_memory = xpcom::QueryInterface<IHostMemoryExt>(device);
+      }
+      if (lock && !target.host_memory) return xpcom::Result::ErrNotImplemented;
+
+      llm::GgufFile gguf;
+      XPCOM_TRY(llm::OpenGgufFiles(gguf_path.ToString(), gguf, target.files));
+      if (target.host_memory) {
+        for (const auto& file : target.files) {
+          if (lock && !file->File().Lock()) return xpcom::Result::ErrOutOfMemory;
+          file->File().Prefetch();
+        }
+      }
+      return LoadParsed(gguf, target, out_model);
     } catch (const std::bad_alloc&) {
       return xpcom::Result::ErrOutOfMemory;
     } catch (const std::length_error&) {
@@ -1017,193 +1060,12 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       if (!llm::ParseGguf(gguf_bytes, gguf, &err)) {
         return xpcom::Result::ErrInvalidArg;
       }
-
-      const auto* arch_mv = gguf.FindMeta("general.architecture");
-      const std::string arch = (arch_mv && arch_mv->AsString()) ? *arch_mv->AsString() : "llama";
-      if (!IsSupportedArchitecture(arch)) {
-        return xpcom::Result::ErrNotImplemented;
-      }
-
-      auto data = std::make_shared<LoadedModelData>();
-      data->device = device;
-
-      const auto* name_mv = gguf.FindMeta("general.name");
-      const std::string name = (name_mv && name_mv->AsString()) ? *name_mv->AsString() : "unnamed";
-      CopyCString(data->info.architecture, sizeof(data->info.architecture), arch);
-      CopyCString(data->info.model_name, sizeof(data->info.model_name), name);
-
-      auto find_arch_meta = [&](const char* suffix) -> const llm::GgufMetadataValue* {
-        if (const auto* v = gguf.FindMeta(arch + "." + suffix)) return v;
-        if (arch != "llama") {
-          return gguf.FindMeta(std::string("llama.") + suffix);
-        }
-        return nullptr;
-      };
-
-      if (const auto* v = find_arch_meta("embedding_length")) data->info.n_embd = v->AsU32();
-      if (const auto* v = find_arch_meta("block_count")) data->info.n_layers = v->AsU32();
-      if (const auto* v = find_arch_meta("feed_forward_length")) data->info.n_ff = v->AsU32();
-      if (const auto* v = find_arch_meta("attention.head_count")) data->info.n_heads = v->AsU32();
-      if (const auto* v = find_arch_meta("attention.head_count_kv")) {
-        data->info.n_kv_heads = v->AsU32();
-      } else {
-        data->info.n_kv_heads = data->info.n_heads;
-      }
-      if (const auto* v = find_arch_meta("attention.layer_norm_rms_epsilon")) {
-        data->info.rms_norm_eps = v->AsF32(1e-5f);
-      }
-      if (const auto* v = find_arch_meta("rope.freq_base")) {
-        data->info.rope_freq_base = v->AsF32(10000.0f);
-      }
-      if (const auto* v = find_arch_meta("rope.scaling.type")) {
-        if (const auto* st = v->AsString()) {
-          if (!st->empty() && *st != "none" && *st != "linear") {
-            return xpcom::Result::ErrNotImplemented;
-          }
-        } else {
-          return xpcom::Result::ErrInvalidArg;
-        }
-      }
-      if (const auto* v = find_arch_meta("rope.scaling.factor")) {
-        const float factor = v->AsF32(1.0f);
-        if (factor > 0.0f) {
-          data->rope_freq_scale = 1.0f / factor;
-        }
-      }
-      // Mistral models use the llama architecture. Qwen files are left alone: their configurations name a window
-      // size even though the window is switched off.
-      if (arch == "llama") {
-        if (const auto* v = gguf.FindMeta("llama.attention.sliding_window")) data->sliding_window = v->AsU32();
-      }
-      data->rope_neox = ArchitectureUsesNeoxRope(arch);
-
-      if (!data->tokenizer.InitFromGguf(gguf)) {
-        return xpcom::Result::ErrNotImplemented;
-      }
-      data->chat_template = llm::DetectChatTemplate(gguf);
-      data->info.bos_token_id = data->tokenizer.BosId();
-      data->info.eos_token_id = data->tokenizer.EosId();
-      data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
-      data->info.add_bos_token = data->tokenizer.AddBosByDefault();
-
-      auto require_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
-        const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
-        if (ti == nullptr) {
-          return xpcom::Result::ErrNotFound;
-        }
-        return UploadTensor(device, *ti, params, dst);
-      };
-
-      auto optional_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
-        const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
-        if (ti == nullptr) {
-          return xpcom::Result::Ok;
-        }
-        return UploadTensor(device, *ti, params, dst);
-      };
-
-      const llm::GgufTensorInfo* embd_ti = gguf.FindTensor("token_embd.weight");
-      if (embd_ti == nullptr) {
-        return xpcom::Result::ErrNotFound;
-      }
-      data->info.dominant_weight_type = embd_ti->dtype;
-      if (data->info.vocab_size == 0) {
-        data->info.vocab_size = static_cast<uint32_t>(embd_ti->ne[1]);
-      }
-      if (data->info.n_embd == 0) {
-        data->info.n_embd = static_cast<uint32_t>(embd_ti->ne[0]);
-      }
-      if (data->info.vocab_size == 0 || data->info.n_embd == 0 || data->info.n_heads == 0) {
-        return xpcom::Result::ErrInvalidArg;
-      }
-      if (data->info.n_kv_heads == 0 || (data->info.n_heads % data->info.n_kv_heads) != 0) {
-        return xpcom::Result::ErrInvalidArg;
-      }
-      // Every transformer block requires at least 9 weight tensors; reject absurd block_count
-      // before allocating layers to avoid OOM from corrupt GGUF metadata.
-      if (data->info.n_layers > gguf.tensors.size() / 9u) {
-        return xpcom::Result::ErrInvalidArg;
-      }
-
-      // Determine head_dim: explicit key_length (Qwen3), else attn_q shape, else n_embd/n_heads.
-      if (const auto* v = find_arch_meta("attention.key_length")) {
-        data->head_dim = v->AsU32();
-      }
-      if (data->head_dim == 0) {
-        if (const llm::GgufTensorInfo* q0 = gguf.FindTensor("blk.0.attn_q.weight")) {
-          if (q0->ne[1] > 0 && (q0->ne[1] % data->info.n_heads) == 0) {
-            data->head_dim = static_cast<uint32_t>(q0->ne[1] / data->info.n_heads);
-          }
-        }
-      }
-      if (data->head_dim == 0) {
-        if ((data->info.n_embd % data->info.n_heads) != 0) {
-          return xpcom::Result::ErrInvalidArg;
-        }
-        data->head_dim = data->info.n_embd / data->info.n_heads;
-      }
-      if (data->head_dim == 0) {
-        return xpcom::Result::ErrInvalidArg;
-      }
-
-      data->rope_n_dims = data->head_dim;
-      if (const auto* v = find_arch_meta("rope.dimension_count")) {
-        const uint32_t rd = v->AsU32(0);
-        if (rd > 0 && rd <= data->head_dim) {
-          data->rope_n_dims = rd;
-        }
-      }
-
-      // Optional Llama 3.1/3.2 per-dimension RoPE frequency factors (1D tensor, len >= rope_n_dims/2).
-      if (const llm::GgufTensorInfo* rf_ti = gguf.FindTensor("rope_freqs.weight")) {
-        if (rf_ti->n_dims != 1 || rf_ti->ne[0] < (data->rope_n_dims / 2u) ||
-            (rf_ti->dtype != DataType::F32 && rf_ti->dtype != DataType::F16 &&
-             rf_ti->dtype != DataType::BF16)) {
-          return xpcom::Result::ErrInvalidArg;
-        }
-        XPCOM_TRY(UploadTensor(device, *rf_ti, params, data->rope_freqs));
-      }
-
-      // Report dominant weight type from the first attention projection if available (many real
-      // Q4_K_M GGUFs keep token_embd in Q6_K/F16 while linear layers are Q4_K).
-      if (const llm::GgufTensorInfo* q0 = gguf.FindTensor("blk.0.attn_q.weight")) {
-        data->info.dominant_weight_type = q0->dtype;
-      }
-
-      XPCOM_TRY(UploadTensor(device, *embd_ti, params, data->token_embd));
-      data->layers.resize(data->info.n_layers);
-      for (uint32_t l = 0; l < data->info.n_layers; ++l) {
-        const std::string p = "blk." + std::to_string(l) + ".";
-        XPCOM_TRY(require_tensor(p + "attn_norm.weight", data->layers[l].attn_norm));
-        XPCOM_TRY(require_tensor(p + "attn_q.weight", data->layers[l].wq));
-        XPCOM_TRY(require_tensor(p + "attn_k.weight", data->layers[l].wk));
-        XPCOM_TRY(require_tensor(p + "attn_v.weight", data->layers[l].wv));
-        XPCOM_TRY(require_tensor(p + "attn_output.weight", data->layers[l].wo));
-        XPCOM_TRY(optional_tensor(p + "attn_q.bias", data->layers[l].bq));
-        XPCOM_TRY(optional_tensor(p + "attn_k.bias", data->layers[l].bk));
-        XPCOM_TRY(optional_tensor(p + "attn_v.bias", data->layers[l].bv));
-        XPCOM_TRY(optional_tensor(p + "attn_output.bias", data->layers[l].bo));
-        XPCOM_TRY(optional_tensor(p + "attn_q_norm.weight", data->layers[l].q_norm));
-        XPCOM_TRY(optional_tensor(p + "attn_k_norm.weight", data->layers[l].k_norm));
-        XPCOM_TRY(require_tensor(p + "ffn_norm.weight", data->layers[l].ffn_norm));
-        XPCOM_TRY(require_tensor(p + "ffn_gate.weight", data->layers[l].w_gate));
-        XPCOM_TRY(require_tensor(p + "ffn_up.weight", data->layers[l].w_up));
-        XPCOM_TRY(require_tensor(p + "ffn_down.weight", data->layers[l].w_down));
-      }
-      XPCOM_TRY(require_tensor("output_norm.weight", data->output_norm));
-
-      // Support tied embeddings (e.g. Llama-3.2-1B, Qwen2.5-0.5B/1.5B, SmolLM2) when output.weight
-      // is omitted in the GGUF.
-      if (gguf.FindTensor("output.weight") != nullptr) {
-        XPCOM_TRY(require_tensor("output.weight", data->output_weight));
-      } else {
-        data->output_weight = data->token_embd;
-        data->tied_embeddings = true;
-      }
-
-      auto model = xpcom::MakeComAs<IModel, LlamaModelImpl>(std::move(data));
-      *out_model = model.Detach();
-      return xpcom::Result::Ok;
+      // The other files cannot be found from memory.
+      if (llm::IsGgufShard(gguf)) return xpcom::Result::ErrInvalidArg;
+      WeightTarget target;
+      target.device = device;
+      target.params = ToExParams(params);
+      return LoadParsed(gguf, target, out_model);
     } catch (const std::bad_alloc&) {
       return xpcom::Result::ErrOutOfMemory;
     } catch (const std::length_error&) {
@@ -1211,6 +1073,204 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     } catch (...) {
       return xpcom::Result::ErrFailure;
     }
+  }
+
+ private:
+  static ModelLoadExParams ToExParams(const ModelLoadParams& params) noexcept {
+    ModelLoadExParams ex{};
+    ex.prefer_zero_copy_weights = params.prefer_zero_copy_weights ? 1u : 0u;
+    ex.enable_weight_tiling = params.enable_weight_tiling ? 1u : 0u;
+    return ex;
+  }
+
+  static xpcom::Result LoadParsed(const llm::GgufFile& gguf, const WeightTarget& target, IModel** out_model) {
+    INpuDevice* device = target.device;
+    const auto* arch_mv = gguf.FindMeta("general.architecture");
+    const std::string arch = (arch_mv && arch_mv->AsString()) ? *arch_mv->AsString() : "llama";
+    if (!IsSupportedArchitecture(arch)) {
+      return xpcom::Result::ErrNotImplemented;
+    }
+
+    auto data = std::make_shared<LoadedModelData>();
+    data->device = device;
+
+    const auto* name_mv = gguf.FindMeta("general.name");
+    const std::string name = (name_mv && name_mv->AsString()) ? *name_mv->AsString() : "unnamed";
+    CopyCString(data->info.architecture, sizeof(data->info.architecture), arch);
+    CopyCString(data->info.model_name, sizeof(data->info.model_name), name);
+
+    auto find_arch_meta = [&](const char* suffix) -> const llm::GgufMetadataValue* {
+      if (const auto* v = gguf.FindMeta(arch + "." + suffix)) return v;
+      if (arch != "llama") {
+        return gguf.FindMeta(std::string("llama.") + suffix);
+      }
+      return nullptr;
+    };
+
+    if (const auto* v = find_arch_meta("embedding_length")) data->info.n_embd = v->AsU32();
+    if (const auto* v = find_arch_meta("block_count")) data->info.n_layers = v->AsU32();
+    if (const auto* v = find_arch_meta("feed_forward_length")) data->info.n_ff = v->AsU32();
+    if (const auto* v = find_arch_meta("attention.head_count")) data->info.n_heads = v->AsU32();
+    if (const auto* v = find_arch_meta("attention.head_count_kv")) {
+      data->info.n_kv_heads = v->AsU32();
+    } else {
+      data->info.n_kv_heads = data->info.n_heads;
+    }
+    if (const auto* v = find_arch_meta("attention.layer_norm_rms_epsilon")) {
+      data->info.rms_norm_eps = v->AsF32(1e-5f);
+    }
+    if (const auto* v = find_arch_meta("rope.freq_base")) {
+      data->info.rope_freq_base = v->AsF32(10000.0f);
+    }
+    if (const auto* v = find_arch_meta("rope.scaling.type")) {
+      if (const auto* st = v->AsString()) {
+        if (!st->empty() && *st != "none" && *st != "linear") {
+          return xpcom::Result::ErrNotImplemented;
+        }
+      } else {
+        return xpcom::Result::ErrInvalidArg;
+      }
+    }
+    if (const auto* v = find_arch_meta("rope.scaling.factor")) {
+      const float factor = v->AsF32(1.0f);
+      if (factor > 0.0f) {
+        data->rope_freq_scale = 1.0f / factor;
+      }
+    }
+    // Mistral models use the llama architecture. Qwen files are left alone: their configurations name a window
+    // size even though the window is switched off.
+    if (arch == "llama") {
+      if (const auto* v = gguf.FindMeta("llama.attention.sliding_window")) data->sliding_window = v->AsU32();
+    }
+    data->rope_neox = ArchitectureUsesNeoxRope(arch);
+
+    if (!data->tokenizer.InitFromGguf(gguf)) {
+      return xpcom::Result::ErrNotImplemented;
+    }
+    data->chat_template = llm::DetectChatTemplate(gguf);
+    data->info.bos_token_id = data->tokenizer.BosId();
+    data->info.eos_token_id = data->tokenizer.EosId();
+    data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
+    data->info.add_bos_token = data->tokenizer.AddBosByDefault();
+
+    auto require_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
+      const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
+      if (ti == nullptr) {
+        return xpcom::Result::ErrNotFound;
+      }
+      return UploadTensor(target, *ti, dst);
+    };
+
+    auto optional_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
+      const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);
+      if (ti == nullptr) {
+        return xpcom::Result::Ok;
+      }
+      return UploadTensor(target, *ti, dst);
+    };
+
+    const llm::GgufTensorInfo* embd_ti = gguf.FindTensor("token_embd.weight");
+    if (embd_ti == nullptr) {
+      return xpcom::Result::ErrNotFound;
+    }
+    data->info.dominant_weight_type = embd_ti->dtype;
+    if (data->info.vocab_size == 0) {
+      data->info.vocab_size = static_cast<uint32_t>(embd_ti->ne[1]);
+    }
+    if (data->info.n_embd == 0) {
+      data->info.n_embd = static_cast<uint32_t>(embd_ti->ne[0]);
+    }
+    if (data->info.vocab_size == 0 || data->info.n_embd == 0 || data->info.n_heads == 0) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    if (data->info.n_kv_heads == 0 || (data->info.n_heads % data->info.n_kv_heads) != 0) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    // Every transformer block requires at least 9 weight tensors; reject absurd block_count
+    // before allocating layers to avoid OOM from corrupt GGUF metadata.
+    if (data->info.n_layers > gguf.tensors.size() / 9u) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+
+    // Determine head_dim: explicit key_length (Qwen3), else attn_q shape, else n_embd/n_heads.
+    if (const auto* v = find_arch_meta("attention.key_length")) {
+      data->head_dim = v->AsU32();
+    }
+    if (data->head_dim == 0) {
+      if (const llm::GgufTensorInfo* q0 = gguf.FindTensor("blk.0.attn_q.weight")) {
+        if (q0->ne[1] > 0 && (q0->ne[1] % data->info.n_heads) == 0) {
+          data->head_dim = static_cast<uint32_t>(q0->ne[1] / data->info.n_heads);
+        }
+      }
+    }
+    if (data->head_dim == 0) {
+      if ((data->info.n_embd % data->info.n_heads) != 0) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      data->head_dim = data->info.n_embd / data->info.n_heads;
+    }
+    if (data->head_dim == 0) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+
+    data->rope_n_dims = data->head_dim;
+    if (const auto* v = find_arch_meta("rope.dimension_count")) {
+      const uint32_t rd = v->AsU32(0);
+      if (rd > 0 && rd <= data->head_dim) {
+        data->rope_n_dims = rd;
+      }
+    }
+
+    // Optional Llama 3.1/3.2 per-dimension RoPE frequency factors (1D tensor, len >= rope_n_dims/2).
+    if (const llm::GgufTensorInfo* rf_ti = gguf.FindTensor("rope_freqs.weight")) {
+      if (rf_ti->n_dims != 1 || rf_ti->ne[0] < (data->rope_n_dims / 2u) ||
+          (rf_ti->dtype != DataType::F32 && rf_ti->dtype != DataType::F16 &&
+           rf_ti->dtype != DataType::BF16)) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      XPCOM_TRY(UploadTensor(target, *rf_ti, data->rope_freqs));
+    }
+
+    // Report dominant weight type from the first attention projection if available (many real
+    // Q4_K_M GGUFs keep token_embd in Q6_K/F16 while linear layers are Q4_K).
+    if (const llm::GgufTensorInfo* q0 = gguf.FindTensor("blk.0.attn_q.weight")) {
+      data->info.dominant_weight_type = q0->dtype;
+    }
+
+    XPCOM_TRY(UploadTensor(target, *embd_ti, data->token_embd));
+    data->layers.resize(data->info.n_layers);
+    for (uint32_t l = 0; l < data->info.n_layers; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      XPCOM_TRY(require_tensor(p + "attn_norm.weight", data->layers[l].attn_norm));
+      XPCOM_TRY(require_tensor(p + "attn_q.weight", data->layers[l].wq));
+      XPCOM_TRY(require_tensor(p + "attn_k.weight", data->layers[l].wk));
+      XPCOM_TRY(require_tensor(p + "attn_v.weight", data->layers[l].wv));
+      XPCOM_TRY(require_tensor(p + "attn_output.weight", data->layers[l].wo));
+      XPCOM_TRY(optional_tensor(p + "attn_q.bias", data->layers[l].bq));
+      XPCOM_TRY(optional_tensor(p + "attn_k.bias", data->layers[l].bk));
+      XPCOM_TRY(optional_tensor(p + "attn_v.bias", data->layers[l].bv));
+      XPCOM_TRY(optional_tensor(p + "attn_output.bias", data->layers[l].bo));
+      XPCOM_TRY(optional_tensor(p + "attn_q_norm.weight", data->layers[l].q_norm));
+      XPCOM_TRY(optional_tensor(p + "attn_k_norm.weight", data->layers[l].k_norm));
+      XPCOM_TRY(require_tensor(p + "ffn_norm.weight", data->layers[l].ffn_norm));
+      XPCOM_TRY(require_tensor(p + "ffn_gate.weight", data->layers[l].w_gate));
+      XPCOM_TRY(require_tensor(p + "ffn_up.weight", data->layers[l].w_up));
+      XPCOM_TRY(require_tensor(p + "ffn_down.weight", data->layers[l].w_down));
+    }
+    XPCOM_TRY(require_tensor("output_norm.weight", data->output_norm));
+
+    // Support tied embeddings (e.g. Llama-3.2-1B, Qwen2.5-0.5B/1.5B, SmolLM2) when output.weight
+    // is omitted in the GGUF.
+    if (gguf.FindTensor("output.weight") != nullptr) {
+      XPCOM_TRY(require_tensor("output.weight", data->output_weight));
+    } else {
+      data->output_weight = data->token_embd;
+      data->tied_embeddings = true;
+    }
+
+    auto model = xpcom::MakeComAs<IModel, LlamaModelImpl>(std::move(data));
+    *out_model = model.Detach();
+    return xpcom::Result::Ok;
   }
 };
 

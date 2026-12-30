@@ -94,6 +94,60 @@ class CpuBuffer final : public xpcom::Implements<CpuBuffer, IDeviceBuffer> {
   uint32_t flags_;
 };
 
+// Part of someone else's memory, such as a mapped model file. Read-only.
+class CpuWrappedBuffer final : public xpcom::Implements<CpuWrappedBuffer, IDeviceBuffer> {
+ public:
+  CpuWrappedBuffer(xpcom::ComPtr<xpcom::IBuffer> owner, const uint8_t* data, size_t size, uint32_t flags)
+      : owner_(std::move(owner)), data_(data), size_(size), flags_(flags | kBufferHostVisible) {}
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetByteSize(size_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = size_;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetFlags(uint32_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = flags_;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetDmaFd(int32_t* out_value) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = -1;
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Write(size_t, xpcom::ByteSlice) override {
+    return xpcom::Result::ErrNotImplemented;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Read(size_t offset, xpcom::MutableByteSlice out_data) const override {
+    if (offset > size_ || out_data.length > size_ - offset) return xpcom::Result::ErrOutOfRange;
+    if (out_data.length > 0 && out_data.data == nullptr) return xpcom::Result::ErrInvalidArg;
+    if (out_data.length > 0) std::memcpy(out_data.data, data_ + offset, out_data.length);
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) MapReadOnly(void** out_ptr) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_ptr);
+    *out_ptr = const_cast<uint8_t*>(data_);
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) MapMutable(void** out_ptr) override {
+    XPCOM_ENSURE_ARG_POINTER(out_ptr);
+    *out_ptr = nullptr;
+    return xpcom::Result::ErrNotImplemented;
+  }
+
+ private:
+  xpcom::ComPtr<xpcom::IBuffer> owner_;
+  const uint8_t* data_;
+  size_t size_;
+  uint32_t flags_;
+};
+
 class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
  public:
   CpuTensor(TensorDesc desc, xpcom::ComPtr<IDeviceBuffer> buf)
@@ -373,10 +427,12 @@ class CpuComputeGraph final
       KernelTensorView dst_views[HTP_MAX_OP_OUTPUTS]{};
 
       for (size_t i = 0; i < node.srcs.size(); ++i) {
-        XPCOM_TRY(MakeView(node.srcs[i].Get(), src_views[i]));
+        // SetRows writes to its first input.
+        const bool writable = node.desc.opcode == HTP_OP_SET_ROWS && i == 0u;
+        XPCOM_TRY(MakeView(node.srcs[i].Get(), writable, src_views[i]));
       }
       for (size_t i = 0; i < node.dsts.size(); ++i) {
-        XPCOM_TRY(MakeView(node.dsts[i].Get(), dst_views[i]));
+        XPCOM_TRY(MakeView(node.dsts[i].Get(), true, dst_views[i]));
       }
 
       const HtpStatus st = ExecuteHtpOp(node.desc,
@@ -434,13 +490,13 @@ class CpuComputeGraph final
     compiled_ = false;
   }
 
-  static xpcom::Result MakeView(ITensor* t, KernelTensorView& out) {
+  static xpcom::Result MakeView(ITensor* t, bool writable, KernelTensorView& out) {
     TensorDesc desc{};
     XPCOM_TRY(t->GetDesc(&desc));
     xpcom::ComPtr<IDeviceBuffer> buf;
     XPCOM_TRY(t->GetBuffer(buf.Put()));
     void* ptr = nullptr;
-    XPCOM_TRY(buf->MapMutable(&ptr));
+    XPCOM_TRY(writable ? buf->MapMutable(&ptr) : buf->MapReadOnly(&ptr));
     auto* base = static_cast<uint8_t*>(ptr);
     out = KernelTensorView::FromDesc(base != nullptr ? (base + desc.byte_offset) : nullptr, desc);
     return xpcom::Result::Ok;
@@ -453,7 +509,7 @@ class CpuComputeGraph final
   GraphProfileStats stats_{};
 };
 
-class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
+class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice, IHostMemoryExt> {
  public:
   explicit CpuDevice(uint32_t num_threads = 0) : pool_(num_threads) {}
 
@@ -514,6 +570,32 @@ class CpuDevice final : public xpcom::Implements<CpuDevice, INpuDevice> {
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Synchronize() override { return xpcom::Result::Ok; }
+
+  // ---- IHostMemoryExt ----
+
+  XPCOM_METHOD_IMPL(xpcom::Result) WrapMemory(xpcom::IBuffer* memory,
+                                              WrapMemoryParams* params,
+                                              IDeviceBuffer** out_buffer) override {
+    XPCOM_ENSURE_ARG_POINTER(out_buffer);
+    *out_buffer = nullptr;
+    XPCOM_ENSURE_ARG_POINTER(memory);
+    XPCOM_ENSURE_ARG_POINTER(params);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    WrapMemoryParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    const uint64_t available = memory->Size();
+    if (p.byte_offset > available || p.byte_size > available - p.byte_offset) return xpcom::Result::ErrOutOfRange;
+    if (memory->Data() == nullptr) return xpcom::Result::ErrInvalidArg;
+    try {
+      auto buf = xpcom::MakeComAs<IDeviceBuffer, CpuWrappedBuffer>(
+          xpcom::ComPtr<xpcom::IBuffer>(memory), memory->Data() + static_cast<size_t>(p.byte_offset),
+          static_cast<size_t>(p.byte_size), p.flags);
+      *out_buffer = buf.Detach();
+      return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    }
+  }
 
  private:
   ThreadPool pool_;

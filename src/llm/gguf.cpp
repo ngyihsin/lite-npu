@@ -1,6 +1,7 @@
 #include "llm/gguf.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -438,6 +439,8 @@ uint32_t GgufMetadataValue::AsU32(uint32_t def) const noexcept {
   if (const auto* p = std::get_if<int32_t>(&value)) return static_cast<uint32_t>(*p);
   if (const auto* p = std::get_if<uint64_t>(&value)) return static_cast<uint32_t>(*p);
   if (const auto* p = std::get_if<int64_t>(&value)) return static_cast<uint32_t>(*p);
+  if (const auto* p = std::get_if<uint16_t>(&value)) return *p;
+  if (const auto* p = std::get_if<uint8_t>(&value)) return *p;
   return def;
 }
 
@@ -619,6 +622,82 @@ void MappedFile::Close() noexcept {
   }
 #endif
   size_ = 0;
+}
+
+void MappedFile::Prefetch() const noexcept {
+#if defined(MADV_WILLNEED) && !defined(_WIN32)
+  if (data_ != nullptr) {
+    (void)::madvise(const_cast<uint8_t*>(data_), size_, MADV_NORMAL);
+    (void)::madvise(const_cast<uint8_t*>(data_), size_, MADV_WILLNEED);
+  }
+#endif
+}
+
+bool MappedFile::Lock() const noexcept {
+  if (data_ == nullptr) return false;
+#if defined(_WIN32)
+  void* view = const_cast<uint8_t*>(data_);
+  if (::VirtualLock(view, size_)) return true;
+  // A process may only lock a little less than its minimum working set, which is small by default.
+  SIZE_T min_size = 0;
+  SIZE_T max_size = 0;
+  if (!::GetProcessWorkingSetSize(::GetCurrentProcess(), &min_size, &max_size)) return false;
+  const SIZE_T more = size_ + (1u << 20);
+  return ::SetProcessWorkingSetSize(::GetCurrentProcess(), min_size + more, max_size + more) &&
+         ::VirtualLock(view, size_);
+#else
+  return ::mlock(data_, size_) == 0;
+#endif
+}
+
+bool IsGgufShard(const GgufFile& gguf) {
+  const auto* count = gguf.FindMeta("split.count");
+  return count != nullptr && count->AsU32() > 1u;
+}
+
+xpcom::Result OpenGgufFiles(const std::string& path,
+                            GgufFile& out,
+                            std::vector<xpcom::ComPtr<MappedFileBuffer>>& files) {
+  files.clear();
+  const auto open = [&files](const std::string& file_path, GgufFile& gguf) {
+    MappedFile mapped;
+    XPCOM_TRY(mapped.Open(file_path));
+    files.push_back(xpcom::MakeCom<MappedFileBuffer>(std::move(mapped)));
+    return ParseGguf(files.back()->File().Bytes(), gguf) ? xpcom::Result::Ok : xpcom::Result::ErrInvalidArg;
+  };
+  XPCOM_TRY(open(path, out));
+  if (!IsGgufShard(out)) return xpcom::Result::Ok;
+
+  const uint32_t count = out.FindMeta("split.count")->AsU32();
+  const auto suffix = [count](uint32_t number) {
+    char text[40];
+    std::snprintf(text, sizeof(text), "-%05u-of-%05u.gguf", number, count);
+    return std::string(text);
+  };
+  const std::string first = suffix(1);
+  const auto* no = out.FindMeta("split.no");
+  const auto* total = out.FindMeta("split.tensors.count");
+  if (count > 0xFFFFu || no == nullptr || no->AsU32(1) != 0u || total == nullptr || path.size() < first.size() ||
+      path.compare(path.size() - first.size(), first.size(), first) != 0) {
+    return xpcom::Result::ErrInvalidArg;
+  }
+  const std::string prefix = path.substr(0, path.size() - first.size());
+
+  for (uint32_t i = 1; i < count; ++i) {
+    GgufFile part;
+    XPCOM_TRY(open(prefix + suffix(i + 1u), part));
+    const auto* part_no = part.FindMeta("split.no");
+    const auto* part_count = part.FindMeta("split.count");
+    if (part_no == nullptr || part_no->AsU32() != i || part_count == nullptr || part_count->AsU32() != count) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    for (GgufTensorInfo& t : part.tensors) {
+      t.shard = i;
+      if (!out.tensor_index.emplace(t.name, out.tensors.size()).second) return xpcom::Result::ErrInvalidArg;
+      out.tensors.push_back(std::move(t));
+    }
+  }
+  return out.tensors.size() == total->AsU32() ? xpcom::Result::Ok : xpcom::Result::ErrInvalidArg;
 }
 
 bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
@@ -823,6 +902,9 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
     out.tensor_index[ti.name] = out.tensors.size();
     out.tensors.push_back(std::move(ti));
   }
+
+  // The first file of a split model may hold only metadata, and then need not be padded.
+  if (n_tensors == 0) return true;
 
   if (!CheckedAlignUpU64(static_cast<uint64_t>(r.Pos()), out.alignment, out.data_offset) ||
       out.data_offset > bytes.length) {
