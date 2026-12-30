@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "llm/pre_tokenizer.hpp"
-#include "llm/unicode_tables.hpp"
+#include "llm/unicode.hpp"
 
 #if defined(_MSC_VER)
 #define LITENPU_NOINLINE __declspec(noinline)
@@ -1239,9 +1239,12 @@ class Parser {
 // Interpreter
 // ---------------------------------------------------------------------------------------------------------------------
 
-unicode::CharClass ClassOf(uint32_t cp) {
-  const auto it = std::upper_bound(std::begin(unicode::kClassRanges), std::end(unicode::kClassRanges), (cp << 4) | 15u);
-  return static_cast<unicode::CharClass>(*(it - 1) & 15u);
+using unicode::ClassOf;
+
+// Whether Python's repr() shows the character itself. "Other" are those that Unicode does not assign.
+bool IsPrintable(uint32_t cp) {
+  const unicode::CharClass c = ClassOf(cp);
+  return cp == ' ' || (c != unicode::CharClass::Space && c != unicode::CharClass::Control && c != unicode::CharClass::Other);
 }
 
 // The same characters as Python's str.isspace.
@@ -1704,8 +1707,7 @@ class Interpreter {
         out.Append(std::string("\\") + c, mark);
       } else if (c == '\n' || c == '\r' || c == '\t') {
         out.Append(c == '\n' ? "\\n" : c == '\r' ? "\\r" : "\\t", mark);
-      } else if (c != ' ' && (ClassOf(cp) == unicode::CharClass::Space || ClassOf(cp) == unicode::CharClass::Other ||
-                              cp < 0x20u)) {
+      } else if (!IsPrintable(cp)) {
         out.Append(cp < 0x100u ? "\\x" + Hex(cp, 2) : cp < 0x10000u ? "\\u" + Hex(cp, 4) : "\\U" + Hex(cp, 8), mark);
       } else {
         out.Append(bytes, mark);

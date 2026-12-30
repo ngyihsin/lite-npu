@@ -113,6 +113,17 @@ TEST_CASE(JinjaFiltersAndMethods) {
   EXPECT_EQ(Render("{{ strftime_now('%d %b %Y') }}"), "27 Jul 2024");
 }
 
+// In a list, characters that cannot be printed are escaped as Python does.
+TEST_CASE(JinjaQuotesTextLikePython) {
+  const std::string escaped =
+      "['\\x00\\x1b\\x7f\\x85\\xa0\\xad\\u200b\\u200d\\u2028\\u3000\\ue000\\ufeff\\u0378\\U000e0001']";
+  const std::string escapes =
+      R"({"l": ["\u0000\u001b\u007f\u0085\u00a0\u00ad\u200b\u200d\u2028\u3000\ue000\ufeff\u0378\udb40\udc01"]})";
+  EXPECT_EQ(Render("{{ l }}", escapes), escaped);
+  EXPECT_EQ(Render("{{ l }}", "{\"l\": [\" ~\xC2\xA1\xC3\xA9\xE4\xB8\xAD\xCC\x81\xF0\x9F\x9A\x80\"]}"),
+            "[' ~\xC2\xA1\xC3\xA9\xE4\xB8\xAD\xCC\x81\xF0\x9F\x9A\x80']");
+}
+
 TEST_CASE(JinjaErrorsNameTheLineAndTheReason) {
   EXPECT_EQ(Render("a\n{{ raise_exception('Bad roles') }}"), "ERROR line 2: Bad roles");
   EXPECT_TRUE(Fails("{% if 1 %}", "line 1"));
