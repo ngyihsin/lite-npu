@@ -616,8 +616,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
                       n_tokens, 0u};
     // Tells apart models of the same shape, such as two fine-tunes, by hashing some of their weights (FNV-1a).
     out.model_id = 14695981039346656037ull;
-    const LayerWeights& last = model_->layers.back();
-    for (ITensor* t : {model_->output_norm.Get(), last.attn_norm.Get(), last.ffn_norm.Get(), last.wq.Get()}) {
+    std::vector<ITensor*> sample = {model_->output_norm.Get()};
+    if (!model_->layers.empty()) {
+      const LayerWeights& last = model_->layers.back();
+      sample.insert(sample.end(), {last.attn_norm.Get(), last.ffn_norm.Get(), last.wq.Get()});
+    }
+    for (ITensor* t : sample) {
       TensorDesc d{};
       XPCOM_TRY(t->GetDesc(&d));
       std::vector<uint8_t> bytes(static_cast<size_t>(d.ByteSize()));
