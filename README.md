@@ -196,6 +196,24 @@ params.grammar = grammar.Get();  // keep it until GenerateEx returns
 - **Later start:** with trigger words, everything is allowed up to the first of them. The grammar starts with that word. `SamplerParams` also takes token IDs. Regular expressions are not supported.
 - **Errors:** left recursion, undefined rules and syntax errors are reported with the line or the rule. A text that a grammar could match in more than about 65,000 ways at once counts as not allowed.
 
+### JSON Schemas
+
+With a JSON Schema, the reply is always JSON that is valid for it, as long as it is not cut off:
+
+```cpp
+auto grammar = litenpu::sdk::CreateJsonGrammar(model.Get(), R"({
+  "type": "object",
+  "properties": {"city": {"type": "string"}, "population": {"type": "integer", "minimum": 0}},
+  "required": ["city", "population"]
+})", nullptr, &error);
+```
+
+- **In the CLI:** `--json-schema '<schema>'` or `--json-schema-file schema.json`. The model does not see the schema, so describe the JSON in the prompt too.
+- **Supported:** `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `prefixItems`, `minItems`, `maxItems`, `minLength`, `maxLength`, `pattern`, the limits of numbers, `anyOf`, `allOf`, `$ref` within the schema, and the formats `date`, `time`, `date-time`, `uuid`, `ipv4` and `email`.
+- **Supported in part:** `oneOf` only if it is clear that no value is valid for two alternatives. `minProperties` up to 1 or the number of required properties, and `maxProperties` for objects without named properties. `unevaluatedProperties` and `unevaluatedItems` at the top of a value.
+- **Not supported:** other keywords, such as `multipleOf`, `uniqueItems`, `not`, `if` and `patternProperties`, are an error that says where they are. So are unknown keywords, because they are often typing errors. `--json-schema-lenient` or `ignore_unsupported_schema_keywords` ignores them, and the reply may then break them. Remarks such as `title` and `description` are always ignored.
+- **Narrower than the schema:** properties are written in the order of the schema. Unknown ones are only written if `additionalProperties` allows them explicitly or there are no named ones. Numbers have up to 15 digits.
+
 ### Tool calls and reasoning in replies
 
 `sdk::CreateReplyParser` makes a parser that splits a reply into `reasoning_content`, `content` and `tool_calls` while it is generated, in the JSON form of OpenAI's API:

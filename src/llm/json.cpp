@@ -184,6 +184,7 @@ class Parser {
       return true;
     }
     out.type = Json::Type::Float;
+    out.literal = text;
     return ParseDouble(text, out.number) || Fail("bad number");
   }
 
