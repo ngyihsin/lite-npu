@@ -8,8 +8,8 @@
 #include <vector>
 
 #include "litenpu/sdk.hpp"
-#include "llm/gguf.hpp"
 #include "llm/sampler.hpp"
+#include "llm/synthetic_gguf.hpp"
 #include "test_harness.hpp"
 
 using namespace litenpu;

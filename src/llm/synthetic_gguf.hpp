@@ -1,0 +1,50 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "litenpu/abi_types.hpp"
+
+namespace litenpu::llm {
+
+// Spec parameters for generating a valid synthetic GGUF v3 binary.
+struct SyntheticLlamaConfig {
+  uint32_t vocab_size = 64;
+  uint32_t n_layers = 2;
+  uint32_t n_embd = 64;
+  uint32_t n_heads = 4;
+  uint32_t n_kv_heads = 2;
+  uint32_t n_ff = 128;
+  uint32_t context_length = 256;
+  float rms_norm_eps = 1e-5f;
+  float rope_freq_base = 10000.0f;
+  DataType weight_type = DataType::Q4_0;
+  uint64_t seed = 12345;
+  std::string model_name = "TinyLlama-LiteNPU-Demo";
+
+  // Extended architecture / tokenizer options (defaults preserve legacy TinyLlama output).
+  std::string architecture = "llama";
+  bool tied_embeddings = false;
+  bool attention_biases = false;
+  bool qk_norm = false;
+  std::string tokenizer_model;
+  std::string tokenizer_pre;
+  std::string chat_template;
+  bool add_space_prefix = true;
+  int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
+  std::string rope_scaling_type;
+  std::vector<float> rope_freqs;
+  uint32_t sliding_window = 0;  // 0 = omit metadata key
+  std::vector<std::string> custom_vocab;
+  std::vector<std::string> custom_merges;
+  std::vector<float> custom_scores;
+  std::vector<int32_t> custom_token_types;
+  int32_t bos_token_id = 1;
+  int32_t eos_token_id = 2;
+};
+
+// Builds a valid GGUF v3 model in memory, for the demo and the tests. Not part of the litenpu library.
+std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg);
+
+}  // namespace litenpu::llm

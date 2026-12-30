@@ -14,6 +14,25 @@
 
 namespace litenpu::llm {
 
+constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF" little-endian
+constexpr uint32_t kGgufVersionMax = 3u;
+
+enum GgufValueType : uint32_t {
+  GGUF_TYPE_UINT8 = 0,
+  GGUF_TYPE_INT8 = 1,
+  GGUF_TYPE_UINT16 = 2,
+  GGUF_TYPE_INT16 = 3,
+  GGUF_TYPE_UINT32 = 4,
+  GGUF_TYPE_INT32 = 5,
+  GGUF_TYPE_FLOAT32 = 6,
+  GGUF_TYPE_BOOL = 7,
+  GGUF_TYPE_STRING = 8,
+  GGUF_TYPE_ARRAY = 9,
+  GGUF_TYPE_UINT64 = 10,
+  GGUF_TYPE_INT64 = 11,
+  GGUF_TYPE_FLOAT64 = 12,
+};
+
 struct GgufTensorInfo {
   std::string name;
   uint32_t n_dims = 0;
@@ -137,45 +156,5 @@ xpcom::Result OpenGgufFiles(const std::string& path,
 
 // Parses a GGUF v2/v3 binary buffer in memory (non-owning tensor data_ptr views).
 bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error = nullptr);
-
-// Spec parameters for generating a valid synthetic GGUF v3 binary.
-struct SyntheticLlamaConfig {
-  uint32_t vocab_size = 64;
-  uint32_t n_layers = 2;
-  uint32_t n_embd = 64;
-  uint32_t n_heads = 4;
-  uint32_t n_kv_heads = 2;
-  uint32_t n_ff = 128;
-  uint32_t context_length = 256;
-  float rms_norm_eps = 1e-5f;
-  float rope_freq_base = 10000.0f;
-  DataType weight_type = DataType::Q4_0;
-  uint64_t seed = 12345;
-  std::string model_name = "TinyLlama-LiteNPU-Demo";
-
-  // Extended architecture / tokenizer options (defaults preserve legacy TinyLlama output).
-  std::string architecture = "llama";
-  bool tied_embeddings = false;
-  bool attention_biases = false;
-  bool qk_norm = false;
-  std::string tokenizer_model;
-  std::string tokenizer_pre;
-  std::string chat_template;
-  bool add_space_prefix = true;
-  int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
-  std::string rope_scaling_type;
-  std::vector<float> rope_freqs;
-  uint32_t sliding_window = 0;  // 0 = omit metadata key
-  std::vector<std::string> custom_vocab;
-  std::vector<std::string> custom_merges;
-  std::vector<float> custom_scores;
-  std::vector<int32_t> custom_token_types;
-  int32_t bos_token_id = 1;
-  int32_t eos_token_id = 2;
-};
-
-// Builds a spec-compliant GGUF v3 model in memory (exported via LITENPU_API
-// so CLI demo and unit tests can construct test models directly).
-LITENPU_API std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg);
 
 }  // namespace litenpu::llm
