@@ -424,6 +424,10 @@ const std::vector<float>* GgufMetadataValue::AsF32Array() const noexcept {
   return std::get_if<std::vector<float>>(&value);
 }
 
+const std::vector<uint8_t>* GgufMetadataValue::AsByteArray() const noexcept {
+  return std::get_if<std::vector<uint8_t>>(&value);
+}
+
 const GgufMetadataValue* GgufFile::FindMeta(const std::string& key) const {
   auto it = metadata.find(key);
   return it != metadata.end() ? &it->second : nullptr;
@@ -793,6 +797,12 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
           std::vector<float> arr(static_cast<size_t>(count));
           for (uint64_t j = 0; j < count; ++j) {
             if (!r.Read(arr[static_cast<size_t>(j)])) return fail("Failed to read float32 array");
+          }
+          mv.value = std::move(arr);
+        } else if (elem_type == GGUF_TYPE_UINT8 || elem_type == GGUF_TYPE_INT8) {
+          std::vector<uint8_t> arr(static_cast<size_t>(count));
+          for (uint8_t& byte : arr) {
+            if (!r.Read(byte)) return fail("Failed to read uint8 array");
           }
           mv.value = std::move(arr);
         } else {

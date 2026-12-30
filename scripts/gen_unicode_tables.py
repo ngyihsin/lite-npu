@@ -4,9 +4,11 @@
 import pathlib
 import unicodedata
 
-CLASSES = ["Other", "Digit", "OtherNumber", "Upper", "Lower", "Title", "OtherLetter", "Mark", "Punct", "Symbol", "Space"]
+CLASSES = ["Other", "Digit", "OtherNumber", "Upper", "Lower", "Title", "OtherLetter", "Mark", "Punct", "Symbol", "Space",
+           "Control"]
 BY_CATEGORY = {"Nd": "Digit", "Nl": "OtherNumber", "No": "OtherNumber", "Lu": "Upper", "Ll": "Lower", "Lt": "Title",
-               "Lm": "OtherLetter", "Lo": "OtherLetter"}
+               "Lm": "OtherLetter", "Lo": "OtherLetter", "Cc": "Control", "Cf": "Control", "Co": "Control",
+               "Cs": "Control"}
 BY_GROUP = {"M": "Mark", "P": "Punct", "S": "Symbol"}
 # The White_Space property.
 SPACES = {*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000}
@@ -17,6 +19,21 @@ def class_of(cp: int) -> int:
         return CLASSES.index("Space")
     category = unicodedata.category(chr(cp))
     return CLASSES.index(BY_CATEGORY.get(category) or BY_GROUP.get(category[0]) or "Other")
+
+
+def lower(cp: int) -> int:
+    text = chr(cp).lower()
+    return ord(text) if len(text) == 1 else ord("i") if cp == 0x130 else cp
+
+
+def base(cp: int) -> int:
+    """The first character of the canonical decomposition. That of a Hangul syllable is computed instead."""
+    return cp if 0xAC00 <= cp <= 0xD7A3 else ord(unicodedata.normalize("NFD", chr(cp))[0])
+
+
+def pairs(function) -> str:
+    entries = [f"{{0x{cp:X}u, 0x{function(cp):X}u}}," for cp in range(0x110000) if function(cp) != cp]
+    return "\n    ".join(" ".join(entries[i:i + 6]) for i in range(0, len(entries), 6))
 
 
 def main() -> None:
@@ -41,6 +58,21 @@ enum class CharClass : uint8_t {{ {", ".join(CLASSES)} }};
 // Each entry is the first code point of a range, shifted left by 4, plus the CharClass of that range.
 inline constexpr uint32_t kClassRanges[] = {{
     {(chr(10) + "    ").join(lines)}
+}};
+
+struct Mapping {{
+  uint32_t from;
+  uint32_t to;
+}};
+
+// Characters whose lowercase form is another single character.
+inline constexpr Mapping kLowercase[] = {{
+    {pairs(lower)}
+}};
+
+// Characters with an accent or another mark, and what is left without it.
+inline constexpr Mapping kBase[] = {{
+    {pairs(base)}
 }};
 
 }}  // namespace litenpu::llm::unicode

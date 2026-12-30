@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "llm/gguf.hpp"
+#include "llm/piece_index.hpp"
 #include "llm/pre_tokenizer.hpp"
 
 namespace litenpu::llm {
@@ -18,11 +19,19 @@ enum class TokenizerKind {
   GreedyFallback = 0,
   ByteLevelBpe = 1,
   SentencePiece = 2,
+  CharacterBpe = 3,
+  WordPiece = 4,
+  Unigram = 5,
+  Rwkv = 6,
 };
 
 // GGUF-backed tokenizer supporting:
 // - Byte-level BPE ("gpt2": Llama 3, Qwen, Mistral, DeepSeek, StarCoder and others, see pre_tokenizer.cpp)
 // - SentencePiece ("llama": Llama 1/2, Mistral, TinyLlama)
+// - BPE on characters, with SentencePiece's spaces and byte tokens ("gemma4")
+// - WordPiece ("bert": BERT and other embedding models)
+// - Unigram ("t5": T5 and XLM-RoBERTa)
+// - RWKV World ("rwkv")
 // - Legacy greedy prefix matching fallback for synthetic test GGUFs without merges/scores.
 class GgufTokenizer {
  public:
@@ -68,7 +77,22 @@ class GgufTokenizer {
   void EncodeText(std::string_view text,
                   const std::vector<std::pair<size_t, bool>>& parts,
                   std::vector<int32_t>& out) const;
+  bool InitWordPiece(const GgufFile& gguf);
+  bool InitUnigram(const GgufFile& gguf);
+  bool InitRwkv();
+  // Leaves out control tokens. Returns false if a piece is too long.
+  bool IndexPieces(const std::vector<std::string>& pieces);
   void EncodeBpeSegment(std::string_view segment, std::vector<int32_t>& out) const;
+  void EncodeCharacterBpeSegment(std::string_view segment, bool add_leading_space, std::vector<int32_t>& out) const;
+  // Merges neighbours as long as there is a rule for them.
+  void MergeSymbols(std::vector<std::string> symbols, std::vector<std::string>& out) const;
+  void EncodeWordPieceSegment(std::string_view segment, std::vector<int32_t>& out) const;
+  void EncodeUnigramSegment(std::string_view segment, std::vector<int32_t>& out) const;
+  // The spelling of text in a Unigram vocabulary.
+  std::string NormalizeForUnigram(std::string_view text) const;
+  // Finds the longest start of text that the character map of the file replaces. Returns its length, or 0.
+  size_t FindReplacement(std::string_view text, std::string_view& out) const;
+  void EncodeRwkvSegment(std::string_view segment, std::vector<int32_t>& out) const;
   void EncodeSpmSegment(std::string_view segment,
                         bool add_leading_space,
                         std::vector<int32_t>& out) const;
@@ -82,6 +106,8 @@ class GgufTokenizer {
   PreTokenizer pre_tokenizer_;
   bool whole_words_ = false;
   std::vector<std::string> vocab_;
+  std::vector<std::string> pieces_;  // Rwkv: the tokens without escapes
+  PieceIndex index_;                 // WordPiece, Unigram, Rwkv
   std::vector<float> scores_;
   std::vector<int32_t> token_types_;
   std::unordered_map<std::string, int32_t> token_to_id_;
@@ -98,6 +124,14 @@ class GgufTokenizer {
   bool add_eos_default_ = false;
   bool clean_spaces_ = false;
   bool add_space_prefix_ = true;
+  bool space_only_at_start_ = false;  // add it only before text that starts a prompt, and has no space itself
+  bool lowercase_ = true;             // WordPiece
+  bool strip_accents_ = true;         // WordPiece
+  bool merge_spaces_ = false;         // Unigram
+  bool has_all_bytes_ = false;        // Unigram: a token for each byte
+  double unknown_score_ = 0.0;        // Unigram
+  std::vector<uint32_t> char_map_;    // Unigram: a double array, see FindReplacement
+  std::string replacements_;          // Unigram: strings that end with a zero
 };
 
 }  // namespace litenpu::llm

@@ -5,7 +5,7 @@
 #include <iterator>
 #include <utility>
 
-#include "llm/unicode_tables.hpp"
+#include "llm/unicode.hpp"
 
 namespace litenpu::llm {
 
@@ -48,8 +48,7 @@ bool IsHan(uint32_t cp) noexcept {
 }
 
 uint32_t ClassBits(uint32_t cp) noexcept {
-  const auto* it = std::upper_bound(std::begin(unicode::kClassRanges), std::end(unicode::kClassRanges), cp << 4 | 15u);
-  return 1u << (*(it - 1) & 15u) | (IsHan(cp) ? kHan : 0u);
+  return Bit(unicode::ClassOf(cp)) | (IsHan(cp) ? kHan : 0u);
 }
 
 struct Char {
