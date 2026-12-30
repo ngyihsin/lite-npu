@@ -136,6 +136,8 @@ void QuantizeF32ToQ4_0(const float* src, BlockQ4_0* dst, size_t n_elems) noexcep
 void QuantizeF32ToQ4_1(const float* src, BlockQ4_1* dst, size_t n_elems) noexcept;
 void QuantizeF32ToQ5_0(const float* src, BlockQ5_0* dst, size_t n_elems) noexcept;
 void QuantizeF32ToQ5_1(const float* src, BlockQ5_1* dst, size_t n_elems) noexcept;
+void QuantizeF32ToIQ4_NL(const float* src, BlockIQ4_NL* dst, size_t n_elems) noexcept;
+void QuantizeF32ToIQ4_XS(const float* src, BlockIQ4_XS* dst, size_t n_elems) noexcept;
 void QuantizeF32ToQ2_K(const float* src, BlockQ2_K* dst, size_t n_elems) noexcept;
 void QuantizeF32ToQ3_K(const float* src, BlockQ3_K* dst, size_t n_elems) noexcept;
 void QuantizeF32ToQ4_K(const float* src, BlockQ4_K* dst, size_t n_elems) noexcept;
@@ -146,8 +148,12 @@ void QuantizeF32ToQ6_K(const float* src, BlockQ6_K* dst, size_t n_elems) noexcep
 void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems) noexcept;
 
 // Encodes a single row from F32. Returns false, and writes nothing, for types that can only be read: I32,
-// MXFP4 and the IQ and TQ formats.
+// MXFP4, IQ1 to IQ3 and the TQ formats.
 bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems) noexcept;
+// The same, but errors count more in columns with a high importance (n_elems values >= 0, or null). Types without
+// such an encoder (F32, F16, BF16, Q8_0) ignore it. Also returns false if the row does not consist of whole blocks.
+bool QuantizeRowWithImportance(DataType dt, const float* src, const float* importance, void* dst,
+                               size_t n_elems) noexcept;
 
 // Exact scalar reference implementation of VecDotToF32 (also used for tail blocks & parity tests).
 float VecDotToF32Scalar(DataType weight_type,

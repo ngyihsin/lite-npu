@@ -13,6 +13,7 @@
 #include "gguf_rank4.hpp"
 #include "llm/gguf.hpp"
 #include "llm/gguf_quantize.hpp"
+#include "llm/importance_matrix.hpp"
 #include "llm/synthetic_gguf.hpp"
 #include "test_harness.hpp"
 
@@ -91,6 +92,87 @@ std::vector<float> Values(const llm::GgufTensorInfo& t) {
   return values;
 }
 
+// Files as llama-imatrix writes them.
+struct ImatrixEntry {
+  std::string name;
+  std::vector<float> sums;
+  float count = 1.0f;
+};
+
+template <typename T>
+void Put(std::vector<uint8_t>& to, T value) {
+  const auto* p = reinterpret_cast<const uint8_t*>(&value);
+  to.insert(to.end(), p, p + sizeof(T));
+}
+
+template <typename Size>
+void PutText(std::vector<uint8_t>& to, const std::string& text) {
+  Put(to, static_cast<Size>(text.size()));
+  to.insert(to.end(), text.begin(), text.end());
+}
+
+std::vector<uint8_t> DatImatrix(const std::vector<ImatrixEntry>& entries, int32_t chunks, const std::string& dataset) {
+  std::vector<uint8_t> out;
+  Put(out, static_cast<int32_t>(entries.size()));
+  for (const auto& e : entries) {
+    PutText<int32_t>(out, e.name);
+    Put(out, static_cast<int32_t>(e.count));
+    Put(out, static_cast<int32_t>(e.sums.size()));
+    for (float v : e.sums) Put(out, v);
+  }
+  Put(out, chunks);
+  PutText<int32_t>(out, dataset);
+  return out;
+}
+
+std::vector<uint8_t> GgufImatrix(const std::vector<ImatrixEntry>& entries, uint32_t chunks, const std::string& dataset) {
+  std::vector<uint8_t> out;
+  Put(out, llm::kGgufMagic);
+  Put(out, uint32_t{3});
+  Put(out, static_cast<uint64_t>(entries.size() * 2u));
+  Put(out, uint64_t{3});
+  PutText<uint64_t>(out, "imatrix.datasets");
+  Put(out, uint32_t{9});  // array
+  Put(out, uint32_t{8});  // of strings
+  Put(out, uint64_t{1});
+  PutText<uint64_t>(out, dataset);
+  PutText<uint64_t>(out, "imatrix.chunk_count");
+  Put(out, uint32_t{4});
+  Put(out, chunks);
+  PutText<uint64_t>(out, "imatrix.chunk_size");
+  Put(out, uint32_t{4});
+  Put(out, uint32_t{512});
+  std::vector<uint8_t> data;
+  const auto tensor = [&](const std::string& name, const std::vector<float>& values) {
+    PutText<uint64_t>(out, name);
+    Put(out, uint32_t{1});
+    Put(out, static_cast<uint64_t>(values.size()));
+    Put(out, uint32_t{0});  // F32
+    Put(out, static_cast<uint64_t>(data.size()));
+    for (float v : values) Put(data, v);
+    data.resize((data.size() + 31u) / 32u * 32u);
+  };
+  for (const auto& e : entries) {
+    tensor(e.name + ".in_sum2", e.sums);
+    tensor(e.name + ".counts", {e.count});
+  }
+  out.resize((out.size() + 31u) / 32u * 32u);
+  out.insert(out.end(), data.begin(), data.end());
+  return out;
+}
+
+// One entry for every matrix of a model. Every eighth column matters 1000 times as much as the others.
+std::vector<ImatrixEntry> EntriesFor(const llm::GgufFile& gguf) {
+  std::vector<ImatrixEntry> entries;
+  for (const auto& t : gguf.tensors) {
+    if (t.ne[1] == 1u || t.name == "token_embd.weight") continue;
+    ImatrixEntry e{t.name, std::vector<float>(static_cast<size_t>(t.ne[0]), 4.0f), 4.0f};
+    for (size_t i = 0; i < e.sums.size(); i += 8u) e.sums[i] = 4000.0f;
+    entries.push_back(e);
+  }
+  return entries;
+}
+
 }  // namespace
 
 TEST_CASE(EveryTypeKeepsMetadataAndValues) {
@@ -109,7 +191,7 @@ TEST_CASE(EveryTypeKeepsMetadataAndValues) {
                {"Q6_K", 18, 0.03},   {"Q5_K_M", 17, 0.05}, {"Q5_K_S", 16, 0.05},  {"Q5_0", 8, 0.06},
                {"Q5_1", 9, 0.05},    {"Q4_K_M", 15, 0.09}, {"q4_k_s", 14, 0.09},  {"Q4_0", 2, 0.12},
                {"Q4_1", 3, 0.1},     {"Q3_K_L", 13, 0.17}, {"Q3_K_M", 12, 0.17},  {"Q3_K_S", 11, 0.17},
-               {"Q2_K", 10, 0.33}};
+               {"Q2_K", 10, 0.33},   {"IQ4_NL", 25, 0.09}, {"IQ4_XS", 30, 0.09}};
   for (const auto& c : cases) {
     std::string error;
     size_t reports = 0;
@@ -194,6 +276,132 @@ TEST_CASE(MixesUseLargerTypesForSensitiveMatrices) {
   EXPECT_EQ(t.TypeOf("blk.2.attn_v.weight"), DataType::Q4_K);
 }
 
+TEST_CASE(ImportanceMatrixHoldsMeans) {
+  const TempFolder folder("litenpu_test_quantize_imatrix_read_");
+  const std::vector<ImatrixEntry> entries = {{"a.weight", {2.0f, 6.0f}, 4.0f}, {"b.weight", {3.0f}, 1.0f}};
+  const std::string dat = folder.File("m.dat");
+  const std::string gguf = folder.File("m.gguf");
+  WriteFile(dat, DatImatrix(entries, 12, "text.txt"));
+  WriteFile(gguf, GgufImatrix(entries, 12, "text.txt"));
+  for (const std::string& path : {dat, gguf}) {
+    llm::ImportanceMatrix matrix;
+    ASSERT_TRUE(llm::LoadImportanceMatrix(path, matrix, nullptr));
+    EXPECT_EQ(matrix.columns.size(), size_t{2});
+    EXPECT_TRUE(matrix.columns["a.weight"] == (std::vector<float>{0.5f, 1.5f}));
+    EXPECT_TRUE(matrix.columns["b.weight"] == std::vector<float>{3.0f});
+    EXPECT_EQ(matrix.dataset, std::string("text.txt"));
+    EXPECT_EQ(matrix.chunks, 12u);
+  }
+
+  // Columns that were never used count as 1, so that they are not lost.
+  llm::ImportanceMatrix unused;
+  WriteFile(gguf, GgufImatrix({{"a.weight", {0.0f, 0.0f}, 0.0f}}, 12, "text.txt"));
+  ASSERT_TRUE(llm::LoadImportanceMatrix(gguf, unused, nullptr));
+  EXPECT_TRUE(unused.columns["a.weight"] == (std::vector<float>{1.0f, 1.0f}));
+}
+
+TEST_CASE(ImportanceMatrixImprovesTheColumnsThatMatter) {
+  const TempFolder folder("litenpu_test_quantize_imatrix_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  const std::string dat = folder.File("m.dat");
+  const std::string gguf = folder.File("m.gguf");
+  WriteFile(in, llm::BuildSyntheticLlamaGguf(WideModel(1)));
+  Parsed source;
+  ASSERT_TRUE(Parse(in, source));
+  std::vector<ImatrixEntry> entries = EntriesFor(source.gguf);
+  WriteFile(dat, DatImatrix(entries, 12, "some/folder/text.txt"));
+  WriteFile(gguf, GgufImatrix(entries, 12, "some/folder/text.txt"));
+
+  const std::string name = "blk.0.attn_q.weight";
+  const std::vector<float> before = Values(*source.Find(name));
+  const auto error_where_it_matters = [&](const Parsed& q) {
+    const std::vector<float> after = Values(*q.Find(name));
+    double sum = 0.0;
+    for (size_t i = 0; i < before.size(); i += 8u) sum += std::pow(static_cast<double>(before[i]) - after[i], 2);
+    return sum;
+  };
+  for (const char* type : {"Q3_K_S", "Q4_K_S", "Q4_0", "Q4_1", "IQ4_XS"}) {
+    Parsed plain;
+    ASSERT_TRUE(llm::QuantizeGguf(Options(in, out, type), nullptr) && Parse(out, plain));
+    llm::QuantizeOptions options = Options(in, out, type);
+    options.imatrix = dat;
+    size_t weighted = 0;
+    options.on_tensor = [&](const llm::QuantizeTensorReport& t) { weighted += t.weighted ? 1u : 0u; };
+    Parsed with;
+    ASSERT_TRUE(llm::QuantizeGguf(options, nullptr) && Parse(out, with));
+    EXPECT_EQ(weighted, entries.size());
+    EXPECT_EQ(with.TypeOf(name), plain.TypeOf(name));
+    if (!(error_where_it_matters(with) < 0.9 * error_where_it_matters(plain))) {
+      std::fprintf(stderr, "  %s: %g, plain %g\n", type, error_where_it_matters(with), error_where_it_matters(plain));
+    }
+    EXPECT_TRUE(error_where_it_matters(with) < 0.9 * error_where_it_matters(plain));
+
+    if (std::string(type) != "Q4_0") continue;
+    // The GGUF file holds the same matrix.
+    options.imatrix = gguf;
+    Parsed same;
+    ASSERT_TRUE(llm::QuantizeGguf(options, nullptr) && Parse(out, same));
+    EXPECT_TRUE(Values(*same.Find(name)) == Values(*with.Find(name)));
+    const auto text = [&](const char* key) {
+      const auto* v = same.gguf.FindMeta(key);
+      return v != nullptr && v->AsString() != nullptr ? *v->AsString() : std::string();
+    };
+    EXPECT_EQ(text("quantize.imatrix.file"), std::string("m.gguf"));
+    EXPECT_EQ(text("quantize.imatrix.dataset"), std::string("text.txt"));
+    ASSERT_TRUE(same.gguf.FindMeta("quantize.imatrix.chunks_count") != nullptr);
+    EXPECT_EQ(same.gguf.FindMeta("quantize.imatrix.chunks_count")->AsU32(0), 12u);
+    ASSERT_TRUE(same.gguf.FindMeta("quantize.imatrix.entries_count") != nullptr);
+    EXPECT_EQ(same.gguf.FindMeta("quantize.imatrix.entries_count")->AsU32(0), static_cast<uint32_t>(entries.size()));
+  }
+
+  // Converting again replaces the entries about the matrix instead of adding a second set, which no reader accepts.
+  llm::QuantizeOptions again = Options(out, folder.File("again.gguf"), "Q4_0");
+  again.allow_requantize = true;
+  again.imatrix = dat;
+  Parsed replaced;
+  ASSERT_TRUE(llm::QuantizeGguf(again, nullptr) && Parse(again.output, replaced));
+  EXPECT_EQ(replaced.gguf.raw_kvs.size(), source.gguf.raw_kvs.size() + 6u);
+  EXPECT_EQ(*replaced.gguf.FindMeta("quantize.imatrix.file")->AsString(), std::string("m.dat"));
+}
+
+TEST_CASE(ImportanceMatrixChangesTheMix) {
+  const TempFolder folder("litenpu_test_quantize_imatrix_mix_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  const std::string matrix = folder.File("m.dat");
+  WriteFile(in, llm::BuildSyntheticLlamaGguf(WideModel(8)));
+  Parsed source;
+  ASSERT_TRUE(Parse(in, source));
+  std::vector<ImatrixEntry> entries = EntriesFor(source.gguf);
+  WriteFile(matrix, DatImatrix(entries, 1, ""));
+
+  const struct {
+    const char* type;
+    DataType plain;
+    DataType weighted;
+  } cases[] = {{"IQ4_XS", DataType::Q5_K, DataType::IQ4_XS},
+               {"Q4_0", DataType::Q4_0, DataType::Q4_1}};
+  for (const auto& c : cases) {
+    llm::QuantizeOptions options = Options(in, out, c.type);
+    Parsed q;
+    ASSERT_TRUE(llm::QuantizeGguf(options, nullptr) && Parse(out, q));
+    EXPECT_EQ(q.TypeOf("blk.0.ffn_down.weight"), c.plain);
+    options.imatrix = matrix;
+    ASSERT_TRUE(llm::QuantizeGguf(options, nullptr) && Parse(out, q));
+    EXPECT_EQ(q.TypeOf("blk.0.ffn_down.weight"), c.weighted);
+    EXPECT_EQ(q.TypeOf("blk.1.ffn_down.weight"), q.TypeOf("blk.1.attn_q.weight"));
+  }
+
+  llm::QuantizeOptions smallest = Options(in, out, "Q2_K_S");
+  smallest.imatrix = matrix;
+  Parsed q;
+  ASSERT_TRUE(llm::QuantizeGguf(smallest, nullptr) && Parse(out, q));
+  EXPECT_EQ(q.TypeOf("blk.0.ffn_down.weight"), DataType::Q4_K);
+  EXPECT_EQ(q.TypeOf("blk.1.ffn_down.weight"), DataType::Q2_K);
+  EXPECT_EQ(q.TypeOf("blk.0.attn_v.weight"), DataType::Q2_K);
+}
+
 TEST_CASE(ShortRowsAndVectorsStayValid) {
   const TempFolder folder("litenpu_test_quantize_short_");
   const std::string in = folder.File("in.gguf");
@@ -255,6 +463,31 @@ TEST_CASE(FailuresLeaveTheOutputAlone) {
   EXPECT_TRUE(fails_with(Options(in, out, "Q9_Z"), "unknown type"));
   WriteFile(in, old);
   EXPECT_TRUE(fails_with(Options(in, out, "Q4_0"), "not a GGUF model"));
+
+  // Importance matrices that cannot be used.
+  llm::QuantizeOptions weighted = Options(in, out, "Q2_K_S");
+  WriteFile(in, good);
+  EXPECT_TRUE(fails_with(weighted, "Q2_K_S needs an importance matrix"));
+  Parsed source;
+  ASSERT_TRUE(Parse(in, source));
+  std::vector<ImatrixEntry> entries = EntriesFor(source.gguf);
+  weighted.imatrix = folder.File("m.dat");
+  EXPECT_TRUE(fails_with(weighted, "m.dat cannot be read"));
+  std::vector<uint8_t> matrix = DatImatrix({entries[0]}, 1, "");
+  WriteFile(weighted.imatrix, matrix);
+  EXPECT_TRUE(fails_with(weighted, "the importance matrix has no data for"));
+  for (size_t size : {size_t{3}, size_t{6}, size_t{20}, size_t{40}, matrix.size() - 12u}) {
+    WriteFile(weighted.imatrix, std::vector<uint8_t>(matrix.begin(), matrix.begin() + static_cast<std::ptrdiff_t>(size)));
+    EXPECT_TRUE(fails_with(weighted, "damaged"));
+  }
+  WriteFile(weighted.imatrix, good);
+  EXPECT_TRUE(fails_with(weighted, "not an importance matrix"));
+  entries[1].sums.resize(64);
+  WriteFile(weighted.imatrix, DatImatrix(entries, 1, ""));
+  EXPECT_TRUE(fails_with(weighted, "belongs to another model"));
+  entries[1].sums[0] = std::numeric_limits<float>::quiet_NaN();
+  WriteFile(weighted.imatrix, DatImatrix(entries, 1, ""));
+  EXPECT_TRUE(fails_with(weighted, "bad value"));
 
   std::vector<uint8_t> bad = good;
   llm::GgufFile gguf;

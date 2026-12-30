@@ -63,11 +63,13 @@ set(LITENPU_QUANT_SOURCES
   src/core/quant.cpp
   src/core/quant_iq_tables.cpp
   src/core/quant_encode_k.cpp
+  src/core/quant_encode_weighted.cpp
 )
 
 # Fused multiply-add would make the encoders write slightly different files on different processors.
 if(NOT MSVC)
-  set_property(SOURCE src/core/quant.cpp src/core/quant_encode_k.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  set_property(SOURCE src/core/quant.cpp src/core/quant_encode_k.cpp src/core/quant_encode_weighted.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 set(LITENPU_KERNEL_SOURCES
   src/core/cpu_kernels.cpp
@@ -281,6 +283,7 @@ if(LITENPU_BUILD_EXAMPLES OR LITENPU_BUILD_TESTS)
   find_package(Threads REQUIRED)
   add_library(litenpu_gguf_tools STATIC
     src/llm/gguf_quantize.cpp
+    src/llm/importance_matrix.cpp
     src/llm/synthetic_gguf.cpp
     src/llm/gguf.cpp
     src/core/thread_pool.cpp
