@@ -33,10 +33,6 @@ void CopyCString(char* dst, size_t dst_size, const std::string& src) noexcept {
   dst[n] = '\0';
 }
 
-bool IsSupportedArchitecture(const std::string& arch) noexcept {
-  return arch == "llama" || arch == "qwen2" || arch == "qwen3";
-}
-
 bool ArchitectureUsesNeoxRope(const std::string& arch) noexcept {
   return arch == "qwen2" || arch == "qwen3";
 }
@@ -1087,7 +1083,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     INpuDevice* device = target.device;
     const auto* arch_mv = gguf.FindMeta("general.architecture");
     const std::string arch = (arch_mv && arch_mv->AsString()) ? *arch_mv->AsString() : "llama";
-    if (!IsSupportedArchitecture(arch)) {
+    if (!llm::IsSupportedArchitecture(arch)) {
       return xpcom::Result::ErrNotImplemented;
     }
 
@@ -1223,7 +1219,9 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
 
     // Optional Llama 3.1/3.2 per-dimension RoPE frequency factors (1D tensor, len >= rope_n_dims/2).
     if (const llm::GgufTensorInfo* rf_ti = gguf.FindTensor("rope_freqs.weight")) {
-      if (rf_ti->n_dims != 1 || rf_ti->ne[0] < (data->rope_n_dims / 2u) ||
+      // Newer files store every tensor with rank 4, so the rank does not tell whether it is a vector.
+      const bool is_vector = rf_ti->ne[1] == 1u && rf_ti->ne[2] == 1u && rf_ti->ne[3] == 1u;
+      if (!is_vector || rf_ti->ne[0] < (data->rope_n_dims / 2u) ||
           (rf_ti->dtype != DataType::F32 && rf_ti->dtype != DataType::F16 &&
            rf_ti->dtype != DataType::BF16)) {
         return xpcom::Result::ErrInvalidArg;

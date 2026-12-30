@@ -53,11 +53,18 @@ struct GgufMetadataValue {
   const std::vector<float>* AsF32Array() const noexcept;
 };
 
+// A metadata entry as it is stored: key, type and value.
+struct GgufRawKv {
+  std::string key;
+  xpcom::ByteSlice encoded;
+};
+
 struct GgufFile {
   uint32_t version = 0;
   uint64_t alignment = 32;
   uint64_t data_offset = 0;
   std::unordered_map<std::string, GgufMetadataValue> metadata;
+  std::vector<GgufRawKv> raw_kvs;  // every entry in file order, also those of types that metadata leaves out
   std::vector<GgufTensorInfo> tensors;
   std::unordered_map<std::string, size_t> tensor_index;
 
@@ -111,6 +118,12 @@ class MappedFileBuffer final : public xpcom::Implements<MappedFileBuffer, xpcom:
  private:
   MappedFile file_;
 };
+
+// The number that stands for a type in GGUF files.
+uint32_t GgmlTypeOf(DataType dt) noexcept;
+
+// True for the values of general.architecture that can be run.
+bool IsSupportedArchitecture(const std::string& arch) noexcept;
 
 // True for one file of a model that is split over several.
 bool IsGgufShard(const GgufFile& gguf);

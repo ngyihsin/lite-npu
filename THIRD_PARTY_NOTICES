@@ -1,7 +1,10 @@
 lite-npu contains material from the project below.
 
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)
-Used in: src/core/quant_iq_tables.cpp, the weight tables of the IQ1, IQ2 and IQ3 formats
+Used in:
+- src/core/quant_iq_tables.cpp, the weight tables of the IQ1, IQ2 and IQ3 formats
+- src/core/quant_encode_k.cpp, which follows the reference encoders of the K-quant formats
+- src/llm/gguf_quantize.cpp, which follows the rules for the type of each tensor
 
 MIT License
 

@@ -90,8 +90,7 @@ uint16_t Fp32ToFp16(float f) noexcept {
   }
 
   // Round-to-nearest-even
-  const uint32_t round_bit = 0x00001000u;
-  uint32_t rounded_mant = mant + round_bit;
+  uint32_t rounded_mant = mant + 0x00000FFFu + ((mant >> 13) & 1u);
   int32_t out_exp = exp;
   if ((rounded_mant & 0x00800000u) != 0) {
     rounded_mant = 0;
@@ -147,7 +146,8 @@ void QuantizeF32ToQ8_0(const float* src, BlockQ8_0* dst, size_t n_elems) noexcep
     dst[b].d = Fp32ToFp16(d);
     for (size_t j = 0; j < kQuantBlockSize; ++j) {
       const float v = (base + j < n_elems) ? src[base + j] : 0.0f;
-      int32_t q = static_cast<int32_t>(std::lrint(v * id));
+      const float scaled = v * id;
+      int32_t q = static_cast<int32_t>(scaled + std::copysign(0.5f, scaled));  // half away from zero, as in llama.cpp
       q = std::clamp(q, -127, 127);
       dst[b].qs[j] = static_cast<int8_t>(q);
     }
@@ -200,8 +200,8 @@ void QuantizeF32ToQ4_1(const float* src, BlockQ4_1* dst, size_t n_elems) noexcep
     for (size_t j = 0; j < kQuantBlockSize / 2; ++j) {
       const float v0 = (base + j < n_elems) ? src[base + j] : 0.0f;
       const float v1 = (base + j + 16 < n_elems) ? src[base + j + 16] : 0.0f;
-      const int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint((v0 - vmin) * id)), 0, 15);
-      const int32_t q1 = std::clamp(static_cast<int32_t>(std::lrint((v1 - vmin) * id)), 0, 15);
+      const int32_t q0 = std::clamp(static_cast<int32_t>((v0 - vmin) * id + 0.5f), 0, 15);
+      const int32_t q1 = std::clamp(static_cast<int32_t>((v1 - vmin) * id + 0.5f), 0, 15);
       dst[b].qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
     }
   }
@@ -259,9 +259,9 @@ void QuantizeF32ToQ5_1(const float* src, BlockQ5_1* dst, size_t n_elems) noexcep
       const float v0 = (base + j < n_elems) ? src[base + j] : 0.0f;
       const float v1 = (base + j + 16 < n_elems) ? src[base + j + 16] : 0.0f;
       const uint32_t q0 = static_cast<uint32_t>(
-          std::clamp(static_cast<int32_t>(std::lrint((v0 - vmin) * id)), 0, 31));
+          std::clamp(static_cast<int32_t>((v0 - vmin) * id + 0.5f), 0, 31));
       const uint32_t q1 = static_cast<uint32_t>(
-          std::clamp(static_cast<int32_t>(std::lrint((v1 - vmin) * id)), 0, 31));
+          std::clamp(static_cast<int32_t>((v1 - vmin) * id + 0.5f), 0, 31));
       dst[b].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
       qh |= ((q0 & 0x10u) >> 4) << j;
       qh |= ((q1 & 0x10u) >> 4) << (j + 16);
@@ -282,214 +282,7 @@ inline void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexc
   }
 }
 
-inline void PackScaleMinK4(const uint8_t sc[8], const uint8_t mn[8], uint8_t out[12]) noexcept {
-  for (int j = 0; j < 4; ++j) {
-    out[j] = static_cast<uint8_t>((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
-    out[j + 4] = static_cast<uint8_t>((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
-    out[j + 8] = static_cast<uint8_t>((sc[j + 4] & 0x0Fu) | ((mn[j + 4] & 0x0Fu) << 4));
-  }
-}
-
 }  // namespace
-
-void QuantizeF32ToQ4_K(const float* src, BlockQ4_K* dst, size_t n_elems) noexcept {
-  const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
-  for (size_t b = 0; b < n_blocks; ++b) {
-    BlockQ4_K& blk = dst[b];
-    std::memset(&blk, 0, sizeof(blk));
-    const size_t base = b * kQuantKBlockSize;
-
-    float sub_scales[8] = {};
-    float sub_mins[8] = {};
-    float max_scale = 0.0f;
-    float max_min = 0.0f;
-
-    for (int j = 0; j < 8; ++j) {
-      float vmin = 0.0f;
-      float vmax = 0.0f;
-      for (int l = 0; l < 32; ++l) {
-        const size_t idx = base + static_cast<size_t>(j * 32 + l);
-        const float v = (idx < n_elems) ? src[idx] : 0.0f;
-        if (v < vmin) vmin = v;
-        if (v > vmax) vmax = v;
-      }
-      sub_scales[j] = (vmax - vmin) / 15.0f;
-      sub_mins[j] = -vmin;
-      if (sub_scales[j] > max_scale) max_scale = sub_scales[j];
-      if (sub_mins[j] > max_min) max_min = sub_mins[j];
-    }
-
-    const float d = max_scale / 63.0f;
-    const float dmin = max_min / 63.0f;
-    blk.d = Fp32ToFp16(d);
-    blk.dmin = Fp32ToFp16(dmin);
-    const float d_eff = Fp16ToFp32(blk.d);
-    const float dmin_eff = Fp16ToFp32(blk.dmin);
-
-    uint8_t sc[8] = {};
-    uint8_t mn[8] = {};
-    for (int j = 0; j < 8; ++j) {
-      const int32_t qs = (d_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_scales[j] / d_eff)) : 0;
-      const int32_t qm = (dmin_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_mins[j] / dmin_eff)) : 0;
-      sc[j] = static_cast<uint8_t>(std::clamp(qs, 0, 63));
-      mn[j] = static_cast<uint8_t>(std::clamp(qm, 0, 63));
-    }
-    PackScaleMinK4(sc, mn, blk.scales);
-
-    for (int chunk = 0; chunk < 4; ++chunk) {
-      const int is0 = chunk * 2;
-      const int is1 = chunk * 2 + 1;
-      const float d1 = d_eff * static_cast<float>(sc[is0]);
-      const float m1 = dmin_eff * static_cast<float>(mn[is0]);
-      const float d2 = d_eff * static_cast<float>(sc[is1]);
-      const float m2 = dmin_eff * static_cast<float>(mn[is1]);
-      const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
-      const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
-
-      for (int l = 0; l < 32; ++l) {
-        const size_t idx0 = base + static_cast<size_t>(chunk * 64 + l);
-        const size_t idx1 = base + static_cast<size_t>(chunk * 64 + 32 + l);
-        const float v0 = (idx0 < n_elems) ? src[idx0] : 0.0f;
-        const float v1 = (idx1 < n_elems) ? src[idx1] : 0.0f;
-        const int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint((v0 + m1) * id1)), 0, 15);
-        const int32_t q1 = std::clamp(static_cast<int32_t>(std::lrint((v1 + m2) * id2)), 0, 15);
-        blk.qs[chunk * 32 + l] = static_cast<uint8_t>(q0 | (q1 << 4));
-      }
-    }
-  }
-}
-
-void QuantizeF32ToQ5_K(const float* src, BlockQ5_K* dst, size_t n_elems) noexcept {
-  const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
-  for (size_t b = 0; b < n_blocks; ++b) {
-    BlockQ5_K& blk = dst[b];
-    std::memset(&blk, 0, sizeof(blk));
-    const size_t base = b * kQuantKBlockSize;
-
-    float sub_scales[8] = {};
-    float sub_mins[8] = {};
-    float max_scale = 0.0f;
-    float max_min = 0.0f;
-
-    for (int j = 0; j < 8; ++j) {
-      float vmin = 0.0f;
-      float vmax = 0.0f;
-      for (int l = 0; l < 32; ++l) {
-        const size_t idx = base + static_cast<size_t>(j * 32 + l);
-        const float v = (idx < n_elems) ? src[idx] : 0.0f;
-        if (v < vmin) vmin = v;
-        if (v > vmax) vmax = v;
-      }
-      sub_scales[j] = (vmax - vmin) / 31.0f;
-      sub_mins[j] = -vmin;
-      if (sub_scales[j] > max_scale) max_scale = sub_scales[j];
-      if (sub_mins[j] > max_min) max_min = sub_mins[j];
-    }
-
-    const float d = max_scale / 63.0f;
-    const float dmin = max_min / 63.0f;
-    blk.d = Fp32ToFp16(d);
-    blk.dmin = Fp32ToFp16(dmin);
-    const float d_eff = Fp16ToFp32(blk.d);
-    const float dmin_eff = Fp16ToFp32(blk.dmin);
-
-    uint8_t sc[8] = {};
-    uint8_t mn[8] = {};
-    for (int j = 0; j < 8; ++j) {
-      const int32_t qs = (d_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_scales[j] / d_eff)) : 0;
-      const int32_t qm = (dmin_eff > 0.0f) ? static_cast<int32_t>(std::lrint(sub_mins[j] / dmin_eff)) : 0;
-      sc[j] = static_cast<uint8_t>(std::clamp(qs, 0, 63));
-      mn[j] = static_cast<uint8_t>(std::clamp(qm, 0, 63));
-    }
-    PackScaleMinK4(sc, mn, blk.scales);
-
-    uint8_t u1 = 1u;
-    uint8_t u2 = 2u;
-    for (int chunk = 0; chunk < 4; ++chunk) {
-      const int is0 = chunk * 2;
-      const int is1 = chunk * 2 + 1;
-      const float d1 = d_eff * static_cast<float>(sc[is0]);
-      const float m1 = dmin_eff * static_cast<float>(mn[is0]);
-      const float d2 = d_eff * static_cast<float>(sc[is1]);
-      const float m2 = dmin_eff * static_cast<float>(mn[is1]);
-      const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
-      const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
-
-      for (int l = 0; l < 32; ++l) {
-        const size_t idx0 = base + static_cast<size_t>(chunk * 64 + l);
-        const size_t idx1 = base + static_cast<size_t>(chunk * 64 + 32 + l);
-        const float v0 = (idx0 < n_elems) ? src[idx0] : 0.0f;
-        const float v1 = (idx1 < n_elems) ? src[idx1] : 0.0f;
-        const int32_t q0 = std::clamp(static_cast<int32_t>(std::lrint((v0 + m1) * id1)), 0, 31);
-        const int32_t q1 = std::clamp(static_cast<int32_t>(std::lrint((v1 + m2) * id2)), 0, 31);
-        blk.qs[chunk * 32 + l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-        if ((q0 & 0x10) != 0) blk.qh[l] |= u1;
-        if ((q1 & 0x10) != 0) blk.qh[l] |= u2;
-      }
-      u1 = static_cast<uint8_t>(u1 << 2);
-      u2 = static_cast<uint8_t>(u2 << 2);
-    }
-  }
-}
-
-void QuantizeF32ToQ6_K(const float* src, BlockQ6_K* dst, size_t n_elems) noexcept {
-  const size_t n_blocks = (n_elems + kQuantKBlockSize - 1u) / kQuantKBlockSize;
-  for (size_t b = 0; b < n_blocks; ++b) {
-    BlockQ6_K& blk = dst[b];
-    std::memset(&blk, 0, sizeof(blk));
-    const size_t base = b * kQuantKBlockSize;
-
-    float sub_scales[16] = {};
-    float max_scale = 0.0f;
-    for (int ib = 0; ib < 16; ++ib) {
-      float amax = 0.0f;
-      for (int l = 0; l < 16; ++l) {
-        const size_t idx = base + static_cast<size_t>(ib * 16 + l);
-        const float v = (idx < n_elems) ? src[idx] : 0.0f;
-        amax = std::max(amax, std::fabs(v));
-      }
-      sub_scales[ib] = amax / 31.0f;
-      if (sub_scales[ib] > max_scale) max_scale = sub_scales[ib];
-    }
-
-    const float d = max_scale / 127.0f;
-    blk.d = Fp32ToFp16(d);
-    const float d_eff = Fp16ToFp32(blk.d);
-
-    uint8_t q_arr[256] = {};
-    for (int ib = 0; ib < 16; ++ib) {
-      const int32_t isc = (d_eff > 0.0f)
-                              ? std::clamp(static_cast<int32_t>(std::lrint(sub_scales[ib] / d_eff)),
-                                           -127,
-                                           127)
-                              : 0;
-      blk.scales[ib] = static_cast<int8_t>(isc);
-      const float eff = d_eff * static_cast<float>(isc);
-      const float inv = (eff != 0.0f) ? (1.0f / eff) : 0.0f;
-      for (int l = 0; l < 16; ++l) {
-        const size_t idx = base + static_cast<size_t>(ib * 16 + l);
-        const float v = (idx < n_elems) ? src[idx] : 0.0f;
-        const int32_t q = std::clamp(static_cast<int32_t>(std::lrint(v * inv)) + 32, 0, 63);
-        q_arr[ib * 16 + l] = static_cast<uint8_t>(q);
-      }
-    }
-
-    for (int n = 0; n < 256; n += 128) {
-      uint8_t* ql = blk.ql + (n / 2);
-      uint8_t* qh = blk.qh + (n / 4);
-      for (int l = 0; l < 32; ++l) {
-        const uint8_t q1 = q_arr[n + l + 0];
-        const uint8_t q2 = q_arr[n + l + 32];
-        const uint8_t q3 = q_arr[n + l + 64];
-        const uint8_t q4 = q_arr[n + l + 96];
-        ql[l + 0] = static_cast<uint8_t>((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
-        ql[l + 32] = static_cast<uint8_t>((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
-        qh[l] = static_cast<uint8_t>(((q1 >> 4) & 3u) | (((q2 >> 4) & 3u) << 2) |
-                                     (((q3 >> 4) & 3u) << 4) | (((q4 >> 4) & 3u) << 6));
-      }
-    }
-  }
-}
 
 namespace {
 
@@ -943,6 +736,12 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
     case DataType::Q5_1:
       QuantizeF32ToQ5_1(src, static_cast<BlockQ5_1*>(dst), n_elems);
       return true;
+    case DataType::Q2_K:
+      QuantizeF32ToQ2_K(src, static_cast<BlockQ2_K*>(dst), n_elems);
+      return true;
+    case DataType::Q3_K:
+      QuantizeF32ToQ3_K(src, static_cast<BlockQ3_K*>(dst), n_elems);
+      return true;
     case DataType::Q4_K:
       QuantizeF32ToQ4_K(src, static_cast<BlockQ4_K*>(dst), n_elems);
       return true;
@@ -952,8 +751,6 @@ bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems
     case DataType::Q6_K:
       QuantizeF32ToQ6_K(src, static_cast<BlockQ6_K*>(dst), n_elems);
       return true;
-    case DataType::Q2_K:
-    case DataType::Q3_K:
     case DataType::IQ4_NL:
     case DataType::IQ4_XS:
     case DataType::IQ1_S:

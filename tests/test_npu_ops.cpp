@@ -755,6 +755,68 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
   }
 }
 
+TEST_CASE(HalfPrecisionRoundsTiesToEven) {
+  for (uint32_t h = 0; h < 0x7BFFu; ++h) {
+    const float low = core::Fp16ToFp32(static_cast<uint16_t>(h));
+    const float high = core::Fp16ToFp32(static_cast<uint16_t>(h + 1u));
+    const float middle = 0.5f * (low + high);
+    const uint32_t even = h + (h & 1u);
+    if (core::Fp32ToFp16(low) != h || core::Fp32ToFp16(middle) != even ||
+        core::Fp32ToFp16(-middle) != (0x8000u | even) || core::Fp32ToFp16(std::nextafter(middle, low)) != h ||
+        core::Fp32ToFp16(std::nextafter(middle, high)) != h + 1u) {
+      std::fprintf(stderr, "  half-precision value %u\n", h);
+      EXPECT_TRUE(false);
+      return;
+    }
+  }
+}
+
+// The hashes are of the bytes that quantize_row_*_ref in llama.cpp writes for the same weights.
+TEST_CASE(EncodersMatchLlamaCpp) {
+  constexpr size_t kBlocks = 64;
+  std::vector<float> x(kBlocks * 256u);
+  uint32_t v = 1;
+  for (size_t i = 0; i < x.size(); ++i) {
+    v = v * 1103515245u + 12345u;
+    double f = (static_cast<double>((v >> 16) & 0x7FFFu) - 16384.0) / 16384.0;
+    const size_t block = i / 256u;
+    switch (block % 8u) {
+      case 1: f = f * f * f; break;  // few large weights
+      case 2: f = std::fabs(f); break;
+      case 3: f = -std::fabs(f); break;
+      case 4: f = 0.25; break;
+      case 5: f = (i / 32u) % 2u != 0u ? 0.0 : f; break;
+      case 6: f = std::ldexp(f, -30); break;  // needs a scale that is too small for half precision
+      case 7: f = block == 7u ? 0.0 : std::ldexp(f, 10); break;
+      default: break;
+    }
+    x[i] = static_cast<float>(f);
+  }
+  const struct {
+    DataType dt;
+    uint32_t hash;
+  } cases[] = {
+      {DataType::Q8_0, 0xA010BC4Au},
+      {DataType::Q4_0, 0xEAE115E4u},
+      {DataType::Q4_1, 0xBDA2AD17u},
+      {DataType::Q5_0, 0xC0B2435Fu},
+      {DataType::Q5_1, 0x493C278Bu},
+      {DataType::Q2_K, 0xE9ED94FAu},
+      {DataType::Q3_K, 0x6C6FEC64u},
+      {DataType::Q4_K, 0xAB13ABA8u},
+      {DataType::Q5_K, 0xAAAF69CEu},
+      {DataType::Q6_K, 0xF41B0D85u},
+  };
+  for (const auto& c : cases) {
+    std::vector<uint8_t> row(static_cast<size_t>(ComputeRowBytes(c.dt, x.size())));
+    ASSERT_TRUE(core::QuantizeRowFromF32(c.dt, x.data(), row.data(), x.size()));
+    uint32_t hash = 2166136261u;
+    for (uint8_t b : row) hash = (hash ^ b) * 16777619u;
+    if (hash != c.hash) std::fprintf(stderr, "  %s: 0x%08X\n", DataTypeName(c.dt), hash);
+    EXPECT_EQ(hash, c.hash);
+  }
+}
+
 // Hashes of the values that llama.cpp's gguf Python package gives for the same bytes.
 TEST_CASE(ExpandedWeightsMatchGgufPackage) {
   struct Case {
