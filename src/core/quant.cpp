@@ -1373,6 +1373,9 @@ const char* ActiveSimdBackendName() noexcept {
     case SimdKind::Avx2FmaF16c:
       return "AVX2+FMA+F16C";
     case SimdKind::Arm64Neon:
+#if defined(LITENPU_HAS_DOTPROD_DISPATCH)
+      if (HasDotProd()) return "ARM64 NEON+DotProd";
+#endif
       return "ARM64 NEON";
     case SimdKind::Scalar:
       return "Scalar";

@@ -420,22 +420,37 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
   // Round each activation row to int8 once, then use integer dot products for every weight row.
   const bool int8_act = UseInt8Activations(w.dtype, k);
   const size_t x_blocks = k / kQuantBlockSize;
-  std::vector<int8_t> act_qs(int8_act ? static_cast<size_t>(m) * k : 0u);
-  std::vector<float> act_scales(int8_act ? static_cast<size_t>(m) * x_blocks : 0u);
-  std::vector<float> act_sums(act_scales.size());
+  // Generating needs one row at a time, so keep usual row sizes on the stack instead of allocating.
+  constexpr size_t kStackElems = 8192;
+  int8_t stack_qs[kStackElems];
+  float stack_scales[kStackElems / kQuantBlockSize];
+  float stack_sums[kStackElems / kQuantBlockSize];
+  std::vector<int8_t> heap_qs;
+  std::vector<float> heap_scales;
+  std::vector<float> heap_sums;
+  int8_t* act_qs = stack_qs;
+  float* act_scales = stack_scales;
+  float* act_sums = stack_sums;
+  if (int8_act && static_cast<size_t>(m) * k > kStackElems) {
+    heap_qs.resize(static_cast<size_t>(m) * k);
+    heap_scales.resize(static_cast<size_t>(m) * x_blocks);
+    heap_sums.resize(heap_scales.size());
+    act_qs = heap_qs.data();
+    act_scales = heap_scales.data();
+    act_sums = heap_sums.data();
+  }
   if (int8_act) {
     const double round_ns = DotNsPerElem() * static_cast<double>(k);
     ParallelFor(pool, m, MinChunkItems(round_ns), [&](size_t m_begin, size_t m_end) {
       for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
-        QuantizeInt8Row(x_base + row_m * k, k, act_qs.data() + row_m * k, act_scales.data() + row_m * x_blocks,
-                        act_sums.data() + row_m * x_blocks);
+        QuantizeInt8Row(x_base + row_m * k, k, act_qs + row_m * k, act_scales + row_m * x_blocks,
+                        act_sums + row_m * x_blocks);
       }
     });
   }
   const auto dot = [&](const uint8_t* w_row, size_t row_m) noexcept {
     if (int8_act) {
-      const Int8Row act{act_qs.data() + row_m * k, act_scales.data() + row_m * x_blocks,
-                        act_sums.data() + row_m * x_blocks};
+      const Int8Row act{act_qs + row_m * k, act_scales + row_m * x_blocks, act_sums + row_m * x_blocks};
       return VecDotInt8(w.dtype, w_row, act, k);
     }
     return VecDotToF32(w.dtype, w_row, x_base + row_m * k, k);

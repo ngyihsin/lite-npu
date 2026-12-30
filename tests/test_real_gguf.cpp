@@ -98,6 +98,11 @@ int DumpLogits(const std::string& model_path, const std::string& out_path, size_
     std::cerr << "--last must be between 1 and the number of token IDs\n";
     return 2;
   }
+  std::ofstream out(out_path, std::ios::binary);
+  if (!out) {
+    std::cerr << "Cannot write " << out_path << "\n";
+    return 1;
+  }
   auto rt = sdk::AcquireRuntime();
   DeviceConfig cfg{};
   cfg.hvx_threads = num_threads;
@@ -111,7 +116,6 @@ int DumpLogits(const std::string& model_path, const std::string& out_path, size_
     std::cerr << "Failed to load " << model_path << "\n";
     return 1;
   }
-  std::ofstream out(out_path, std::ios::binary);
   std::vector<float> logits(mi.vocab_size);
   size_t done = 0;
   while (done < ids.size()) {

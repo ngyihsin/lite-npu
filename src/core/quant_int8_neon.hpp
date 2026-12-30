@@ -14,7 +14,11 @@ namespace litenpu::core {
 namespace {
 
 inline float NeonHalfToFloat(uint16_t h) noexcept {
+#if defined(_MSC_VER)
+  return Fp16ToFp32(h);
+#else
   return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
+#endif
 }
 
 inline float32x4_t DotS8x16(int8x16_t w, const int8_t* a) noexcept {

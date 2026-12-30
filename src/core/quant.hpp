@@ -114,7 +114,7 @@ float VecDotToF32Avx2(DataType weight_type,
                       const float* act_row,
                       size_t k_elems) noexcept;
 
-// Returns a human-readable label for the active SIMD kernel path ("AVX2+FMA+F16C", "ARM64 NEON", "Scalar").
+// Returns a human-readable label for the active SIMD kernel path ("AVX2+FMA+F16C", "ARM64 NEON+DotProd", "ARM64 NEON", "Scalar").
 const char* ActiveSimdBackendName() noexcept;
 
 // One row of activations rounded to int8, with a scale per 32 values. This is finer than GGML's Q8_K

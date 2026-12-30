@@ -618,6 +618,48 @@ TEST_CASE(Int8ActivationsApplyOnlyToWholeQuantizedBlocks) {
   EXPECT_TRUE(!core::UseInt8Activations(DataType::Q4_K, 288));
 }
 
+TEST_CASE(MulMatInt8ActivationBuffers) {
+  // Up to 8192 activations use stack buffers, more use the heap. Cover both sides and both split modes.
+  core::ThreadPool pool(4);
+  constexpr uint32_t K = 256;
+  for (uint32_t N : {3u, 40u}) {
+    for (uint32_t M : {1u, 32u, 33u}) {
+      std::vector<float> wf(static_cast<size_t>(K) * N), x(static_cast<size_t>(K) * M);
+      for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::sin(static_cast<float>(i) * 0.37f);
+      for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.8f;
+      const size_t rb = static_cast<size_t>(ComputeRowBytes(DataType::Q4_K, K));
+      std::vector<uint8_t> w(rb * N);
+      for (uint32_t n = 0; n < N; ++n) {
+        ASSERT_TRUE(core::QuantizeRowFromF32(DataType::Q4_K, &wf[static_cast<size_t>(n) * K], &w[n * rb], K));
+      }
+      std::vector<float> y(static_cast<size_t>(N) * M, -1.0f);
+      core::KernelTensorView tw{}, tx{}, ty{};
+      const auto fill = [](core::KernelTensorView& t, DataType dt, void* data, uint32_t n0, uint32_t n1) {
+        t.dtype = dt;
+        t.data = data;
+        t.ne[0] = n0;
+        t.ne[1] = n1;
+        t.ne[2] = t.ne[3] = 1;
+        t.nb[1] = static_cast<uint32_t>(ComputeRowBytes(dt, n0));
+        t.nb[2] = t.nb[3] = t.nb[1] * n1;
+      };
+      fill(tw, DataType::Q4_K, w.data(), K, N);
+      fill(tx, DataType::F32, x.data(), K, M);
+      fill(ty, DataType::F32, y.data(), N, M);
+      HtpOpDesc op{};
+      op.opcode = HTP_OP_MUL_MAT;
+      const core::KernelTensorView srcs[] = {tw, tx};
+      EXPECT_EQ(core::ExecuteHtpOp(op, srcs, 2, &ty, 1, &pool), HTP_STATUS_OK);
+      for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t n = 0; n < N; ++n) {
+          const float expected = ExpectedMulMatDot(DataType::Q4_K, &w[n * rb], &x[static_cast<size_t>(m) * K], K);
+          EXPECT_NEAR(y[static_cast<size_t>(m) * N + n], expected, 1e-4);
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE(ThreadPoolParallelAndReentrant) {
   core::ThreadPool pool(4);
   EXPECT_EQ(pool.NumThreads(), 4u);

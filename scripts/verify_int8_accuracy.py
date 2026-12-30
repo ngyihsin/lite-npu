@@ -58,7 +58,11 @@ def llama_server(llama_dir: Path, model: str, n_ctx: int, env: dict[str, str]) -
             yield url
         finally:
             proc.terminate()
-            proc.wait()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def llama_logprobs(url: str, ids: list[int], n_last: int, n_probs: int) -> list[dict[int, float]]:
