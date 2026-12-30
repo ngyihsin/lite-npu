@@ -72,6 +72,9 @@ struct LoadedModelData {
   bool rope_neox = false;
   bool tied_embeddings = false;
   llm::GgufTokenizer tokenizer;
+  // Made for the first grammar.
+  mutable std::mutex grammar_vocab_mutex;
+  mutable std::shared_ptr<const llm::GrammarVocab> grammar_vocab;
   llm::ChatTemplate chat_template;
   // The Jinja templates in the file: for all conversations, and for those with tools if there is another one. They
   // are read when they are first used, so that one with an error does not keep the model from loading.
@@ -428,7 +431,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
     XPCOM_TRY(ResetKvCache());
     return RunGeneration(
-        prompt_tokens, params.max_new_tokens, params.stop_token_id,
+        prompt_tokens, params.max_new_tokens, params.stop_token_id, false,
         [&](int32_t* id) { return SampleNextToken(params.sampling, id); }, {}, std::nullopt, callback, out_text,
         out_stats);
   }
@@ -492,14 +495,37 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         XPCOM_TRY(p.sampler->Reset());
         for (size_t i = 0; i < prompt_tokens.length; ++i) XPCOM_TRY(p.sampler->Accept(prompt_tokens.data[i]));
       }
+      if (p.grammar != nullptr) XPCOM_TRY(p.grammar->Reset());
       std::vector<TokenCandidate> candidates;
-      const auto sample = [&](int32_t* id) {
-        if (p.sampler != nullptr) return SampleWith(p.sampler, candidates, id);
-        *id = llm::SampleToken(logits_, kv_tokens_, cfg, rng);
+      std::vector<float> allowed_logits;
+      const auto pick = [&](const std::vector<float>& logits, int32_t* id) {
+        if (p.sampler != nullptr) return SampleWith(p.sampler, logits, candidates, id);
+        *id = llm::SampleToken(logits, kv_tokens_, cfg, rng);
         return xpcom::Result::Ok;
       };
+      const auto sample = [&](int32_t* id) {
+        XPCOM_TRY(pick(logits_, id));
+        if (p.grammar != nullptr) {
+          TokenCandidate picked{*id, 0.0f, 0.0f};
+          TokenCandidates one{};
+          one.data = &picked;
+          one.size = 1;
+          XPCOM_TRY(p.grammar->Apply(&one));
+          if (one.size == 0u || !(picked.logit > -std::numeric_limits<float>::infinity())) {
+            XPCOM_TRY(FindAllowedLogits(p.grammar, candidates, allowed_logits));
+            XPCOM_TRY(pick(allowed_logits, id));
+            // Rounding could pick a token without any probability.
+            if (!(allowed_logits[static_cast<size_t>(*id)] > -std::numeric_limits<float>::infinity())) {
+              *id = static_cast<int32_t>(std::max_element(allowed_logits.begin(), allowed_logits.end()) -
+                                         allowed_logits.begin());
+            }
+          }
+          XPCOM_TRY(p.grammar->Accept(*id));
+        }
+        return p.sampler != nullptr ? p.sampler->Accept(*id) : xpcom::Result::Ok;
+      };
       XPCOM_TRY(RunGeneration(Int32Slice(prompt_tokens.data + common, prompt_tokens.length - common),
-                              p.max_new_tokens, p.stop_token_id, sample, std::move(stops),
+                              p.max_new_tokens, p.stop_token_id, p.grammar != nullptr, sample, std::move(stops),
                               p.context_shift != 0u ? std::optional(p.context_keep) : std::nullopt, callback,
                               out_text, out_stats));
       out_stats->prompt_tokens = static_cast<uint32_t>(prompt_tokens.length);
@@ -791,9 +817,34 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
-  xpcom::Result SampleWith(ISampler* sampler, std::vector<TokenCandidate>& buffer, int32_t* out_id) const {
+  // Gets the logits with minus infinity for the tokens that the grammar does not allow.
+  xpcom::Result FindAllowedLogits(ISampler* grammar,
+                                  std::vector<TokenCandidate>& buffer,
+                                  std::vector<float>& out) const {
     buffer.resize(logits_.size());
     for (size_t i = 0; i < logits_.size(); ++i) buffer[i] = {static_cast<int32_t>(i), logits_[i], 0.0f};
+    TokenCandidates candidates{};
+    candidates.data = buffer.data();
+    candidates.size = buffer.size();
+    XPCOM_TRY(grammar->Apply(&candidates));
+    out.assign(logits_.size(), -std::numeric_limits<float>::infinity());
+    bool any = false;
+    // An application's own sampler may reorder or drop them.
+    for (size_t i = 0; i < std::min<size_t>(candidates.size, buffer.size()); ++i) {
+      const TokenCandidate& t = candidates.data[i];
+      if (t.id < 0 || static_cast<size_t>(t.id) >= out.size() || std::isnan(t.logit)) continue;
+      out[static_cast<size_t>(t.id)] = t.logit;
+      any = any || t.logit > -std::numeric_limits<float>::infinity();
+    }
+    return any ? xpcom::Result::Ok : xpcom::Result::ErrNotFound;
+  }
+
+  xpcom::Result SampleWith(ISampler* sampler,
+                           const std::vector<float>& logits,
+                           std::vector<TokenCandidate>& buffer,
+                           int32_t* out_id) const {
+    buffer.resize(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) buffer[i] = {static_cast<int32_t>(i), logits[i], 0.0f};
     TokenCandidates candidates{};
     candidates.data = buffer.data();
     candidates.size = buffer.size();
@@ -804,8 +855,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       return xpcom::Result::ErrNotFound;
     }
     const int32_t id = candidates.data[candidates.selected].id;
-    if (id < 0 || static_cast<size_t>(id) >= logits_.size()) return xpcom::Result::ErrOutOfRange;
-    XPCOM_TRY(sampler->Accept(id));
+    if (id < 0 || static_cast<size_t>(id) >= logits.size()) return xpcom::Result::ErrOutOfRange;
     *out_id = id;
     return xpcom::Result::Ok;
   }
@@ -815,6 +865,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   xpcom::Result RunGeneration(Int32Slice new_tokens,
                               uint32_t max_new_tokens,
                               int32_t stop_token_id,
+                              bool always_stop_at_end,  // also if stop_token_id is another token
                               Sample&& sample,
                               std::vector<std::string> stop_strings,
                               std::optional<uint32_t> shift_keep,
@@ -840,8 +891,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     for (uint32_t step = 0; step < max_new_tokens; ++step) {
       int32_t next_id = 0;
       XPCOM_TRY(sample(&next_id));
-      if (stop_token_id >= 0 ? next_id == stop_token_id
-                             : (next_id == model_->info.eos_token_id || model_->tokenizer.IsEndOfGeneration(next_id))) {
+      if ((stop_token_id >= 0 && next_id == stop_token_id) ||
+          ((stop_token_id < 0 || always_stop_at_end) &&
+           (next_id == model_->info.eos_token_id || model_->tokenizer.IsEndOfGeneration(next_id)))) {
         break;
       }
 
@@ -1108,7 +1160,14 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
   XPCOM_METHOD_IMPL(xpcom::Result) CreateSampler(SamplerParams* params,
                                                  ISampler** out_sampler,
                                                  xpcom::IBuffer** out_error) const override {
-    return llm::CreateSampler(data_->tokenizer, data_->info.vocab_size, params, out_sampler, out_error);
+    const auto grammar_vocab = [this] {
+      const std::lock_guard<std::mutex> lock(data_->grammar_vocab_mutex);
+      if (!data_->grammar_vocab) {
+        data_->grammar_vocab = std::make_shared<llm::GrammarVocab>(data_->tokenizer, data_->info.vocab_size);
+      }
+      return data_->grammar_vocab;
+    };
+    return llm::CreateSampler(data_->tokenizer, data_->info.vocab_size, grammar_vocab, params, out_sampler, out_error);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateReplyParser(ChatReplyParams* params,

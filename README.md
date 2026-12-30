@@ -180,6 +180,22 @@ params.sampler = chain.Get();  // keep the chain until GenerateEx returns
 
 `litenpu_cli` has an option for each, such as `--dry-multiplier 0.8`, `--xtc-probability 0.5`, `--mirostat 2` or `--logit-bias 42-inf`. `--samplers "top_k;temperature"` sets which are used and in what order. The default order is that of `llama.cpp`.
 
+### Grammars
+
+A grammar limits what the model may write. It uses GBNF, the notation of `llama.cpp`:
+
+```cpp
+std::string error;
+auto grammar = litenpu::sdk::CreateGrammar(model.Get(), "root ::= \"yes\" | \"no\"", nullptr, &error);
+params.grammar = grammar.Get();  // keep it until GenerateEx returns
+```
+
+- **In the CLI:** `--grammar 'root ::= "yes" | "no"'` or `--grammar-file json.gbnf`.
+- **End:** the text can only end where the grammar is complete. It is still cut off by `max_new_tokens`, a stop string or a full context.
+- **Tokens:** `<think>` or `<[42]>` in a grammar stand for one token, and `!<think>` for any other. Control tokens never match as text.
+- **Later start:** with trigger words, everything is allowed up to the first of them. The grammar starts with that word. `SamplerParams` also takes token IDs. Regular expressions are not supported.
+- **Errors:** left recursion, undefined rules and syntax errors are reported with the line or the rule. A text that a grammar could match in more than about 65,000 ways at once counts as not allowed.
+
 ### Tool calls and reasoning in replies
 
 `sdk::CreateReplyParser` makes a parser that splits a reply into `reasoning_content`, `content` and `tool_calls` while it is generated, in the JSON form of OpenAI's API:

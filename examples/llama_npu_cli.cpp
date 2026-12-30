@@ -127,6 +127,7 @@ struct SamplingOptions {
   litenpu::SamplerParams params{};
   std::vector<std::string> dry_breakers = {"\n", ":", "\"", "*"};
   std::vector<litenpu::TokenBias> logit_bias;
+  std::string grammar;
   uint32_t mirostat = 0;  // 1 or 2 = instead of the samplers in order
   std::vector<litenpu::SamplerKind> order = {
       litenpu::SamplerKind::Penalties, litenpu::SamplerKind::Dry,  litenpu::SamplerKind::TopNSigma,
@@ -228,6 +229,8 @@ void PrintUsage(const char* argv0) {
       << "                            'none' = no breakers\n"
       << "  --mirostat <0|1|2> --mirostat-ent <tau> --mirostat-lr <eta>   Instead of the samplers above\n"
       << "  --logit-bias <id><+/-x>   Change the logit of a token, such as 42-1.5; 42-inf bans it (repeatable)\n"
+      << "  --grammar <gbnf>          Only write what fits this grammar\n"
+      << "  --grammar-file <file>     The same, from a file\n"
       << "  --samplers <names>        Which to use and in what order, by default penalties;dry;top_n_sigma;\n"
       << "                            top_k;typ_p;top_p;min_p;xtc;temperature\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
@@ -863,6 +866,13 @@ int main(int argc, char** argv) {
       TokenBias bias{};
       ok = ok && ParseLogitBias(value, bias);
       options.sampling.logit_bias.push_back(bias);
+    } else if (arg == "--grammar") {
+      text(options.sampling.grammar);
+      ok = ok && !options.sampling.grammar.empty();
+    } else if (arg == "--grammar-file") {
+      std::ifstream in(ok ? value : "", std::ios::binary);
+      options.sampling.grammar.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      ok = ok && !options.sampling.grammar.empty();
     } else if (arg == "--samplers") {
       ok = ok && ParseSamplerOrder(value, options.sampling.order);
     } else if (arg == "--seed") {
@@ -997,6 +1007,16 @@ int main(int argc, char** argv) {
     auto sampler = MakeSampler(model.Get(), options.sampling);
     if (!sampler) return 1;
     options.gen.sampler = sampler.Get();
+    xpcom::ComPtr<ISampler> grammar;
+    if (!options.sampling.grammar.empty()) {
+      std::string error;
+      grammar = sdk::CreateGrammar(model.Get(), options.sampling.grammar, &hr, &error);
+      if (!grammar) {
+        std::cerr << "Cannot start: " << (error.empty() ? xpcom::ResultToString(hr) : error.c_str()) << "\n";
+        return 1;
+      }
+      options.gen.grammar = grammar.Get();
+    }
 
     if (!prompt_cache.empty()) LoadPromptCache(ctx.Get(), prompt_cache);
 
@@ -1005,6 +1025,7 @@ int main(int argc, char** argv) {
       int rc = RunChat(model.Get(), ctx.Get(), options, has_prompt ? &prompt : nullptr);
       if (rc == 0 && !prompt_cache.empty() && !SavePromptCache(ctx.Get(), prompt_cache)) rc = 1;
       sampler.Reset();
+      grammar.Reset();
       ctx.Reset();
       model.Reset();
       dev.Reset();
