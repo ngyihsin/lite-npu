@@ -13,6 +13,7 @@
 #include "gguf_rank4.hpp"
 #include "llm/gguf.hpp"
 #include "llm/gguf_quantize.hpp"
+#include "llm/synthetic_gguf.hpp"
 #include "test_harness.hpp"
 
 using namespace litenpu;

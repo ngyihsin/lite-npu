@@ -14,6 +14,7 @@
 #include "gguf_rank4.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
+#include "llm/synthetic_gguf.hpp"
 #include "llm/unicode_tables.hpp"
 #include "test_harness.hpp"
 

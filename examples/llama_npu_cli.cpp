@@ -14,7 +14,7 @@
 #include "core/quant.hpp"
 #include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
-#include "llm/gguf.hpp"
+#include "llm/synthetic_gguf.hpp"
 
 namespace {
 

@@ -121,6 +121,8 @@ set_target_properties(litenpu PROPERTIES
   CXX_STANDARD_REQUIRED ON
   CXX_EXTENSIONS OFF
   POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
 )
@@ -173,6 +175,8 @@ set_target_properties(litenpu_hexagon_plugin PROPERTIES
   CXX_STANDARD_REQUIRED ON
   CXX_EXTENSIONS OFF
   POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
 )
 target_include_directories(litenpu_hexagon_plugin PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -201,6 +205,8 @@ set_target_properties(litenpu_sample_qhpi_pkg PROPERTIES
   CXX_STANDARD_REQUIRED ON
   CXX_EXTENSIONS OFF
   POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
 )
 target_include_directories(litenpu_sample_qhpi_pkg PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -268,16 +274,38 @@ install(FILES
 )
 
 # ---------------------------------------------------------------------------
+# GGUF code for the programs and tests: the quantizer and the synthetic test models
+# It is not in the litenpu library and does not use it, so no C++ standard library types cross that boundary.
+# ---------------------------------------------------------------------------
+if(LITENPU_BUILD_EXAMPLES OR LITENPU_BUILD_TESTS)
+  find_package(Threads REQUIRED)
+  add_library(litenpu_gguf_tools STATIC
+    src/llm/gguf_quantize.cpp
+    src/llm/synthetic_gguf.cpp
+    src/llm/gguf.cpp
+    src/core/thread_pool.cpp
+    ${LITENPU_QUANT_SOURCES}
+  )
+  target_compile_features(litenpu_gguf_tools PUBLIC cxx_std_17)
+  set_target_properties(litenpu_gguf_tools PROPERTIES CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  target_include_directories(litenpu_gguf_tools PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_link_libraries(litenpu_gguf_tools PUBLIC xpcom::xpcom Threads::Threads)
+  if(MSVC)
+    target_compile_options(litenpu_gguf_tools PRIVATE /W4)
+  else()
+    target_compile_options(litenpu_gguf_tools PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # CLI Demo (llama.cpp-style frontend using ONLY the lite-com C++ ABI)
 # ---------------------------------------------------------------------------
 if(LITENPU_BUILD_EXAMPLES)
-  add_executable(litenpu_cli
-    examples/llama_npu_cli.cpp
-    ${LITENPU_QUANT_SOURCES}
-    src/core/thread_pool.cpp
-  )
-  target_include_directories(litenpu_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(litenpu_cli PRIVATE litenpu::litenpu)
+  add_executable(litenpu_cli examples/llama_npu_cli.cpp)
+  target_link_libraries(litenpu_cli PRIVATE litenpu::litenpu litenpu_gguf_tools)
   target_compile_definitions(litenpu_cli PRIVATE
     LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
     LITENPU_SAMPLE_QHPI_PKG_PATH="$<TARGET_FILE:litenpu_sample_qhpi_pkg>"
@@ -292,33 +320,10 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Offline quantizer (counterpart of llama-quantize)
-# Its code is not in the litenpu library and does not use it, so no C++ standard library types cross that boundary.
 # ---------------------------------------------------------------------------
-if(LITENPU_BUILD_EXAMPLES OR LITENPU_BUILD_TESTS)
-  find_package(Threads REQUIRED)
-  add_library(litenpu_quantizer STATIC
-    src/llm/gguf_quantize.cpp
-    src/llm/gguf.cpp
-    src/core/thread_pool.cpp
-    ${LITENPU_QUANT_SOURCES}
-  )
-  target_compile_features(litenpu_quantizer PUBLIC cxx_std_17)
-  set_target_properties(litenpu_quantizer PROPERTIES CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-  target_include_directories(litenpu_quantizer PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-  )
-  target_link_libraries(litenpu_quantizer PUBLIC xpcom::xpcom Threads::Threads)
-  if(MSVC)
-    target_compile_options(litenpu_quantizer PRIVATE /W4)
-  else()
-    target_compile_options(litenpu_quantizer PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
-endif()
-
 if(LITENPU_BUILD_EXAMPLES)
   add_executable(litenpu_quantize examples/litenpu_quantize.cpp)
-  target_link_libraries(litenpu_quantize PRIVATE litenpu_quantizer)
+  target_link_libraries(litenpu_quantize PRIVATE litenpu_gguf_tools)
   if(MSVC)
     target_compile_options(litenpu_quantize PRIVATE /W4)
   else()
@@ -373,11 +378,13 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} ${LITENPU_KERNEL_SOURCES})
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
+  target_link_libraries(test_gguf_llama PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
+  target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   add_executable(test_quantize tests/test_quantize.cpp)
-  target_link_libraries(test_quantize PRIVATE litenpu_quantizer)
+  target_link_libraries(test_quantize PRIVATE litenpu_gguf_tools)
   if(MSVC)
     target_compile_options(test_quantize PRIVATE /W4)
   else()

@@ -76,6 +76,18 @@ jobs:
           ./build/litenpu_cli --demo --backend hexagon
           ./build/litenpu_cli --demo --backend cpu
           ./build/litenpu_cli --qnn-demo
+      # Weak symbols are left out: they are templates of the C++ standard library.
+      - name: Check that the libraries export only their C entry points
+        if: matrix.test_install
+        run: |
+          set -euo pipefail
+          check() {
+            nm -D --defined-only "build/$1" | awk '$2 ~ /^[TDBR]$/ {print $3}' | sort > exports.txt
+            printf '%s\n' "${@:2}" | diff - exports.txt
+          }
+          check liblitenpu.so litenpu_get_runtime litenpu_shutdown_runtime
+          check liblitenpu_hexagon_plugin.so xpcom_get_module_descriptor xpcom_set_host_api
+          check liblitenpu_sample_qhpi_pkg.so xpcom_get_module_descriptor xpcom_set_host_api
       - name: Test install
         if: matrix.test_install
         run: cmake --install build --prefix build/install
