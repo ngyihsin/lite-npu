@@ -81,6 +81,18 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$" AND CMAKE_SIZEOF_
       COMPILE_OPTIONS "-mavx2;-mfma;-mf16c"
     )
   endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|Darwin)$")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-march=armv8.2-a+dotprod" LITENPU_HAS_DOTPROD_FLAG)
+  if(LITENPU_HAS_DOTPROD_FLAG)
+    list(APPEND LITENPU_QUANT_SOURCES src/core/quant_int8_neon_dotprod.cpp)
+    set_source_files_properties(src/core/quant_int8_neon_dotprod.cpp PROPERTIES
+      COMPILE_OPTIONS "-march=armv8.2-a+dotprod"
+    )
+    set_source_files_properties(src/core/quant.cpp PROPERTIES
+      COMPILE_DEFINITIONS "LITENPU_HAS_DOTPROD_DISPATCH=1"
+    )
+  endif()
 endif()
 
 add_library(litenpu ${_litenpu_lib_type}

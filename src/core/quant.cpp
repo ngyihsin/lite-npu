@@ -15,7 +15,11 @@
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
+#include "core/quant_int8_neon.hpp"
 #include "core/quant_simd_neon.hpp"
+#if defined(LITENPU_HAS_DOTPROD_DISPATCH) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #endif
 
 namespace litenpu::core {
@@ -1083,18 +1087,18 @@ float VecDotToF32Scalar(DataType weight_type,
 
 namespace {
 
-bool IsSimdDisabledByEnv() noexcept {
+bool IsEnvFlagSet(const char* name) noexcept {
 #if defined(_MSC_VER)
   char* env = nullptr;
   size_t len = 0;
-  if (_dupenv_s(&env, &len, "LITENPU_DISABLE_SIMD") == 0 && env != nullptr) {
-    const bool disabled = (env[0] == '1');
+  if (_dupenv_s(&env, &len, name) == 0 && env != nullptr) {
+    const bool set = (env[0] == '1');
     std::free(env);
-    return disabled;
+    return set;
   }
   return false;
 #else
-  const char* env = std::getenv("LITENPU_DISABLE_SIMD");
+  const char* env = std::getenv(name);
   return env != nullptr && env[0] == '1';
 #endif
 }
@@ -1151,7 +1155,7 @@ bool DetectAvx2FmaF16c() noexcept {
 #endif
 
 SimdKind DetectSimdKind() noexcept {
-  if (IsSimdDisabledByEnv()) {
+  if (IsEnvFlagSet("LITENPU_DISABLE_SIMD")) {
     return SimdKind::Scalar;
   }
 #if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
@@ -1169,7 +1173,200 @@ SimdKind ActiveSimdKind() noexcept {
   return kActive;
 }
 
+#if defined(LITENPU_HAS_DOTPROD_DISPATCH)
+bool HasDotProd() noexcept {
+#if defined(__APPLE__)
+  return true;  // every Apple silicon Mac has it
+#else
+  static const bool kHas = (getauxval(AT_HWCAP) & (1UL << 20)) != 0;  // HWCAP_ASIMDDP
+  return kHas;
+#endif
+}
+#endif
+
+// Unpacks 32 weights starting at element 32 * group of a row whose value is scale * w + min.
+struct WeightGroup {
+  int32_t w[32];
+  double scale[2];  // for the first and last 16 weights
+  double min;
+};
+
+WeightGroup UnpackWeightGroup(DataType dt, const void* row, size_t group) noexcept {
+  WeightGroup g{};
+  const auto nibble = [](const uint8_t* q, size_t i) { return (i < 16u) ? (q[i] & 0x0F) : (q[i - 16u] >> 4); };
+  const auto bit = [](const uint8_t* q, size_t i) { return (q[i / 8u] >> (i % 8u)) & 1; };
+  const auto unpack32 = [&](const auto& b, int offset) {
+    g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
+    for (size_t i = 0; i < 32u; ++i) g.w[i] = nibble(b.qs, i) + offset;
+  };
+  // Q4_K / Q5_K store the low nibbles of 32 weights, then the high nibbles, in the same 32 bytes.
+  const auto unpack_k = [&](const auto& b, const uint8_t* qh) {
+    const size_t j = group % 8u;
+    uint64_t scales = 0;
+    uint64_t mins = 0;
+    UnpackScalesMinsK4(b.scales, scales, mins);
+    g.scale[0] = g.scale[1] =
+        static_cast<double>(Fp16ToFp32(b.d)) * static_cast<double>((scales >> (8u * j)) & 0xFFu);
+    g.min = -static_cast<double>(Fp16ToFp32(b.dmin)) * static_cast<double>((mins >> (8u * j)) & 0xFFu);
+    for (size_t i = 0; i < 32u; ++i) {
+      g.w[i] = (b.qs[(j / 2u) * 32u + i] >> (4u * (j % 2u))) & 0x0F;
+      if (qh != nullptr) g.w[i] |= ((qh[i] >> j) & 1) << 4;
+    }
+  };
+  switch (dt) {
+    case DataType::Q8_0: {
+      const auto& b = static_cast<const BlockQ8_0*>(row)[group];
+      g.scale[0] = g.scale[1] = static_cast<double>(Fp16ToFp32(b.d));
+      for (size_t i = 0; i < 32u; ++i) g.w[i] = b.qs[i];
+      break;
+    }
+    case DataType::Q4_0:
+      unpack32(static_cast<const BlockQ4_0*>(row)[group], -8);
+      break;
+    case DataType::Q4_1: {
+      const auto& b = static_cast<const BlockQ4_1*>(row)[group];
+      unpack32(b, 0);
+      g.min = static_cast<double>(Fp16ToFp32(b.m));
+      break;
+    }
+    case DataType::Q5_0: {
+      const auto& b = static_cast<const BlockQ5_0*>(row)[group];
+      unpack32(b, -16);
+      for (size_t i = 0; i < 32u; ++i) g.w[i] += bit(b.qh, i) << 4;
+      break;
+    }
+    case DataType::Q5_1: {
+      const auto& b = static_cast<const BlockQ5_1*>(row)[group];
+      unpack32(b, 0);
+      for (size_t i = 0; i < 32u; ++i) g.w[i] += bit(b.qh, i) << 4;
+      g.min = static_cast<double>(Fp16ToFp32(b.m));
+      break;
+    }
+    case DataType::Q4_K:
+      unpack_k(static_cast<const BlockQ4_K*>(row)[group / 8u], nullptr);
+      break;
+    case DataType::Q5_K: {
+      const auto& b = static_cast<const BlockQ5_K*>(row)[group / 8u];
+      unpack_k(b, b.qh);
+      break;
+    }
+    case DataType::Q6_K: {
+      const auto& b = static_cast<const BlockQ6_K*>(row)[group / 8u];
+      const size_t half = (group % 8u) / 4u;
+      const size_t j = group % 4u;
+      for (size_t i = 0; i < 32u; ++i) {
+        const int lo = (b.ql[half * 64u + (j % 2u) * 32u + i] >> (4u * (j / 2u))) & 0x0F;
+        const int hi = (b.qh[half * 32u + i] >> (2u * j)) & 3;
+        g.w[i] = (lo | (hi << 4)) - 32;
+      }
+      const double d = static_cast<double>(Fp16ToFp32(b.d));
+      g.scale[0] = d * b.scales[(group % 8u) * 2u];
+      g.scale[1] = d * b.scales[(group % 8u) * 2u + 1u];
+      break;
+    }
+    default:
+      break;
+  }
+  return g;
+}
+
 }  // namespace
+
+bool Int8ActivationsEnabled() noexcept {
+  static const bool kEnabled = !IsEnvFlagSet("LITENPU_DISABLE_INT8_ACT");
+  return kEnabled;
+}
+
+bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept {
+  switch (weight_type) {
+    case DataType::Q8_0:
+    case DataType::Q4_0:
+    case DataType::Q4_1:
+    case DataType::Q5_0:
+    case DataType::Q5_1:
+      return Int8ActivationsEnabled() && k_elems % kQuantBlockSize == 0;
+    case DataType::Q4_K:
+    case DataType::Q5_K:
+    case DataType::Q6_K:
+      return Int8ActivationsEnabled() && k_elems % kQuantKBlockSize == 0;
+    default:
+      return false;
+  }
+}
+
+void QuantizeInt8RowScalar(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
+  for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
+    const float* x = src + b * kQuantBlockSize;
+    float max_abs = 0.0f;
+    bool all_finite = true;
+    for (size_t i = 0; i < kQuantBlockSize; ++i) {
+      all_finite = all_finite && std::isfinite(x[i]);
+      max_abs = std::max(max_abs, std::fabs(x[i]));
+    }
+    const Int8BlockScale s = ChooseInt8Scale(max_abs, all_finite);
+    int32_t sum = 0;
+    for (size_t i = 0; i < kQuantBlockSize; ++i) {
+      const auto q = static_cast<int8_t>(s.usable ? std::nearbyint(x[i] * s.inverse) : 0.0f);
+      qs[b * kQuantBlockSize + i] = q;
+      sum += q;
+    }
+    scales[b] = s.scale;
+    sums[b] = s.scale * static_cast<float>(sum);
+  }
+}
+
+float VecDotInt8Scalar(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
+  double acc = 0.0;
+  for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
+    const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, b);
+    int32_t dot[2] = {0, 0};
+    for (size_t i = 0; i < kQuantBlockSize; ++i) {
+      dot[i / 16u] += g.w[i] * act.qs[b * kQuantBlockSize + i];
+    }
+    acc += static_cast<double>(act.scales[b]) * (g.scale[0] * dot[0] + g.scale[1] * dot[1]) +
+           g.min * static_cast<double>(act.sums[b]);
+  }
+  return static_cast<float>(acc);
+}
+
+void QuantizeInt8Row(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
+  switch (ActiveSimdKind()) {
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+    case SimdKind::Avx2FmaF16c:
+      return QuantizeInt8RowAvx2(src, k_elems, qs, scales, sums);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case SimdKind::Arm64Neon:
+      return QuantizeInt8RowNeonImpl(src, k_elems, qs, scales, sums);
+#endif
+    default:
+      return QuantizeInt8RowScalar(src, k_elems, qs, scales, sums);
+  }
+}
+
+float VecDotInt8(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
+  switch (ActiveSimdKind()) {
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+    case SimdKind::Avx2FmaF16c:
+      return VecDotInt8Avx2(weight_type, weight_row, act, k_elems);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case SimdKind::Arm64Neon:
+#if defined(LITENPU_HAS_DOTPROD_DISPATCH)
+      if (HasDotProd()) return VecDotInt8NeonDotProd(weight_type, weight_row, act, k_elems);
+#endif
+      return VecDotInt8Neon(weight_type, weight_row, act, k_elems);
+#endif
+    default:
+      return VecDotInt8Scalar(weight_type, weight_row, act, k_elems);
+  }
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+float VecDotInt8Neon(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
+  return VecDotInt8NeonImpl(weight_type, weight_row, act, k_elems);
+}
+#endif
 
 const char* ActiveSimdBackendName() noexcept {
   switch (ActiveSimdKind()) {

@@ -318,7 +318,8 @@ int main(int argc, char** argv) {
     }
     if (!dev_info.using_hardware_fastrpc) {
       std::cout << "  Threads:   " << core::ThreadPool::ResolveThreadCount(num_threads) << "\n"
-                << "  SIMD:      " << core::ActiveSimdBackendName() << "\n";
+                << "  SIMD:      " << core::ActiveSimdBackendName()
+                << (core::Int8ActivationsEnabled() ? " (int8 activations)" : " (F32 activations)") << "\n";
     }
     std::cout
               << "  Transport: " << (dev_info.kind == BackendKind::Cpu

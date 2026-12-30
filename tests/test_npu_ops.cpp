@@ -6,6 +6,9 @@
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <cstring>
+#include <limits>
+#include <random>
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
@@ -36,6 +39,15 @@ xpcom::ByteSlice AsBytes(const std::vector<float>& v) {
 
 xpcom::MutableByteSlice AsMutBytes(std::vector<float>& v) {
   return xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(v.data()), v.size() * sizeof(float));
+}
+
+// What MulMat should compute for one output: int8 activations when they apply, else the F32 kernel.
+float ExpectedMulMatDot(DataType dt, const void* w_row, const float* x, size_t k) {
+  if (!core::UseInt8Activations(dt, k)) return core::VecDotToF32Scalar(dt, w_row, x, k);
+  std::vector<int8_t> qs(k);
+  std::vector<float> scales(k / 32), sums(k / 32);
+  core::QuantizeInt8RowScalar(x, k, qs.data(), scales.data(), sums.data());
+  return core::VecDotInt8Scalar(dt, w_row, {qs.data(), scales.data(), sums.data()}, k);
 }
 
 void RunMulMatQuantTest(DataType weight_type, float tolerance) {
@@ -327,7 +339,7 @@ TEST_CASE(KQuantDequantVecDotAndMulMat) {
       const std::vector<float> y_cpu = run_on(cpu_dev.Get());
       for (size_t m = 0; m < M; ++m) {
         for (size_t n = 0; n < N; ++n) {
-          const float expected = core::VecDotToF32(dt, w_q.data() + n * rb, x_f32.data() + m * K, K);
+          const float expected = ExpectedMulMatDot(dt, w_q.data() + n * rb, x_f32.data() + m * K, K);
           EXPECT_NEAR(y_hex[m * N + n], expected, 1e-4);
           EXPECT_NEAR(y_cpu[m * N + n], expected, 1e-4);
         }
@@ -496,6 +508,114 @@ TEST_CASE(SimdVsScalarDotParity) {
       EXPECT_NEAR(got, ref, tol);
     }
   }
+}
+
+constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,
+                                         DataType::Q5_1, DataType::Q4_K, DataType::Q5_K, DataType::Q6_K};
+
+TEST_CASE(Int8ActivationKernelsMatchReference) {
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<int> byte(0, 255);
+  std::normal_distribution<float> normal;
+  for (DataType dt : kInt8WeightTypes) {
+    const size_t block = (dt == DataType::Q4_K || dt == DataType::Q5_K || dt == DataType::Q6_K) ? 256u : 32u;
+    for (size_t blocks : {1u, 2u, 3u, 7u}) {
+      const size_t k = block * blocks;
+      const size_t row_bytes = static_cast<size_t>(ComputeRowBytes(dt, k));
+      // Random bytes reach every weight, scale and min code, including -128. Only the FP16 fields need
+      // sane values.
+      std::vector<uint8_t> w(row_bytes);
+      for (auto& b : w) b = static_cast<uint8_t>(byte(rng));
+      const size_t block_bytes = row_bytes / blocks;
+      for (size_t b = 0; b < blocks; ++b) {
+        const uint16_t d = core::Fp32ToFp16(0.01f * static_cast<float>(b + 1));
+        const uint16_t m = core::Fp32ToFp16(-0.02f * static_cast<float>(b + 1));
+        uint8_t* p = w.data() + b * block_bytes;
+        std::memcpy(dt == DataType::Q6_K ? p + block_bytes - 2 : p, &d, 2);
+        if (dt == DataType::Q4_1 || dt == DataType::Q5_1 || dt == DataType::Q4_K || dt == DataType::Q5_K) {
+          std::memcpy(p + 2, &m, 2);
+        }
+      }
+      std::vector<float> x(k);
+      for (size_t i = 0; i < k; ++i) x[i] = normal(rng) * std::pow(10.0f, static_cast<float>(i / 32 % 5) - 2.0f);
+      for (size_t i = 0; i < 32; ++i) x[i] = (i % 3 == 0) ? -2.0f : 2.0f;  // saturates every product
+
+      std::vector<int8_t> qs(k), qs_ref(k);
+      std::vector<float> scales(k / 32), sums(k / 32), scales_ref(k / 32), sums_ref(k / 32);
+      core::QuantizeInt8RowScalar(x.data(), k, qs_ref.data(), scales_ref.data(), sums_ref.data());
+      core::QuantizeInt8Row(x.data(), k, qs.data(), scales.data(), sums.data());
+      EXPECT_TRUE(qs == qs_ref);
+      EXPECT_TRUE(scales == scales_ref);
+      EXPECT_TRUE(sums == sums_ref);
+
+      // Reference: the exact F32 kernel applied to the rounded activations.
+      std::vector<float> rounded(k), wf(k);
+      double magnitude = 1e-3;
+      core::DequantizeRowToF32(dt, w.data(), wf.data(), k);
+      for (size_t i = 0; i < k; ++i) {
+        rounded[i] = scales_ref[i / 32] * static_cast<float>(qs_ref[i]);
+        EXPECT_TRUE(std::fabs(rounded[i] - x[i]) <= scales_ref[i / 32] * 0.501f);
+        magnitude += std::fabs(static_cast<double>(wf[i]) * rounded[i]);
+      }
+      const float ref = core::VecDotToF32Scalar(dt, w.data(), rounded.data(), k);
+      const double tol = magnitude * 2e-6;
+      const core::Int8Row act{qs_ref.data(), scales_ref.data(), sums_ref.data()};
+      EXPECT_NEAR(core::VecDotInt8Scalar(dt, w.data(), act, k), ref, tol);
+      EXPECT_NEAR(core::VecDotInt8(dt, w.data(), act, k), ref, tol);
+#if defined(__aarch64__) || defined(_M_ARM64)
+      EXPECT_NEAR(core::VecDotInt8Neon(dt, w.data(), act, k), ref, tol);
+#endif
+    }
+  }
+}
+
+TEST_CASE(Int8ActivationRoundingHandlesExtremeValues) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // One block each: zeros, tiny values, huge values, and three with one non-finite value.
+  std::vector<float> x(32 * 6, 1.0f);
+  std::fill(x.begin(), x.begin() + 32, 0.0f);
+  std::fill(x.begin() + 32, x.begin() + 64, 1e-42f);
+  std::fill(x.begin() + 64, x.begin() + 96, -std::numeric_limits<float>::max());
+  x[96 + 5] = nan;
+  x[128 + 31] = inf;
+  x[160] = -inf;
+  using Fn = void (*)(const float*, size_t, int8_t*, float*, float*) noexcept;
+  for (Fn fn : {Fn(core::QuantizeInt8RowScalar), Fn(core::QuantizeInt8Row)}) {
+    std::vector<int8_t> qs(x.size(), 99);
+    std::vector<float> scales(6), sums(6);
+    fn(x.data(), x.size(), qs.data(), scales.data(), sums.data());
+    for (size_t b : {0u, 1u}) {
+      EXPECT_EQ(scales[b], 0.0f);
+      EXPECT_EQ(sums[b], 0.0f);
+      EXPECT_EQ(static_cast<int>(qs[b * 32]), 0);
+    }
+    EXPECT_EQ(static_cast<int>(qs[64]), -127);
+    EXPECT_TRUE(std::isfinite(scales[2]));
+    for (size_t b : {3u, 4u, 5u}) {
+      EXPECT_TRUE(std::isnan(scales[b]));
+      EXPECT_TRUE(std::isnan(sums[b]));
+    }
+    // A bad activation must not vanish from the result, whatever the weights are.
+    for (DataType dt : {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1}) {
+      std::vector<float> wf(32, 0.5f);
+      std::vector<uint8_t> w(static_cast<size_t>(ComputeRowBytes(dt, 32)));
+      ASSERT_TRUE(core::QuantizeRowFromF32(dt, wf.data(), w.data(), 32));
+      EXPECT_TRUE(std::isnan(core::VecDotInt8(dt, w.data(), {&qs[96], &scales[3], &sums[3]}, 32)));
+      EXPECT_TRUE(std::isnan(core::VecDotInt8Scalar(dt, w.data(), {&qs[96], &scales[3], &sums[3]}, 32)));
+    }
+  }
+}
+
+TEST_CASE(Int8ActivationsApplyOnlyToWholeQuantizedBlocks) {
+  const bool on = core::Int8ActivationsEnabled();
+  for (DataType dt : {DataType::F32, DataType::F16, DataType::BF16}) {
+    EXPECT_TRUE(!core::UseInt8Activations(dt, 256));
+  }
+  EXPECT_EQ(core::UseInt8Activations(DataType::Q8_0, 288), on);
+  EXPECT_TRUE(!core::UseInt8Activations(DataType::Q8_0, 300));
+  EXPECT_EQ(core::UseInt8Activations(DataType::Q4_K, 512), on);
+  EXPECT_TRUE(!core::UseInt8Activations(DataType::Q4_K, 288));
 }
 
 TEST_CASE(ThreadPoolParallelAndReentrant) {

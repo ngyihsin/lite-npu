@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -84,7 +85,48 @@ float MaxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
 void PrintUsage(const char* argv0) {
   std::cerr << "Usage: " << argv0
             << " --model <path.gguf> [--prompt <text>] [--tokens <N>] [--ctx-len <N>]"
-            << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n";
+            << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
+            << "       " << argv0
+            << " --model <path.gguf> --logits-out <file> --last <N> [--threads <N>] < token_ids\n";
+}
+
+// Evaluates the token IDs on stdin and writes the raw F32 logits after each of the last n_last tokens.
+int DumpLogits(const std::string& model_path, const std::string& out_path, size_t n_last, uint32_t num_threads) {
+  std::vector<int32_t> ids;
+  for (int32_t id = 0; std::cin >> id;) ids.push_back(id);
+  if (n_last == 0 || n_last > ids.size()) {
+    std::cerr << "--last must be between 1 and the number of token IDs\n";
+    return 2;
+  }
+  auto rt = sdk::AcquireRuntime();
+  DeviceConfig cfg{};
+  cfg.hvx_threads = num_threads;
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cfg) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  ModelInfo mi{};
+  ContextParams cparams{};
+  cparams.max_seq_len = static_cast<uint32_t>(ids.size());
+  xpcom::ComPtr<IInferenceContext> ctx;
+  if (!model || xpcom::Failed(model->GetModelInfo(&mi)) || xpcom::Failed(model->CreateContext(cparams, ctx.Put()))) {
+    std::cerr << "Failed to load " << model_path << "\n";
+    return 1;
+  }
+  std::ofstream out(out_path, std::ios::binary);
+  std::vector<float> logits(mi.vocab_size);
+  size_t done = 0;
+  while (done < ids.size()) {
+    const size_t n = (done == 0) ? ids.size() - n_last + 1u : 1u;
+    if (xpcom::Failed(ctx->EvalTokens(Int32Slice(ids.data() + done, n))) ||
+        xpcom::Failed(ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())))) {
+      std::cerr << "Evaluation failed\n";
+      return 1;
+    }
+    done += n;
+    out.write(reinterpret_cast<const char*>(logits.data()),
+              static_cast<std::streamsize>(logits.size() * sizeof(float)));
+  }
+  out.close();
+  return out ? 0 : 1;
 }
 
 std::vector<std::string> ReadNulSeparatedStdin() {
@@ -111,6 +153,8 @@ std::vector<std::string> ReadNulSeparatedStdin() {
 
 int main(int argc, char** argv) {
   std::string model_path;
+  std::string logits_out;
+  size_t n_last = 0;
   std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
   uint32_t ctx_len = 128;
@@ -132,6 +176,10 @@ int main(int argc, char** argv) {
       ctx_len = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--threads" && i + 1 < argc) {
       num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
+    } else if (arg == "--logits-out" && i + 1 < argc) {
+      logits_out = argv[++i];
+    } else if (arg == "--last" && i + 1 < argc) {
+      n_last = static_cast<size_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
       verify_parity = false;
     } else if (arg == "--tokenize-only") {
@@ -163,6 +211,11 @@ int main(int argc, char** argv) {
     std::cerr << "Error: --model <path.gguf> is required.\n";
     PrintUsage(argv[0]);
     return 2;
+  }
+
+  if (!logits_out.empty()) {
+    const int rc = DumpLogits(model_path, logits_out, n_last, num_threads);
+    return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
 
   int exit_code = 0;

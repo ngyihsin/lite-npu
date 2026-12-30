@@ -42,10 +42,10 @@ inline uint8_t* MutBytePtr(const KernelTensorView& t) noexcept {
 // is still polling and tens of microseconds when it is asleep.
 constexpr double kMinChunkNs = 5000.0;
 
-// Rough single-thread cost of one multiply-add in VecDotToF32.
-inline double DotNsPerElem() noexcept {
+// Rough single-thread cost of one multiply-add in VecDotToF32 or, about half that, VecDotInt8.
+inline double DotNsPerElem(bool int8_act = false) noexcept {
   static const double kNs = (std::strcmp(ActiveSimdBackendName(), "Scalar") == 0) ? 1.0 : 0.1;
-  return kNs;
+  return int8_act ? kNs * 0.5 : kNs;
 }
 
 // Items per chunk needed to reach kMinChunkNs when one item costs about ns_per_item.
@@ -417,14 +417,38 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
   const auto* x_base = reinterpret_cast<const float*>(BytePtr(x));
   auto* y_base = reinterpret_cast<float*>(MutBytePtr(out));
 
-  const double dot_ns = DotNsPerElem() * static_cast<double>(k);
+  // Round each activation row to int8 once, then use integer dot products for every weight row.
+  const bool int8_act = UseInt8Activations(w.dtype, k);
+  const size_t x_blocks = k / kQuantBlockSize;
+  std::vector<int8_t> act_qs(int8_act ? static_cast<size_t>(m) * k : 0u);
+  std::vector<float> act_scales(int8_act ? static_cast<size_t>(m) * x_blocks : 0u);
+  std::vector<float> act_sums(act_scales.size());
+  if (int8_act) {
+    const double round_ns = DotNsPerElem() * static_cast<double>(k);
+    ParallelFor(pool, m, MinChunkItems(round_ns), [&](size_t m_begin, size_t m_end) {
+      for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
+        QuantizeInt8Row(x_base + row_m * k, k, act_qs.data() + row_m * k, act_scales.data() + row_m * x_blocks,
+                        act_sums.data() + row_m * x_blocks);
+      }
+    });
+  }
+  const auto dot = [&](const uint8_t* w_row, size_t row_m) noexcept {
+    if (int8_act) {
+      const Int8Row act{act_qs.data() + row_m * k, act_scales.data() + row_m * x_blocks,
+                        act_sums.data() + row_m * x_blocks};
+      return VecDotInt8(w.dtype, w_row, act, k);
+    }
+    return VecDotToF32(w.dtype, w_row, x_base + row_m * k, k);
+  };
+
+  const double dot_ns = DotNsPerElem(int8_act) * static_cast<double>(k);
   const size_t min_n_chunk = MinChunkItems(dot_ns * static_cast<double>(m));
 
   if (m == 1u) {
     ParallelFor(pool, n, min_n_chunk, [&](size_t n_begin, size_t n_end) {
       for (size_t row_n = n_begin; row_n < n_end; ++row_n) {
         const uint8_t* w_row = w_base + row_n * w_stride;
-        y_base[row_n] = VecDotToF32(w.dtype, w_row, x_base, k);
+        y_base[row_n] = dot(w_row, 0);
       }
     });
     return HTP_STATUS_OK;
@@ -440,9 +464,7 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
         for (size_t row_n = n_begin; row_n < n_end; ++row_n) {
           const uint8_t* w_row = w_base + row_n * w_stride;
           for (uint32_t row_m = m0; row_m < m1; ++row_m) {
-            const float* x_row = x_base + static_cast<size_t>(row_m) * k;
-            y_base[static_cast<size_t>(row_m) * n + row_n] =
-                VecDotToF32(w.dtype, w_row, x_row, k);
+            y_base[static_cast<size_t>(row_m) * n + row_n] = dot(w_row, row_m);
           }
         }
       }
@@ -451,11 +473,10 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
     // Tall/narrow case (large m, small n): parallelize across m rows.
     ParallelFor(pool, m, MinChunkItems(dot_ns * static_cast<double>(n)), [&](size_t m_begin, size_t m_end) {
       for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
-        const float* x_row = x_base + row_m * k;
         float* y_row = y_base + row_m * n;
         for (uint32_t row_n = 0; row_n < n; ++row_n) {
           const uint8_t* w_row = w_base + static_cast<size_t>(row_n) * w_stride;
-          y_row[row_n] = VecDotToF32(w.dtype, w_row, x_row, k);
+          y_row[row_n] = dot(w_row, row_m);
         }
       }
     });

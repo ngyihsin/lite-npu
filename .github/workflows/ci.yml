@@ -66,6 +66,11 @@ jobs:
         env:
           LITENPU_DISABLE_SIMD: "1"
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Test with F32 activations
+        if: matrix.test_scalar
+        env:
+          LITENPU_DISABLE_INT8_ACT: "1"
+        run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Run CLI demos
         run: |
           ./build/litenpu_cli --demo --backend hexagon
@@ -113,7 +118,7 @@ jobs:
       - name: Configure
         run: >
           cmake -S . -B build
-          -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
+          -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT:?is not set}/build/cmake/android.toolchain.cmake"
           -DANDROID_ABI=arm64-v8a
           -DANDROID_PLATFORM=android-28
           -DCMAKE_BUILD_TYPE=Release
@@ -122,7 +127,7 @@ jobs:
       - name: Check that the outputs are Android arm64 binaries
         run: |
           set -euo pipefail
-          for f in litenpu_cli liblitenpu.so liblitenpu_hexagon_plugin.so; do
+          for f in litenpu_cli liblitenpu.so liblitenpu_hexagon_plugin.so liblitenpu_sample_qhpi_pkg.so; do
             file "build/$f" | tee /dev/stderr | grep -q "ARM aarch64"
           done
           file build/litenpu_cli | grep -q "/system/bin/linker64"
@@ -199,7 +204,10 @@ jobs:
           rm -rf "$LLAMA_EXTRACT_DIR"
           mkdir -p "$LLAMA_EXTRACT_DIR"
           tar -xzf "$CACHE_DIR/llama-b13800-bin-ubuntu-x64.tar.gz" -C "$LLAMA_EXTRACT_DIR"
+      # Exact comparisons need the F32 activation mode. The default int8 mode is checked further down.
       - name: Verify real GGUF models against llama.cpp
+        env:
+          LITENPU_DISABLE_INT8_ACT: "1"
         run: |
           set -euo pipefail
           CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
@@ -227,7 +235,7 @@ jobs:
             --tokens 8
       # Qwen3 covers per-head Q/K normalization; Llama 3.2 covers rope_freqs.weight, whose effect grows with
       # position and so needs a long prompt. Both are compared with an F32 reference (see the script).
-      - name: Verify Qwen3 and Llama 3.2 with short and long prompts
+      - name: Verify Qwen3 and Llama 3.2, and the accuracy of int8 activations
         run: |
           set -euo pipefail
           CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
@@ -241,10 +249,17 @@ jobs:
               --model "$CACHE_DIR/$model.gguf"
               --reference-f32-dir "$F32_DIR"
             )
+            export LITENPU_DISABLE_INT8_ACT=1
             python3 scripts/verify_real_gguf.py "${common[@]}" --prompt "The capital of France is" --tokens 8
             python3 scripts/verify_real_gguf.py "${common[@]}" \
               --prompt-file tests/data/long_prompt.txt --min-prompt-tokens 300 --tokens 24 \
               --no-parity --skip-tokenizer-stress
+
+            # Default mode: int8 activations must cost no more accuracy than they do in llama.cpp, and
+            # Hexagon vs CPU and prefill vs step-by-step must still agree.
+            unset LITENPU_DISABLE_INT8_ACT
+            python3 scripts/verify_int8_accuracy.py "${common[@]}" --prompt-file tests/data/long_prompt.txt
+            ./build/test_real_gguf --model "$CACHE_DIR/$model.gguf" --prompt "The capital of France is" --tokens 8
             rm -rf "$F32_DIR"  # Up to 5 GB per model.
           done
       - name: Smoke-test litenpu_cli on real GGUF
