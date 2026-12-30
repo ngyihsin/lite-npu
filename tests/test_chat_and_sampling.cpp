@@ -258,7 +258,8 @@ TEST_CASE(ReplyParserSplitsTokens) {
   EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), nullptr), xpcom::Result::Ok);
   ids = bytes("{\"a\":1}");
   EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), delta.Put()), xpcom::Result::Ok);
-  EXPECT_TRUE(delta && delta->ToString().find(R"("function": {"name": "f", "arguments": "{\"a\":1}"})") != std::string::npos);
+  const std::string call = R"("function": {"name": "f", "arguments": "{\"a\":1}"})";
+  EXPECT_TRUE(delta && delta->ToString().find(call) != std::string::npos);
 
   // Bad IDs are refused before any token is taken.
   ids = {11 + 'x', static_cast<int32_t>(cfg.custom_vocab.size())};
