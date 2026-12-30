@@ -77,7 +77,7 @@ inline uint8x16_t Expand16BitsToMask0x10Neon(uint32_t bits16) noexcept {
   return vandq_u8(eq, vdupq_n_u8(0x10));
 }
 
-// Q2_K, Q3_K and IQ4_XS.
+// Q2_K, Q3_K, IQ4_XS and the formats of quant_iq.hpp.
 template <typename Block>
 inline float VecDotBlocks256Neon(DataType dt, const void* row, const float* x, size_t k) noexcept {
   const auto* blocks = static_cast<const Block*>(row);
@@ -89,7 +89,7 @@ inline float VecDotBlocks256Neon(DataType dt, const void* row, const float* x, s
     for (size_t i = 0; i < 16u; ++i) {
       const float* xi = x + b * kQuantKBlockSize + i * 16u;
       acc = vfmaq_n_f32(acc, DotS8x16Neon(u.w[i], xi), u.scale[i]);
-      if constexpr (sizeof(Block) == sizeof(BlockQ2_K)) {
+      if constexpr (std::is_same_v<Block, BlockQ2_K>) {
         const float32x4_t sum = vaddq_f32(vaddq_f32(vld1q_f32(xi), vld1q_f32(xi + 4)),
                                           vaddq_f32(vld1q_f32(xi + 8), vld1q_f32(xi + 12)));
         acc = vfmaq_n_f32(acc, sum, u.min[i]);
@@ -449,6 +449,17 @@ inline float VecDotToF32Neon(DataType weight_type,
       return VecDotBlocks256Neon<BlockQ3_K>(weight_type, weight_row, act_row, k_elems);
     case DataType::IQ4_XS:
       return VecDotBlocks256Neon<BlockIQ4_XS>(weight_type, weight_row, act_row, k_elems);
+    case DataType::IQ1_S:
+    case DataType::IQ1_M:
+    case DataType::IQ2_XXS:
+    case DataType::IQ2_XS:
+    case DataType::IQ2_S:
+    case DataType::IQ3_XXS:
+    case DataType::IQ3_S:
+      return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
+        using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
+        return VecDotBlocks256Neon<Block>(weight_type, weight_row, act_row, k_elems);
+      });
     case DataType::IQ4_NL:
       return VecDotIq4NlNeon(static_cast<const BlockIQ4_NL*>(weight_row), act_row, k_elems);
     case DataType::I32:

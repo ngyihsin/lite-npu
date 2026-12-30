@@ -1,11 +1,12 @@
 #pragma once
 
-// Unpacks Q2_K, Q3_K, IQ4_NL and IQ4_XS weights for the ARM64 kernels. Internal linkage, because
+// Unpacks Q2_K, Q3_K and IQ weights for the ARM64 kernels. Internal linkage, because
 // quant_int8_neon.hpp is built twice (see there).
 
 #include <arm_neon.h>
 
 #include "core/quant.hpp"
+#include "core/quant_iq.hpp"
 
 namespace litenpu::core {
 namespace {
@@ -58,6 +59,18 @@ inline void NeonUnpack256(const BlockIQ4_XS& b, NeonWeights256& out) noexcept {
     out.w[2u * g] = w.val[0];
     out.w[2u * g + 1u] = w.val[1];
     out.scale[2u * g] = out.scale[2u * g + 1u] = d * static_cast<float>(Iq4XsScale(b, g));
+  }
+}
+
+// The formats of quant_iq.hpp.
+template <typename Block>
+inline void NeonUnpack256(const Block& b, NeonWeights256& out) noexcept {
+  const float d = Fp16ToFp32(IqScaleBits(b));
+  for (size_t g = 0; g < 8u; ++g) {
+    uint64_t w[4];
+    UnpackIqGroup(b, d, g, w, out.scale + 2u * g);
+    out.w[2u * g] = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(w[0]), vcreate_u64(w[1])));
+    out.w[2u * g + 1u] = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(w[2]), vcreate_u64(w[3])));
   }
 }
 

@@ -297,6 +297,37 @@ jobs:
               --prompt-file tests/data/long_prompt.txt --positions 16
             rm -rf "$WORK_DIR/f32" "$WORK_DIR/$type.gguf"
           done
+      # One file with four layers in each format, because making a file is slow. These formats need an importance
+      # matrix; a small one will do, as both programs run the same weights.
+      - name: Verify IQ1, IQ2 and IQ3 weights against llama.cpp
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+          WORK_DIR="${RUNNER_TEMP:-/tmp}/litenpu-iq"
+          MODEL="$HOME/.cache/litenpu-real-gguf/Qwen3-0.6B-Q4_K_M.gguf"
+          mkdir -p "$WORK_DIR"
+          layer=0
+          for type in iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s; do
+            for _ in 1 2 3 4; do
+              echo "blk\\.$layer\\.(attn|ffn)_.*=$type"
+              layer=$((layer + 1))
+            done
+          done > "$WORK_DIR/types.txt"
+          export LD_LIBRARY_PATH="$LLAMA_DIR"
+          "$LLAMA_DIR/llama-imatrix" -m "$MODEL" -f tests/data/long_prompt.txt -o "$WORK_DIR/imatrix.gguf" \
+            -c 128 --no-ppl > "$WORK_DIR/log" 2>&1 || { cat "$WORK_DIR/log"; exit 1; }
+          "$LLAMA_DIR/llama-quantize" --allow-requantize --imatrix "$WORK_DIR/imatrix.gguf" \
+            --tensor-type-file "$WORK_DIR/types.txt" "$MODEL" "$WORK_DIR/mixed.gguf" Q4_K_M > "$WORK_DIR/log" 2>&1 \
+            || { cat "$WORK_DIR/log"; exit 1; }
+          unset LD_LIBRARY_PATH
+          for type in iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s; do
+            test "$(grep -c -- "-> $type\$" "$WORK_DIR/log")" -eq 28
+          done
+          python3 scripts/verify_int8_accuracy.py \
+            --litenpu-runner ./build/test_real_gguf --llama-dir "$LLAMA_DIR" \
+            --model "$WORK_DIR/mixed.gguf" --reference-f32-dir "$WORK_DIR/f32" \
+            --prompt-file tests/data/long_prompt.txt --positions 16
+          rm -rf "$WORK_DIR"
       - name: Verify chat formats against llama.cpp
         run: |
           set -euo pipefail

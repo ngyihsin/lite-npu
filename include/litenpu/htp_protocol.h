@@ -44,6 +44,13 @@ enum HtpDataType {
   HTP_TYPE_Q3_K = 13,
   HTP_TYPE_IQ4_NL = 14,
   HTP_TYPE_IQ4_XS = 15,
+  HTP_TYPE_IQ1_S = 16,
+  HTP_TYPE_IQ1_M = 17,
+  HTP_TYPE_IQ2_XXS = 18,
+  HTP_TYPE_IQ2_XS = 19,
+  HTP_TYPE_IQ2_S = 20,
+  HTP_TYPE_IQ3_XXS = 21,
+  HTP_TYPE_IQ3_S = 22,
 };
 
 enum HtpOpCode {

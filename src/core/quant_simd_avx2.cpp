@@ -380,7 +380,7 @@ float VecDotQ5_KAvx2(const BlockQ5_K* blocks, const float* x, size_t k) noexcept
   return total;
 }
 
-// Q2_K, Q3_K and IQ4_XS.
+// Q2_K, Q3_K, IQ4_XS and the formats of quant_iq.hpp.
 template <typename Block>
 float VecDotBlocks256Avx2(DataType dt, const void* row, const float* x, size_t k) noexcept {
   const auto* blocks = static_cast<const Block*>(row);
@@ -393,7 +393,7 @@ float VecDotBlocks256Avx2(DataType dt, const void* row, const float* x, size_t k
       const float* xi = x + b * kQuantKBlockSize + i * 16u;
       const __m128i w = (i % 2u == 0) ? _mm256_castsi256_si128(u.w[i / 2u]) : _mm256_extracti128_si256(u.w[i / 2u], 1);
       acc = _mm256_fmadd_ps(_mm256_set1_ps(u.scale[i]), DotS8x16(w, xi), acc);
-      if constexpr (sizeof(Block) == sizeof(BlockQ2_K)) {
+      if constexpr (std::is_same_v<Block, BlockQ2_K>) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(u.min[i]), _mm256_add_ps(_mm256_loadu_ps(xi), _mm256_loadu_ps(xi + 8)),
                               acc);
       }
@@ -504,6 +504,17 @@ float VecDotToF32Avx2(DataType weight_type,
       return VecDotBlocks256Avx2<BlockQ3_K>(weight_type, weight_row, act_row, k_elems);
     case DataType::IQ4_XS:
       return VecDotBlocks256Avx2<BlockIQ4_XS>(weight_type, weight_row, act_row, k_elems);
+    case DataType::IQ1_S:
+    case DataType::IQ1_M:
+    case DataType::IQ2_XXS:
+    case DataType::IQ2_XS:
+    case DataType::IQ2_S:
+    case DataType::IQ3_XXS:
+    case DataType::IQ3_S:
+      return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
+        using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
+        return VecDotBlocks256Avx2<Block>(weight_type, weight_row, act_row, k_elems);
+      });
     case DataType::IQ4_NL:
       return VecDotIq4NlAvx2(static_cast<const BlockIQ4_NL*>(weight_row), act_row, k_elems);
     case DataType::I32:
