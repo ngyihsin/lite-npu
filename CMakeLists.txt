@@ -113,7 +113,10 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/gguf.cpp
   src/llm/pre_tokenizer.cpp
   src/llm/tokenizer.cpp
+  src/llm/chat_prompt.cpp
   src/llm/chat_template.cpp
+  src/llm/jinja.cpp
+  src/llm/json.cpp
   src/llm/sampler.cpp
   src/llm/llama_engine.cpp
 )
@@ -389,6 +392,8 @@ if(LITENPU_BUILD_TESTS)
 
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp
     src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp)
+
+  litenpu_add_test(test_jinja tests/test_jinja.cpp src/llm/jinja.cpp src/llm/json.cpp src/llm/pre_tokenizer.cpp)
 
   add_executable(test_quantize tests/test_quantize.cpp)
   target_link_libraries(test_quantize PRIVATE litenpu_gguf_tools)

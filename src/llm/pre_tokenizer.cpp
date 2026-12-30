@@ -609,6 +609,7 @@ PreTokenizer::PreTokenizer(const PreTokenizerRules& rules) {
 }
 
 std::vector<std::string_view> PreTokenizer::Split(std::string_view text) const {
+  if (programs_ == nullptr) return {};
   std::vector<Char> chars;
   std::vector<size_t> offsets;  // of the characters in the text
   chars.reserve(text.size());

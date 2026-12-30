@@ -71,7 +71,9 @@ struct Turn {
 
 struct ChatOptions {
   std::string system;
-  std::string format;  // empty = the model's own
+  std::string format;           // a built-in format; empty = the model's own template
+  std::string template_source;  // a Jinja template to use instead
+  bool thinking = true;
   litenpu::GenerationExParams gen{};
   std::vector<std::string> stops;
 };
@@ -96,7 +98,10 @@ void PrintUsage(const char* argv0) {
       << "Chat:\n"
       << "  --chat                    Talk to the model; reads messages from standard input\n"
       << "  --system <text>           System message\n"
-      << "  --chat-template <name>    chatml, llama3, llama2 or zephyr (default: the model's own)\n";
+      << "  --chat-template <name>    A built-in format instead of the model's template: chatml, llama3,\n"
+      << "                            llama2 or zephyr\n"
+      << "  --chat-template-file <f>  A Jinja template to use instead of the model's own\n"
+      << "  --no-thinking             Ask a model that can reason to answer directly\n";
 }
 
 bool ParseUint(const char* s, uint64_t max, uint64_t& out) {
@@ -151,22 +156,46 @@ bool SavePromptCache(litenpu::IInferenceContext* ctx, const std::string& path) {
   return true;
 }
 
+// Lays out turns with the chosen built-in format or Jinja template, or else with the model's own template.
+xpcom::Result FormatTurns(litenpu::IModel* model,
+                          const ChatOptions& options,
+                          const std::vector<Turn>& turns,
+                          bool add_generation_prompt,
+                          std::vector<int32_t>& tokens,
+                          std::string& error) {
+  using namespace litenpu;
+  std::vector<ChatMessage> messages;
+  for (const Turn& t : turns) messages.push_back({t.role, t.text});
+  error.clear();
+  if (!options.format.empty()) {
+    const xpcom::Result hr = sdk::FormatChatToVector(model, messages, tokens, options.format, add_generation_prompt);
+    if (xpcom::Failed(hr)) error = "the model lacks the tokens of this format, or there is no such format";
+    return hr;
+  }
+  const std::string json = sdk::ChatMessagesToJson(messages);
+  ChatFormatParams params{};
+  params.messages_json = json;
+  params.template_source = options.template_source;
+  params.add_generation_prompt = add_generation_prompt ? 1u : 0u;
+  params.enable_thinking = options.thinking ? 1u : 0u;
+  return sdk::FormatChatExToVector(model, params, tokens, &error);
+}
+
 // Lays out the conversation. If it takes more than max_tokens, forgets the oldest turns until it takes at most
 // half of that, so that this is not needed again right away. Keeps the system message and the last message. If
 // even those do not fit, forgets nothing.
 xpcom::Result FormatToFit(litenpu::IModel* model,
-                          const std::string& format,
+                          const ChatOptions& options,
                           size_t max_tokens,
                           std::vector<Turn>& turns,
-                          std::vector<int32_t>& tokens) {
+                          std::vector<int32_t>& tokens,
+                          std::string& error) {
   using litenpu::ChatRole;
   std::vector<Turn> kept = turns;
   size_t limit = max_tokens;
   size_t dropped = 0;
   for (;;) {
-    std::vector<litenpu::ChatMessage> messages;
-    for (const Turn& t : kept) messages.push_back({t.role, t.text});
-    const xpcom::Result hr = litenpu::sdk::FormatChatToVector(model, messages, tokens, format);
+    const xpcom::Result hr = FormatTurns(model, options, kept, true, tokens, error);
     const size_t first = kept[0].role == ChatRole::System ? 1u : 0u;
     if (xpcom::Failed(hr) || tokens.size() <= limit || kept.size() < first + 3u) {
       if (xpcom::Succeeded(hr) && dropped > 0u && tokens.size() <= max_tokens) {
@@ -185,12 +214,13 @@ xpcom::Result FormatToFit(litenpu::IModel* model,
 // How many tokens at the start of a conversation must survive a context shift: the system message, or at
 // least the start token.
 uint32_t TokensToKeep(litenpu::IModel* model,
-                      const std::string& format,
+                      const ChatOptions& options,
                       const std::vector<Turn>& turns,
                       const std::vector<int32_t>& tokens) {
   std::vector<int32_t> head;
+  std::string error;  // some templates need a user message
   if (turns[0].role != litenpu::ChatRole::System ||
-      xpcom::Failed(litenpu::sdk::FormatChatToVector(model, {{turns[0].role, turns[0].text}}, head, format, false))) {
+      xpcom::Failed(FormatTurns(model, options, {turns[0]}, false, head, error))) {
     return 1;
   }
   size_t n = 0;
@@ -260,19 +290,18 @@ int RunChat(litenpu::IModel* model,
     KvCacheStats kv{};
     (void)cache->GetKvCacheStats(&kv);
     std::vector<int32_t> tokens;
-    xpcom::Result hr = FormatToFit(model, options.format, kv.max_seq_len, turns, tokens);
+    std::string error;
+    xpcom::Result hr = FormatToFit(model, options, kv.max_seq_len, turns, tokens, error);
     if (xpcom::Failed(hr)) {
-      std::cerr << (hr == xpcom::Result::ErrNotFound
-                        ? "This model has no supported chat template, or lacks the tokens of the chosen one. "
-                          "Try --chat-template.\n"
-                        : std::string("Cannot format the conversation: ") + xpcom::ResultToString(hr) + "\n");
+      std::cerr << "Cannot format the conversation: " << (error.empty() ? xpcom::ResultToString(hr) : error.c_str())
+                << ". Try --chat-template or --chat-template-file.\n";
       return 1;
     }
 
     std::string reply;
     GenerationExParams gen = options.gen;
     gen.context_shift = 1;
-    gen.context_keep = TokensToKeep(model, options.format, turns, tokens);
+    gen.context_keep = TokensToKeep(model, options, turns, tokens);
     hr = sdk::GenerateExWithCallback(
         ctx, tokens, gen,
         [](int32_t /*id*/, xpcom::StringView piece) { std::cout << piece.ToStd() << std::flush; }, reply, &stats);
@@ -527,6 +556,10 @@ int main(int argc, char** argv) {
       options.gen.context_shift = 1;
       continue;
     }
+    if (arg == "--no-thinking") {
+      options.thinking = false;
+      continue;
+    }
     if (arg == "--chat") {
       chat = true;
       continue;
@@ -581,6 +614,10 @@ int main(int argc, char** argv) {
       text(options.system);
     } else if (arg == "--chat-template") {
       text(options.format);
+    } else if (arg == "--chat-template-file") {
+      std::ifstream in(ok ? value : "", std::ios::binary);
+      options.template_source.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+      ok = ok && !options.template_source.empty();
     } else if (arg == "--temp") {
       f32(options.gen.temperature);
       has_temp = true;

@@ -414,8 +414,8 @@ void GgufTokenizer::EncodeBpeSegment(std::string_view segment, std::vector<int32
         size_t p = 0;
         while (p < nd.text.size()) {
           const size_t cl = Utf8CharLen(nd.text, p);
-          const int32_t token = FindTextToken(nd.text.substr(p, cl));
-          if (token >= 0) out.push_back(token);  // these vocabularies have no token for unknown text
+          const int32_t part = FindTextToken(nd.text.substr(p, cl));
+          if (part >= 0) out.push_back(part);  // these vocabularies have no token for unknown text
           p += cl;
         }
       }
@@ -536,18 +536,20 @@ void GgufTokenizer::EncodeSpmSegment(std::string_view segment,
 }
 
 void GgufTokenizer::EncodeGreedySegment(std::string_view segment,
-                                        bool parse_control,
+                                        const std::vector<std::pair<size_t, bool>>& parts,
                                         std::vector<int32_t>& out) const {
   size_t pos = 0;
   const uint32_t vocab_size = static_cast<uint32_t>(vocab_.size());
+  auto part = parts.begin();
   while (pos < segment.size()) {
+    while (part != parts.end() && part->first <= pos) ++part;
     size_t best_len = 0;
     int32_t best_id = 0;
     for (size_t id = 0; id < vocab_.size(); ++id) {
       const std::string& tok = vocab_[id];
       if (!tok.empty() && tok.size() > best_len && pos + tok.size() <= segment.size() &&
           segment.compare(pos, tok.size(), tok) == 0 &&
-          (parse_control || !IsControlToken(static_cast<int32_t>(id)))) {
+          ((part != parts.end() && part->second && pos + tok.size() <= part->first) || !IsControlToken(static_cast<int32_t>(id)))) {
         best_len = tok.size();
         best_id = static_cast<int32_t>(id);
       }
@@ -570,12 +572,18 @@ std::vector<int32_t> GgufTokenizer::Encode(std::string_view text, bool add_bos) 
   if (add_bos && bos_id_ >= 0 && static_cast<size_t>(bos_id_) < vocab_.size()) {
     tokens.push_back(bos_id_);
   }
-  EncodeText(text, true, tokens);
+  EncodeText(text, {{text.size(), true}}, tokens);
   return tokens;
 }
 
 void GgufTokenizer::EncodePlainText(std::string_view text, std::vector<int32_t>& out) const {
-  EncodeText(text, false, out);
+  EncodeText(text, {{text.size(), false}}, out);
+}
+
+void GgufTokenizer::EncodeMarkedText(std::string_view text,
+                                     const std::vector<std::pair<size_t, bool>>& parts,
+                                     std::vector<int32_t>& out) const {
+  EncodeText(text, parts, out);
 }
 
 int32_t GgufTokenizer::FindTextToken(const std::string& name) const {
@@ -598,7 +606,9 @@ int32_t GgufTokenizer::FindToken(std::string_view name) const {
   return it != token_to_id_.end() ? it->second : -1;
 }
 
-void GgufTokenizer::EncodeText(std::string_view text, bool parse_control, std::vector<int32_t>& tokens) const {
+void GgufTokenizer::EncodeText(std::string_view text,
+                               const std::vector<std::pair<size_t, bool>>& parts,
+                               std::vector<int32_t>& tokens) const {
   if (text.empty()) return;
 
   // SentencePiece text gets a leading space at the start and after every special token.
@@ -612,7 +622,7 @@ void GgufTokenizer::EncodeText(std::string_view text, bool parse_control, std::v
         EncodeSpmSegment(seg, add_space_prefix_, tokens);
         break;
       case TokenizerKind::GreedyFallback:
-        EncodeGreedySegment(seg, parse_control, tokens);
+        EncodeGreedySegment(seg, parts, tokens);  // seg is always the whole text
         break;
     }
   };
@@ -624,11 +634,14 @@ void GgufTokenizer::EncodeText(std::string_view text, bool parse_control, std::v
 
   size_t pos = 0;
   size_t plain_start = 0;
+  auto part = parts.begin();
   while (pos < text.size()) {
+    while (part != parts.end() && part->first <= pos) ++part;
     const SpecialToken* found = nullptr;
     for (const uint32_t i : special_by_first_byte_[static_cast<uint8_t>(text[pos])]) {
       const SpecialToken& t = special_tokens_[i];
-      if (text.compare(pos, t.text.size(), t.text) == 0 && (parse_control || !IsControlToken(t.id))) {
+      const bool may_be_control = part != parts.end() && part->second && pos + t.text.size() <= part->first;
+      if (text.compare(pos, t.text.size(), t.text) == 0 && (may_be_control || !IsControlToken(t.id))) {
         found = &t;
         break;
       }

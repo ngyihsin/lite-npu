@@ -471,6 +471,19 @@ struct ModelLoadExParams {
   uint32_t lock_memory = 0;  // 1 = keep the mapped weights in RAM; needs prefer_zero_copy_weights
 };
 
+// For IChatTemplateExExt::FormatChatEx. The JSON has the form of OpenAI's chat API.
+struct ChatFormatParams {
+  uint32_t struct_size = sizeof(ChatFormatParams);
+  uint32_t add_generation_prompt = 1;  // 1 = end with the start of the model's reply
+  uint32_t enable_thinking = 1;        // 0 = ask a model that can reason not to; not all templates support it
+  uint32_t reserved = 0;
+  int64_t local_time = 0;              // for templates that show the date: seconds since 1970; 0 = now
+  xpcom::StringView messages_json{};   // [{"role": "user", "content": "Hi"}, ...]
+  xpcom::StringView tools_json{};      // [{"type": "function", "function": {...}}, ...]; empty = none
+  xpcom::StringView variables_json{};  // an object with more variables for the template; empty = none
+  xpcom::StringView template_source{}; // a Jinja template to use instead of the model's own
+};
+
 // For IHostMemoryExt::WrapMemory.
 struct WrapMemoryParams {
   uint32_t struct_size = sizeof(WrapMemoryParams);
@@ -854,6 +867,8 @@ static_assert(std::is_trivially_copyable_v<ChatMessageSlice>);
 static_assert(std::is_trivially_copyable_v<StringViewSlice>);
 static_assert(std::is_standard_layout_v<GenerationExParams>);
 static_assert(std::is_trivially_copyable_v<GenerationExParams>);
+static_assert(std::is_standard_layout_v<ChatFormatParams>);
+static_assert(std::is_trivially_copyable_v<ChatFormatParams>);
 
 static_assert(std::is_standard_layout_v<QnnParam>);
 static_assert(std::is_trivially_copyable_v<QnnParam>);

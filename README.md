@@ -55,7 +55,7 @@ ctest --test-dir build --output-on-failure
 # Load a real GGUF v2/v3 Llama / Qwen2 / Qwen3 model file
 ./build/litenpu_cli --model /path/to/model.gguf --prompt "Hello Qualcomm Hexagon" --tokens 32
 
-# Chat with an instruct model (ChatML, Llama 2, Llama 3 or Zephyr format, read from the GGUF file)
+# Chat with an instruct model (with the Jinja chat template in the GGUF file)
 ./build/litenpu_cli --model /path/to/model-instruct.gguf --backend cpu --chat \
   --system "Answer briefly." --temp 0.7 --min-p 0.05 --ctx-len 4096
 
@@ -131,12 +131,16 @@ litenpu::ShutdownRuntime();
 
 ### Chat and sampling
 
-`sdk::FormatChatToVector` turns a conversation into token IDs, and `sdk::GenerateExWithCallback` generates the reply:
+`sdk::FormatChatExToVector` turns a conversation into token IDs with the model's own Jinja chat template, and `sdk::GenerateExWithCallback` generates the reply:
 
 ```cpp
 std::vector<litenpu::ChatMessage> messages = {{litenpu::ChatRole::User, "Hello!"}};
 std::vector<int32_t> tokens;
-litenpu::sdk::FormatChatToVector(model.Get(), messages, tokens);
+const std::string json = litenpu::sdk::ChatMessagesToJson(messages);  // the format of OpenAI's chat API
+litenpu::ChatFormatParams chat{};
+chat.messages_json = json;
+std::string error;  // says why it failed, for example because of an error in the template
+litenpu::sdk::FormatChatExToVector(model.Get(), chat, tokens, &error);
 
 litenpu::GenerationExParams params{};
 params.temperature = 0.7f;
@@ -148,8 +152,10 @@ litenpu::sdk::GenerateExWithCallback(
 ```
 
 - **Cache reuse:** send the whole conversation each turn. The part that is already in the KV cache is not evaluated again.
-- **Control tokens:** text such as `<|im_end|>` inside a message stays ordinary text, so it cannot pose as another role.
-- **Templates:** the model's Jinja template is not run. Its format is recognized, and unknown ones fail with `ErrNotFound`; pass a format name to choose one yourself. Tool calls are not supported.
+- **Control tokens:** text such as `<|im_end|>` inside a message stays ordinary text, so it cannot pose as another role. The same holds for tool results, tool definitions and variables. Only text that the template itself writes can become a control token.
+- **Tools and thinking:** `tools_json` takes tool definitions, and messages can contain `tool_calls`, tool results and `reasoning_content`, all as in OpenAI's API. `enable_thinking = 0` (`--no-thinking`) asks a model to answer without reasoning first, if its template supports that. Tool calls in the reply are not parsed yet.
+- **Other templates:** `template_source` (`--chat-template-file`) replaces the model's template, and `variables_json` passes more variables to it. The interpreter supports what chat templates use, but not `include`, `import` and `extends`. It limits steps, memory and nesting, so a template from an untrusted file cannot hang or crash the app.
+- **Built-in formats:** `sdk::FormatChatToVector` (`--chat-template chatml`, `llama3`, `llama2` or `zephyr`) does without a Jinja template.
 
 ### Smaller KV caches
 
@@ -185,7 +191,7 @@ After a shift, the remaining tokens still carry some influence of the dropped on
 
 If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 
