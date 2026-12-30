@@ -116,6 +116,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/qnn/qnn_engine.cpp
   src/llm/gguf.cpp
   src/llm/pre_tokenizer.cpp
+  src/llm/unicode.cpp
   src/llm/tokenizer.cpp
   src/llm/chat_prompt.cpp
   src/llm/chat_reply.cpp
@@ -396,10 +397,12 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp
-    src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp)
+    src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp
+    src/llm/unicode.cpp)
 
   litenpu_add_test(test_chat_reply tests/test_chat_reply.cpp src/llm/chat_reply.cpp src/llm/json.cpp)
-  litenpu_add_test(test_jinja tests/test_jinja.cpp src/llm/jinja.cpp src/llm/json.cpp src/llm/pre_tokenizer.cpp)
+  litenpu_add_test(test_jinja tests/test_jinja.cpp src/llm/jinja.cpp src/llm/json.cpp src/llm/pre_tokenizer.cpp
+    src/llm/unicode.cpp)
 
   add_executable(test_quantize tests/test_quantize.cpp)
   target_link_libraries(test_quantize PRIVATE litenpu_gguf_tools)

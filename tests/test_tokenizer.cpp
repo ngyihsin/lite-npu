@@ -26,6 +26,8 @@ constexpr int32_t kNormal = 1;
 constexpr int32_t kUnknown = 2;
 constexpr int32_t kControl = 3;
 constexpr int32_t kUserDefined = 4;
+constexpr int32_t kUnused = 5;
+constexpr int32_t kByte = 6;
 
 // Builds the metadata of a byte-level BPE vocabulary. Bytes 33 to 126 come first, each as its own token, then the space
 // (U+0120), the newline (U+010A) and the tab (U+0109).
@@ -357,6 +359,271 @@ TEST_CASE(EndOfReplyTokens) {
   EXPECT_FALSE(ends({"<|end|>", "<|flush|>", "<|calls|>"}, "<|end|>"));
   EXPECT_TRUE(ends({"</s>"}, "</s>"));
   EXPECT_FALSE(ends({"</s>", "<|tool_response>"}, "</s>"));
+}
+
+namespace {
+
+struct Piece {
+  std::string text;
+  float score = 0.0f;
+  int32_t type = kNormal;
+};
+
+// The metadata of a vocabulary that is no byte-level BPE.
+GgufFile MakeFile(const std::string& model, const std::vector<Piece>& pieces) {
+  std::vector<std::string> tokens;
+  std::vector<float> scores;
+  std::vector<int32_t> types;
+  for (const Piece& p : pieces) {
+    tokens.push_back(p.text);
+    scores.push_back(p.score);
+    types.push_back(p.type);
+  }
+  GgufFile file;
+  file.metadata["tokenizer.ggml.model"].value = model;
+  file.metadata["tokenizer.ggml.tokens"].value = tokens;
+  file.metadata["tokenizer.ggml.scores"].value = scores;
+  file.metadata["tokenizer.ggml.token_type"].value = types;
+  return file;
+}
+
+template <typename T>
+void Set(GgufFile& file, const std::string& key, T value) {
+  file.metadata["tokenizer.ggml." + key].value = std::move(value);
+}
+
+std::string Join(const std::vector<int32_t>& ids) {
+  std::string out;
+  for (const int32_t id : ids) out += (out.empty() ? "" : " ") + std::to_string(id);
+  return out;
+}
+
+const std::string kSpace = "\xE2\x96\x81";
+
+// The character map of a Unigram vocabulary: every node of the trie gets 256 entries of its own.
+std::vector<uint8_t> MakeCharMap(const std::vector<std::pair<std::string, std::string>>& rules) {
+  std::vector<uint32_t> entries(512);
+  std::string replacements;
+  const auto set_base = [&](size_t at, size_t base) { entries[at] |= static_cast<uint32_t>(base ^ at) << 10; };
+  set_base(0, 256);
+  for (const auto& [from, to] : rules) {
+    size_t base = 256;
+    for (size_t i = 0; i < from.size(); ++i) {
+      const size_t at = base ^ static_cast<uint8_t>(from[i]);
+      if (entries[at] == 0u) {
+        entries[at] = static_cast<uint8_t>(from[i]);
+        set_base(at, entries.size());
+        entries.resize(entries.size() + 256u);
+      }
+      base = entries[at] >> 10 ^ at;
+      if (i + 1u < from.size()) continue;
+      entries[at] |= 1u << 8;
+      entries[base] = 1u << 31 | static_cast<uint32_t>(replacements.size());
+      replacements += to + '\0';
+    }
+  }
+  std::vector<uint8_t> out;
+  const auto add = [&](uint32_t v) {
+    for (int shift = 0; shift < 32; shift += 8) out.push_back(static_cast<uint8_t>(v >> shift));
+  };
+  add(static_cast<uint32_t>(entries.size() * 4u));
+  for (const uint32_t e : entries) add(e);
+  out.insert(out.end(), replacements.begin(), replacements.end());
+  return out;
+}
+
+GgufFile WordPieceFile() {
+  std::vector<Piece> pieces;
+  for (const char* text : {"[PAD]", "hello", "world", "un", "a", "!", "+", "\xE4\xB8\xAD", "\xE1\x84\x80", "caf"}) {
+    pieces.push_back({text[0] == '[' ? text : kSpace + text, 0.0f, text[0] == '[' ? kControl : kNormal});
+  }
+  for (const char* text : {"believ", "able", "e", "s", "Hello", "\xC2\xB1"}) pieces.push_back({text});  // from 10 on
+  pieces.push_back({kSpace + "Hello"});                                                              // 16
+  pieces.push_back({kSpace + "caf\xC3\xA9"});                                                          // 17
+  for (const char* text : {"[UNK]", "[CLS]", "[SEP]"}) pieces.push_back({text, 0.0f, kControl});       // 18
+  GgufFile file = MakeFile("bert", pieces);
+  Set(file, "unknown_token_id", uint32_t{18});
+  Set(file, "bos_token_id", uint32_t{19});
+  Set(file, "seperator_token_id", uint32_t{20});
+  Set(file, "eos_token_id", uint32_t{0});  // not what ends a text
+  return file;
+}
+
+GgufFile UnigramFile() {
+  GgufFile file = MakeFile("t5", {{"<pad>", 0, kControl}, {"</s>", 0, kControl}, {"<unk>", 0, kUnknown},
+                                  {kSpace, -2}, {"a", -3}, {"b", -3}, {kSpace + "a", -4}, {"ab", -5.5f}, {kSpace + "ab", -9},
+                                  {"fi", -4}, {"<extra>", 0, kUserDefined}, {"\xC3\xA9", -6}, {"aba", -20, kUnused}, {"fib", 0, kUserDefined}});
+  Set(file, "add_space_prefix", true);
+  Set(file, "remove_extra_whitespaces", true);
+  Set(file, "precompiled_charsmap", MakeCharMap({{"\xEF\xAC\x81", "fi"}, {"A", "a"}, {"e\xCC\x81", "\xC3\xA9"}, {"\t", " "}}));
+  return file;
+}
+
+}  // namespace
+
+// The rules of the next five tests are those of llama.cpp. scripts/verify_tokenizers.py compares real vocabularies.
+TEST_CASE(WordPieceVocabularies) {
+  GgufTokenizer t;
+  ASSERT_TRUE(t.InitFromGguf(WordPieceFile()));
+  const auto encode = [&](const std::string& text) { return Join(t.Encode(text, false)); };
+  EXPECT_EQ(Join(t.Encode("hello", true)), "19 1");
+  EXPECT_EQ(t.EosId(), 20);
+  EXPECT_TRUE(t.AddBosByDefault() && t.AddEosByDefault());
+  EXPECT_EQ(encode("  Hello\tWORLD! "), "1 2 5");
+  EXPECT_EQ(encode("unbelievables"), "3 10 11 13");
+  EXPECT_EQ(encode("unhappy hello"), "18 1");  // one unknown piece makes the whole word unknown
+  EXPECT_EQ(encode("a+a"), "4 6 4");
+  EXPECT_EQ(encode("a\xC2\xB1"), "4 15");  // only ASCII symbols are words of their own
+  EXPECT_EQ(encode("a\xE4\xB8\xAD" "a"), "4 7 4");
+  EXPECT_EQ(encode("caf\xC3\xA9"), "9 12");
+  EXPECT_EQ(encode("cafe\xCC\x81"), "9 12");
+  EXPECT_EQ(encode("a\xE2\x80\x8D\x01\xFF" "s"), "4 13");  // joiners, control characters and invalid bytes are dropped
+  EXPECT_EQ(encode("\xEA\xB0\x80"), "8");
+  EXPECT_EQ(encode("[CLS]a[SEP]"), "19 4 20");
+  std::vector<int32_t> plain;
+  t.EncodePlainText("[CLS]", plain);
+  EXPECT_EQ(Join(plain), "18 18 18");
+  EXPECT_EQ(encode(""), "");
+  const std::vector<int32_t> ids = t.Encode("Hello world!", false);
+  EXPECT_EQ(t.Decode(ids.data(), ids.size()), " hello world!");
+
+  GgufFile cased = WordPieceFile();
+  Set(cased, "normalizer.lowercase", false);
+  ASSERT_TRUE(t.InitFromGguf(cased));
+  EXPECT_EQ(encode("Hello caf\xC3\xA9"), "16 17");
+  Set(cased, "normalizer.strip_accents", true);
+  ASSERT_TRUE(t.InitFromGguf(cased));
+  EXPECT_EQ(encode("Hello caf\xC3\xA9"), "16 9 12");
+}
+
+TEST_CASE(UnigramVocabularies) {
+  GgufTokenizer t;
+  ASSERT_TRUE(t.InitFromGguf(UnigramFile()));
+  const auto encode = [&](const std::string& text) { return Join(t.Encode(text, false)); };
+  EXPECT_TRUE(!t.AddBosByDefault() && t.AddEosByDefault() && t.EosId() == 1);
+  EXPECT_EQ(Join(t.Encode("a", true)), "6");         // there is no start token
+  EXPECT_EQ(encode("ab"), "6 5");                    // -7, better than -7.5 and -9
+  EXPECT_EQ(encode("bab"), "3 5 7");
+  EXPECT_EQ(encode("  a   b \t"), "6 3 5");          // spaces are merged
+  EXPECT_EQ(encode("A\xEF\xAC\x81" "e\xCC\x81"), "6 9 11");  // the character map
+  EXPECT_EQ(encode("\xEF\xAC\x81" "b"), "3 13");      // a user-defined token, once the map is applied
+  EXPECT_EQ(encode("axyzb"), "6 2 5");               // unknown characters in a row are one token
+  EXPECT_EQ(encode("a<extra>b"), "6 10 3 5");
+  EXPECT_EQ(encode("a</s>a"), "6 1 6");
+  EXPECT_EQ(encode("a\xFF"), "6 2");
+  EXPECT_EQ(encode(" "), "");
+  std::vector<int32_t> plain;
+  t.EncodePlainText("</s>", plain);
+  EXPECT_EQ(Join(plain), "3 2");
+  const std::vector<int32_t> ids = t.Encode("a ab", false);
+  EXPECT_EQ(t.Decode(ids.data(), ids.size()), "a ab");
+
+  GgufFile file = UnigramFile();
+  Set(file, "remove_extra_whitespaces", false);
+  ASSERT_TRUE(t.InitFromGguf(file));
+  EXPECT_EQ(encode("a  b"), "6 3 3 5");
+
+  // With a token for every byte, unknown characters become bytes.
+  std::vector<Piece> pieces = {{"<pad>", 0, kControl}, {"</s>", 0, kControl}, {"<unk>", 0, kUnknown}, {"a", -1}};
+  const char* hex = "0123456789ABCDEF";
+  for (size_t i = 0; i < 256; ++i) pieces.push_back({std::string("<0x") + hex[i / 16] + hex[i % 16] + ">", 0, kByte});
+  ASSERT_TRUE(t.InitFromGguf(MakeFile("t5", pieces)));
+  EXPECT_EQ(encode("a\xC3\xA9z"), Join({3, 4 + 0xC3, 4 + 0xA9, 4 + 'z'}));
+  EXPECT_EQ(t.TokenToPiece(4 + 'z'), "z");
+}
+
+TEST_CASE(RwkvVocabularies) {
+  std::vector<Piece> pieces = {{"<s>", 0, kControl}, {"\\x00"}, {"\\n"}, {"\\n\\n"}, {"a"}, {"ab"}, {"abcd"}, {"\\\\"},
+                               {"\\xe4\\xb8"}, {"\\xad"}, {"\\'"}, {"b"}, {"c"}, {"\\t", 0, kUnused}};
+  GgufFile file = MakeFile("rwkv", pieces);
+  Set(file, "bos_token_id", uint32_t{0});
+  GgufTokenizer t;
+  ASSERT_TRUE(t.InitFromGguf(file));
+  EXPECT_FALSE(t.AddBosByDefault() || t.AddEosByDefault());
+  const std::string text = std::string("abcabcd\n\n\n\\'\xE4\xB8\xAD", 15) + '\0';
+  const std::vector<int32_t> ids = t.Encode(text, false);
+  EXPECT_EQ(Join(ids), "5 12 6 3 2 7 10 8 9 1");
+  EXPECT_EQ(t.Decode(ids.data(), ids.size()), text);
+  EXPECT_EQ(t.TokenToPiece(13), "\t");
+  EXPECT_EQ(Join(t.Encode("a<s>b", false)), "4 0 11");
+  std::vector<int32_t> plain;
+  t.EncodePlainText("a<s>b", plain);
+  EXPECT_EQ(Join(plain), "4 11");  // this vocabulary has no other tokens for "<s>"
+}
+
+TEST_CASE(CharacterBpeVocabularies) {
+  std::vector<Piece> pieces = {{"<pad>", 0, kControl}, {"<bos>", 0, kControl}, {kSpace}, {"a"}, {"b"}, {kSpace + "a"},
+                               {kSpace + "ab"}, {"\n"}, {"\n\n"}, {"\n\n\n"}, {"<0xFF>", 0, kByte}, {"<0xC3>", 0, kByte},
+                               {"<0xA9>", 0, kByte}};
+  GgufFile file = MakeFile("gemma4", pieces);
+  Set(file, "bos_token_id", uint32_t{1});
+  Set(file, "add_bos_token", false);  // some files say so by mistake
+  GgufTokenizer t;
+  EXPECT_FALSE(t.InitFromGguf(file));  // no merges
+  Set(file, "merges", std::vector<std::string>{kSpace + " a", kSpace + "a b", "\n \n"});
+  ASSERT_TRUE(t.InitFromGguf(file));
+  const auto encode = [&](const std::string& text) { return Join(t.Encode(text, false)); };
+  EXPECT_TRUE(t.AddBosByDefault());
+  EXPECT_EQ(Join(t.Encode("ab ab", true)), "1 3 4 6");
+  EXPECT_EQ(encode(" a\n\n\n a\n\n\n\nb"), "5 9 5 8 8 4");  // a run of newlines is one token, or else merged
+  EXPECT_EQ(encode("\xC3\xA9\xFF"), "11 12 10");
+  const std::vector<int32_t> ids = t.Encode(" ab\xC3\xA9\n", false);
+  EXPECT_EQ(t.Decode(ids.data(), ids.size()), " ab\xC3\xA9\n");
+  Set(file, "metaspace.prepend_scheme", std::string("first"));
+  ASSERT_TRUE(t.InitFromGguf(file));
+  EXPECT_EQ(encode("a<bos>a"), "5 1 3");
+  EXPECT_EQ(encode(" a"), "5");
+  EXPECT_EQ(Join(t.Encode("a", true)), "1 5");
+}
+
+TEST_CASE(BadVocabulariesAreRejected) {
+  GgufTokenizer t;
+  const auto loads = [&](const std::string& key, auto value) {
+    GgufFile file = UnigramFile();
+    Set(file, key, std::move(value));
+    return t.InitFromGguf(file);
+  };
+  using Bytes = std::vector<uint8_t>;
+  EXPECT_TRUE(loads("precompiled_charsmap", Bytes{4, 0, 0, 0, 0, 0, 0, 0, 0}));
+  EXPECT_FALSE(loads("precompiled_charsmap", Bytes{}));
+  EXPECT_FALSE(loads("precompiled_charsmap", Bytes{4, 0, 0, 0, 0, 0, 0, 0}));
+  EXPECT_FALSE(loads("precompiled_charsmap", Bytes{3, 0, 0, 0, 0, 0, 0, 0, 0}));
+  EXPECT_FALSE(loads("precompiled_charsmap", Bytes{255, 255, 255, 255, 0, 0, 0, 0, 0}));
+  EXPECT_FALSE(loads("precompiled_charsmap", Bytes{4, 0, 0, 0, 0, 0, 0, 0, 'x'}));
+  Bytes huge = {4, 0, 0, 0, 0, 0, 0, 0};
+  huge.resize(5000, 'x');
+  huge.push_back(0);
+  EXPECT_FALSE(loads("precompiled_charsmap", huge));
+  EXPECT_FALSE(loads("scores", std::vector<float>{1.0f}));
+  EXPECT_FALSE(loads("normalizer.nfc", true));
+  EXPECT_FALSE(loads("tokens", std::vector<std::string>{std::string(5000, 'x')}));
+
+  // Whatever the map holds, reading it stays inside.
+  std::vector<uint8_t> map = MakeCharMap({{"ab", "x"}, {"b", "yy"}, {"\xC3\xA9", "e"}});
+  uint32_t state = 1;
+  const auto random = [&] { return state = state * 1664525u + 1013904223u, state >> 8; };
+  const size_t entries = map.size() - 9u;
+  for (int i = 0; i < 300; ++i) {
+    Bytes broken = map;
+    for (int j = 0; j < 200; ++j) broken[4u + random() % entries] = static_cast<uint8_t>(random());
+    if (loads("precompiled_charsmap", broken)) t.Encode("ab b\xC3\xA9 abab \xC3\xC3 aab", false);
+  }
+}
+
+TEST_CASE(OtherVocabulariesTakeLinearTime) {
+  GgufFile rwkv = MakeFile("rwkv", {{"a"}, {"aa"}, {"b"}});
+  for (const GgufFile& file : {WordPieceFile(), UnigramFile(), rwkv}) {
+    GgufTokenizer t;
+    ASSERT_TRUE(t.InitFromGguf(file));
+    for (const std::string part : {"a", "ab ", " ", "\xC3\xA9", "\xEF\xAC\x81", "un", "\xFF"}) {
+      std::string text;
+      while (text.size() < 1000000u) text += part;
+      const auto start = std::chrono::steady_clock::now();
+      t.Encode(text, false);
+      const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+      EXPECT_TRUE(seconds.count() < 20.0);
+    }
+  }
 }
 
 TEST_CASE(CleanSpacesOnlyWhenTheFileAsks) {

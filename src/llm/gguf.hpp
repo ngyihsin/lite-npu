@@ -59,7 +59,8 @@ struct GgufMetadataValue {
                                double,
                                std::vector<std::string>,
                                std::vector<int32_t>,
-                               std::vector<float>>;
+                               std::vector<float>,
+                               std::vector<uint8_t>>;
   Variant value;
 
   uint32_t AsU32(uint32_t def = 0) const noexcept;
@@ -70,6 +71,7 @@ struct GgufMetadataValue {
   const std::vector<std::string>* AsStringArray() const noexcept;
   const std::vector<int32_t>* AsI32Array() const noexcept;
   const std::vector<float>* AsF32Array() const noexcept;
+  const std::vector<uint8_t>* AsByteArray() const noexcept;  // of uint8 or int8
 };
 
 // A metadata entry as it is stored: key, type and value.

@@ -299,6 +299,9 @@ TEST_CASE(HarmonyMessages) {
   s = kHarmony;
   s.prompt = "<|start|>assistant<|channel|>analysis<|message|>";
   EXPECT_EQ(Parse(s, "Hm.<|end|>" + start + final), "R(Hm.) C(Hi)");
+  s.reasoning = ReasoningFormat::None;
+  EXPECT_EQ(Parse(s, "Hm.<|end|>" + start + final), "R() C(Hm.\n\nHi)");
+  s.reasoning = ReasoningFormat::Harmony;
   s.prompt = "<|start|>assistant<|channel|>final<|message|>";
   EXPECT_EQ(Parse(s, "Hi"), "R() C(Hi)");
   // The same text instead of the tokens is no header.

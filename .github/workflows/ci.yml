@@ -220,24 +220,46 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-vocabularies
-          key: vocabularies-v1-b13800
-      - name: Compare the tokens of 13 vocabularies with llama.cpp
+          key: vocabularies-v2-b13800
+      - name: Compare the tokens of 18 vocabularies with llama.cpp
         run: |
           set -euo pipefail
           VOCAB_DIR="$HOME/.cache/litenpu-vocabularies"
           LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
           mkdir -p "$VOCAB_DIR"
           cd "$VOCAB_DIR"
-          for name in command-r deepseek-coder deepseek-llm falcon gpt-2 llama-bpe \
-            llama-spm mpt phi-3 qwen2 qwen35 refact starcoder; do
+          for name in bert-bge command-r deepseek-coder deepseek-llm falcon gemma-4 gpt-2 llama-bpe \
+            llama-spm mpt nomic-bert-moe phi-3 qwen2 qwen35 refact starcoder; do
             for file in "ggml-vocab-$name.gguf" "ggml-vocab-$name.gguf.inp" "ggml-vocab-$name.gguf.out"; do
               [ -s "$file" ] && continue
+              # This one comes without texts.
+              case "$file" in ggml-vocab-nomic-bert-moe.gguf.*) continue ;; esac
               curl -fsSL --retry 3 --retry-delay 5 -o "$file.part" \
                 "https://raw.githubusercontent.com/ggml-org/llama.cpp/b13800/models/$file"
               mv "$file.part" "$file"
             done
           done
+          # There are none for T5 and RWKV, so take the start of a model, which holds its vocabulary.
+          fetch_vocabulary() {
+            [ -s "ggml-vocab-$1.gguf" ] && return
+            curl -fsSL --retry 3 --retry-delay 5 -r 0-3999999 -o "$1.part" "https://huggingface.co/$2"
+            python3 "$GITHUB_WORKSPACE/scripts/extract_vocabulary.py" "$1.part" "ggml-vocab-$1.gguf"
+            rm "$1.part"
+          }
+          fetch_vocabulary t5 \
+            Felladrin/gguf-flan-t5-small/resolve/d71c51f67519edd3154527c2d8f20288bdde9705/flan-t5-small.Q2_K.gguf
+          fetch_vocabulary rwkv \
+            latestissue/rwkv-6-world-1b6-gguf/resolve/8c4f07afdbc5ba2deadd4fe8c7f1dc2031e4660d/rwkv-6-world-1.6b-Q2_K.gguf
           sha256sum --quiet -c - <<'EOF'
+          fbcbe22278fb302694d5f4a41bfe48c5f90e8e3554eab1c0435387dff654a854  ggml-vocab-bert-bge.gguf
+          58b1ba0b57f3b4d7c468ba4ffd91ad85190346a3d7ad7e71d1cabaae8a14bb65  ggml-vocab-gemma-4.gguf
+          90a6746926454784a98389ad36a36d89bc9cfc81db9cb0f33c941bcc959fe5f9  ggml-vocab-nomic-bert-moe.gguf
+          1bb43ec68b1c37e5cd27942b7c681bbd1b1377b4d2e6ffed75960e32303ba8b8  ggml-vocab-rwkv.gguf
+          e56d6aa2bc488171623d3b567dc7e9e1d03fa9226eb12cfbc71e76ddaad9a043  ggml-vocab-t5.gguf
+          be0a11f7071f0c67d3053a2d377d8f35f0dbcb77ff11a60300fb57d36b477cf0  ggml-vocab-bert-bge.gguf.inp
+          0528aa007b06965f980181d252b5dff7bb170a77af6157bd48bba56885374448  ggml-vocab-gemma-4.gguf.inp
+          8f95b1d4e5680634af06ac5a1b19f15ddeb743d3a6240056625e4345a4b06917  ggml-vocab-bert-bge.gguf.out
+          ba8c596bcd05e97e62566fa994b42eeaeffd6a4e4b4a4abe7b5b689aa6b43bf3  ggml-vocab-gemma-4.gguf.out
           a2f8cfea952ef7c391a6d92a1c309d0bd32e36384d9b9230569a7425732f27d9  ggml-vocab-command-r.gguf
           91cb1379f2e33af1c4866b194622b7a0e12e8f0c9dba7ba2f10d55978730bec1  ggml-vocab-deepseek-coder.gguf
           867f77537b54565f0d81d508c04edc41aa1d4ffc1a92745f225b4c1b02755f76  ggml-vocab-deepseek-llm.gguf
