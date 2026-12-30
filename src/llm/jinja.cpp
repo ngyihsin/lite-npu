@@ -1,5 +1,9 @@
 #include "llm/jinja.hpp"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -72,6 +76,7 @@ namespace {
 constexpr size_t kMaxSource = 4u << 20;
 constexpr int kMaxHeight = 200;            // of the syntax tree
 constexpr int kMaxDepth = 400;             // of nested evaluations, macro calls included
+constexpr size_t kMaxStack = size_t{256} << 10;
 constexpr uint64_t kMaxSteps = 50000000u;
 constexpr size_t kMaxMemory = size_t{256} << 20;
 constexpr size_t kMaxText = size_t{64} << 20;
@@ -241,9 +246,54 @@ struct Node {
   std::vector<std::unique_ptr<Node>> other;   // likewise, for else
   std::vector<std::string> names;             // comparison operators, or macro parameters
   bool flag = false;  // Test: negated. If: has an else. Macro: uses varargs. Args: a starred argument
+
+  Node() = default;
+  Node(const Node&) = delete;
+  Node& operator=(const Node&) = delete;
+  // Without recursion, to need little stack for a high tree.
+  ~Node() {
+    std::vector<std::unique_ptr<Node>> rest;
+    const auto take = [&rest](Node& n) {
+      for (auto* list : {&n.kids, &n.args, &n.body, &n.other}) {
+        for (auto& child : *list) {
+          if (child != nullptr && child->height > 1) rest.push_back(std::move(child));
+        }
+      }
+    };
+    try {
+      take(*this);
+      while (!rest.empty()) {
+        const std::unique_ptr<Node> n = std::move(rest.back());
+        rest.pop_back();
+        take(*n);
+      }
+    } catch (const std::bad_alloc&) {
+      // What is left is destroyed with recursion.
+    }
+  }
 };
 
 namespace {
+
+// Limits the use of the stack, which a level of nesting needs much more of in some builds than in others. Threads have
+// 1 MB of it on Windows, and 512 KB on macOS.
+class StackLimit {
+ public:
+  void Check() const {
+    const uintptr_t now = Address();
+    if ((now > start_ ? now - start_ : start_ - now) > kMaxStack) throw Error("nested too deeply");
+  }
+
+ private:
+  static uintptr_t Address() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
+#else
+    return reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+#endif
+  }
+  uintptr_t start_ = Address();
+};
 
 using NodePtr = std::unique_ptr<Node>;
 
@@ -561,6 +611,7 @@ class Parser {
   // Limits how deeply the functions below call each other.
   struct Guard {
     explicit Guard(Parser& p) : parser(p) {
+      parser.stack_.Check();
       if (++parser.depth_ > kMaxHeight / 2) parser.Fail("nested too deeply");
     }
     ~Guard() { --parser.depth_; }
@@ -1180,6 +1231,7 @@ class Parser {
   std::vector<Token> tokens_;
   size_t at_ = 0;
   int depth_ = 0;
+  StackLimit stack_;
   int loops_ = 0;
 };
 
@@ -1362,7 +1414,7 @@ std::string FormatTime(int64_t seconds, std::string_view format) {
       case 'T': out += FormatTime(seconds, "%H:%M:%S"); break;
       case 'u': out += std::to_string(t.weekday == 0 ? 7 : t.weekday); break;
       case 'w': out += std::to_string(t.weekday); break;
-      case 'y': number(t.year % 100, 2); break;
+      case 'y': number((t.year % 100 + 100) % 100, 2); break;
       case 'Y': out += std::to_string(t.year); break;
       case '%': out += '%'; break;
       default: throw Error(std::string("unsupported time format %") + format[i]);
@@ -1462,6 +1514,7 @@ class Interpreter {
   struct Depth {
     explicit Depth(Interpreter& i) : depth(i.depth_) {
       if (depth >= kMaxDepth) throw Error("nested too deeply");
+      i.stack_.Check();
       ++depth;
     }
     ~Depth() { --depth; }
@@ -3598,6 +3651,7 @@ class Interpreter {
   uint64_t steps_ = 0;
   size_t memory_ = 0;  // before the containers and scopes: their strings give memory back when destroyed
   int depth_ = 0;
+  StackLimit stack_;
   int loop_depth_ = 0;
   Text* out_ = nullptr;
   std::vector<std::unique_ptr<List>> lists_;

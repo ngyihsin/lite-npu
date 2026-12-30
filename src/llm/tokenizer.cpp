@@ -542,14 +542,14 @@ void GgufTokenizer::EncodeGreedySegment(std::string_view segment,
   const uint32_t vocab_size = static_cast<uint32_t>(vocab_.size());
   auto part = parts.begin();
   while (pos < segment.size()) {
-    while (part->first <= pos) ++part;
+    while (part != parts.end() && part->first <= pos) ++part;
     size_t best_len = 0;
     int32_t best_id = 0;
     for (size_t id = 0; id < vocab_.size(); ++id) {
       const std::string& tok = vocab_[id];
       if (!tok.empty() && tok.size() > best_len && pos + tok.size() <= segment.size() &&
           segment.compare(pos, tok.size(), tok) == 0 &&
-          ((part->second && pos + tok.size() <= part->first) || !IsControlToken(static_cast<int32_t>(id)))) {
+          ((part != parts.end() && part->second && pos + tok.size() <= part->first) || !IsControlToken(static_cast<int32_t>(id)))) {
         best_len = tok.size();
         best_id = static_cast<int32_t>(id);
       }
@@ -636,11 +636,12 @@ void GgufTokenizer::EncodeText(std::string_view text,
   size_t plain_start = 0;
   auto part = parts.begin();
   while (pos < text.size()) {
-    while (part->first <= pos) ++part;
+    while (part != parts.end() && part->first <= pos) ++part;
     const SpecialToken* found = nullptr;
     for (const uint32_t i : special_by_first_byte_[static_cast<uint8_t>(text[pos])]) {
       const SpecialToken& t = special_tokens_[i];
-      if (text.compare(pos, t.text.size(), t.text) == 0 && ((part->second && pos + t.text.size() <= part->first) || !IsControlToken(t.id))) {
+      const bool may_be_control = part != parts.end() && part->second && pos + t.text.size() <= part->first;
+      if (text.compare(pos, t.text.size(), t.text) == 0 && (may_be_control || !IsControlToken(t.id))) {
         found = &t;
         break;
       }

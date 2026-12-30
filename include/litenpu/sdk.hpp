@@ -301,7 +301,8 @@ inline xpcom::Result FormatChatExToVector(IModel* model,
   xpcom::ComPtr<xpcom::IBuffer> tokens;
   xpcom::ComPtr<xpcom::IBuffer> text;
   xpcom::ComPtr<xpcom::IBuffer> error;
-  hr = chat->FormatChatEx(&params, tokens.Put(), text.Put(), error.Put());
+  hr = chat->FormatChatEx(&params, tokens.Put(), out_text != nullptr ? text.Put() : nullptr,
+                          out_error != nullptr ? error.Put() : nullptr);
   if (out_error != nullptr) *out_error = error ? error->ToString() : std::string();
   if (xpcom::Failed(hr)) return hr;
   if (out_text != nullptr) *out_text = text->ToString();
