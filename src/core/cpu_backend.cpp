@@ -189,7 +189,7 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 };
 
 class CpuComputeGraph final
-    : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt> {
+    : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt> {
  public:
   CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
       : device_(std::move(device)), pool_(pool) {}
@@ -356,6 +356,32 @@ class CpuComputeGraph final
     return xpcom::Result::Ok;
   }
 
+  XPCOM_METHOD_IMPL(xpcom::Result) RoPEWithPositions(ITensor* x,
+                                                     ITensor* positions,
+                                                     ITensor* freq_factors,
+                                                     RoPEParams params,
+                                                     ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(positions);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_ROPE_POS;
+    desc.params[1] = PackFloatParam(params.freq_base);
+    desc.params[2] = PackFloatParam(params.freq_scale);
+    desc.params[3] = static_cast<int32_t>(params.Dims());
+    desc.params[4] = params.IsNeox() ? 1 : 0;
+    if (freq_factors != nullptr) {
+      RecordOpWithDesc(desc, {x, positions, freq_factors}, {*out_tensor});
+    } else {
+      RecordOpWithDesc(desc, {x, positions}, {*out_tensor});
+    }
+    return xpcom::Result::Ok;
+  }
+
   XPCOM_METHOD_IMPL(xpcom::Result) Softmax(ITensor* x, ITensor** out_tensor) override {
     XPCOM_ENSURE_ARG_POINTER(x);
     XPCOM_ENSURE_ARG_POINTER(out_tensor);
@@ -405,6 +431,26 @@ class CpuComputeGraph final
     desc.params[3] = static_cast<int32_t>(p.causal);
     desc.params[4] = static_cast<int32_t>(std::min<uint32_t>(p.window, INT32_MAX));
     RecordOpWithDesc(desc, {q, k_cache, v_cache}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FlashAttentionRuns(ITensor* q,
+                                                      ITensor* k_cache,
+                                                      ITensor* v_cache,
+                                                      ITensor* runs,
+                                                      ITensor* rows,
+                                                      float scale,
+                                                      ITensor** out_tensor) override {
+    for (ITensor* t : {q, k_cache, v_cache, runs, rows}) XPCOM_ENSURE_ARG_POINTER(t);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc qd{};
+    XPCOM_TRY(q->GetDesc(&qd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, qd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_FLASH_ATTN_RUNS;
+    desc.params[0] = PackFloatParam(scale);
+    RecordOpWithDesc(desc, {q, k_cache, v_cache, runs, rows}, {*out_tensor});
     return xpcom::Result::Ok;
   }
 

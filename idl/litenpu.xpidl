@@ -35,6 +35,8 @@ interface IKvCacheExt;
 interface IAttentionExt;
 interface IHostMemoryExt;
 interface IModelLoaderExt;
+interface IBatchEvalExt;
+interface IBatchGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -284,6 +286,9 @@ interface IModelContextExt : ISupports {
 };
 
 /// Extension interface queried via QueryInterface on IInferenceContext, to control the KV cache.
+///
+/// With several sequences (see IBatchEvalExt), these methods and those of IInferenceContext are about sequence 0.
+/// The others stay as they are, except that ResetKvCache clears all of them.
 [uuid("8f10a100-1111-4000-8000-000000000014")]
 interface IKvCacheExt : ISupports {
   /// Drops everything from position new_pos on. The logits stay those of the last evaluated token, so
@@ -292,13 +297,15 @@ interface IKvCacheExt : ISupports {
 
   /// Drops discard_n tokens after the first keep_n, and moves the later ones down to close the gap. Later
   /// tokens keep what they learned from the dropped ones, so this is not the same as evaluating the
-  /// shorter text. With a Q8_0 or Q4_0 key cache, each shift adds a little rounding error.
+  /// shorter text. With a Q8_0 or Q4_0 key cache, each shift adds a little rounding error. Tokens that are
+  /// shared with another sequence are copied, which fails with ErrOutOfRange if the cache has no room.
   Result ShiftKvCache(in uint32 keep_n, in uint32 discard_n);
 
   /// Fills in up to stats->struct_size bytes.
   Result GetKvCacheStats(in KvCacheStats* stats) const;
 
-  /// Saves the cached tokens with their keys, values and last logits.
+  /// Saves the cached tokens with their keys, values and last logits. Fails with ErrNotImplemented if
+  /// IBatchEvalExt::SeqRemove left a gap in the text.
   Result SaveState(out IBuffer* out_state) const;
 
   /// Restores a saved state. The model and the cache types must be the same; the context length may differ.
@@ -397,4 +404,56 @@ interface ISamplerFactoryExt : ISupports {
 
   /// Fails with ErrInvalidArg for bad parameters. out_error then gets the reason; it may be null.
   Result CreateSampler(in SamplerParams* params, out ISampler* out_sampler, out IBuffer* out_error) const;
+};
+
+/// Extension interface queried via QueryInterface on IInferenceContext. Evaluates several texts at once.
+///
+/// A sequence is a text of its own. All sequences of a context share the max_seq_len cells of its KV cache, and
+/// ContextExParams::max_sequences says how many there can be. Each token gets exactly the same logits as in a context
+/// of its own.
+///
+/// Ranges of positions are half open: p0 belongs to the range and p1 does not. p0 < 0 means from the start, and
+/// p1 < 0 to the end. A sequence that does not exist is ErrInvalidArg.
+[uuid("8f10a100-1111-4000-8000-000000000021")]
+interface IBatchEvalExt : ISupports {
+  /// Evaluates tokens of any sequences, in chunks of ContextExParams::max_ubatch_tokens. Fields beyond
+  /// batch->struct_size take their defaults. Fails with ErrInvalidArg if the batch is wrong, and with ErrOutOfRange if
+  /// the cache does not have enough free cells. No sequence changes if it fails.
+  Result EvalBatch(in BatchDesc* batch);
+
+  /// The logits of a token of the last EvalBatch that succeeded, by its place in that batch. Fails with ErrOutOfRange
+  /// if there is no such token, with ErrNotFound if the batch did not ask for its logits, and with ErrInvalidArg if
+  /// out_logits is too small.
+  Result GetBatchLogits(in uint32 batch_index, in MutableFloatSlice out_logits) const;
+
+  /// Drops a range. Later tokens keep their positions, so that there may be a gap; SeqShift can close it.
+  Result SeqRemove(in int32 seq, in int32 p0, in int32 p1);
+
+  /// Makes dst contain a range of src, instead of what it had in that range. Both then share the cells, so this needs
+  /// no memory.
+  Result SeqCopy(in int32 src, in int32 dst, in int32 p0, in int32 p1);
+
+  /// Clears all sequences except one.
+  Result SeqKeep(in int32 seq);
+
+  /// Adds delta to the positions in a range. Other sequences do not change: the cells that they share are copied. Fails
+  /// with ErrInvalidArg if a position would become negative or pass another token, and with ErrOutOfRange if there are
+  /// not enough free cells for the copies. Nothing changes then. If the device fails half way, the range is dropped.
+  Result SeqShift(in int32 seq, in int32 p0, in int32 p1, in int32 delta);
+
+  /// The position of the next token. That is the number of tokens if there are no gaps.
+  Result GetSeqLength(in int32 seq, out uint32 out_length) const;
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph, for tokens of several texts.
+[uuid("8f10a100-1111-4000-8000-000000000022")]
+interface IBatchGraphExt : ISupports {
+  /// RoPE with a position for each token: an I32 tensor [n_tokens]. params.start_pos is not used, and freq_factors may
+  /// be null.
+  Result RoPEWithPositions(in ITensor* x, in ITensor* positions, in ITensor* freq_factors, in RoPEParams params, out ITensor* out_tensor);
+
+  /// Attention over any rows of the caches. runs is an I32 tensor [2, n_runs] with the first row and the length of each
+  /// run. rows is an I32 tensor [3, n_tokens]: for each token its first run, how many rows to skip from there, and how
+  /// many to read after them. scale 0 = 1/sqrt(head_dim).
+  Result FlashAttentionRuns(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in ITensor* runs, in ITensor* rows, in float scale, out ITensor* out_tensor);
 };

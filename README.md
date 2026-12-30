@@ -293,11 +293,44 @@ In the C++ API, `sdk::LoadModelFromFileEx` takes these options.
 
 After a shift, the remaining tokens still carry some influence of the dropped ones, so the output can differ from that of the shorter text.
 
+### Several texts at once
+A context can hold several sequences, which are texts of their own, and evaluate tokens of all of them in one batch.
+`IBatchEvalExt`, queried from an `IInferenceContext`, does this:
+
+```cpp
+ContextExParams params{};
+params.max_seq_len = 4096;   // cells of the KV cache, shared by all sequences
+params.max_sequences = 4;
+auto ctx = sdk::CreateContextEx(model.Get(), params);
+auto eval = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+
+sdk::Batch batch;
+for (int32_t token : prompt) batch.Add(token, /*seq=*/0);
+uint32_t last = batch.Add(question, /*seq=*/0, /*logits=*/true);
+BatchDesc desc = batch.Get();
+eval->EvalBatch(&desc);
+eval->GetBatchLogits(last, MutableFloatSlice(logits.data(), logits.size()));
+eval->SeqCopy(0, 1, -1, -1);  // sequence 1 goes on from the same text, without copying the cache
+```
+
+- **Results:** a token gets exactly the same logits as in a context of its own.
+- **Ranges:** `SeqRemove`, `SeqCopy` and `SeqShift` take positions `[p0, p1)`. A negative `p0` means from the start, and a
+  negative `p1` to the end.
+- **Shared text:** sequences that were copied share their cells. `SeqShift` copies those that it has to change, and fails
+  without changing anything if there is no room.
+- **Errors:** a batch that fails changes no sequence. `GetBatchLogits` returns `ErrNotFound` for a token whose logits the
+  batch did not ask for.
+- **Other methods:** `EvalTokens`, generation and `IKvCacheExt`, including saving and loading, work on sequence 0 and
+  leave the others alone. `ResetKvCache` clears all.
+- **Long inputs** are evaluated in chunks of `max_ubatch_tokens` (512), also by `EvalTokens`. This needs less memory and
+  does not change the results.
+- **Backends** need `IBatchGraphExt` for this. The CPU and Hexagon backends have it.
+
 ### Sliding-window attention
 
 If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

@@ -129,6 +129,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/json_schema.cpp
   src/llm/tool_grammar.cpp
   src/llm/schema_pattern.cpp
+  src/llm/kv_cells.cpp
   src/llm/llama_engine.cpp
 )
 add_library(litenpu::litenpu ALIAS litenpu)
@@ -397,6 +398,8 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} ${LITENPU_KERNEL_SOURCES})
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   target_link_libraries(test_gguf_llama PRIVATE litenpu_gguf_tools)
+  litenpu_add_test(test_batch tests/test_batch.cpp src/llm/kv_cells.cpp)
+  target_link_libraries(test_batch PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
   target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_samplers tests/test_samplers.cpp)

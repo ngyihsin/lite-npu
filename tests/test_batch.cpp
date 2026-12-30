@@ -1,0 +1,724 @@
+// Several sequences in one context (IBatchEvalExt), and the bookkeeping behind it.
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "litenpu/sdk.hpp"
+#include "llm/kv_cells.hpp"
+#include "llm/synthetic_gguf.hpp"
+#include "test_harness.hpp"
+
+using namespace litenpu;
+using xpcom::Result;
+
+namespace {
+
+constexpr uint32_t kVocab = 64;
+
+// More for a long run by hand.
+int Rounds(int normal) {
+  const char* factor = std::getenv("LITENPU_TEST_ROUNDS");
+  return factor != nullptr ? normal * std::max(1, std::atoi(factor)) : normal;
+}
+
+struct Rng {
+  std::mt19937 engine;
+  explicit Rng(uint32_t seed) : engine(seed) {}
+  int Below(int n) { return static_cast<int>(engine() % static_cast<uint32_t>(n)); }
+};
+
+struct Model {
+  xpcom::ComPtr<IRuntime> rt = sdk::AcquireRuntime();
+  xpcom::ComPtr<INpuDevice> dev;
+  xpcom::ComPtr<IModel> model;
+
+  explicit Model(BackendKind backend = BackendKind::Cpu, llm::SyntheticLlamaConfig cfg = {}) {
+    if (backend != BackendKind::Cpu) EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), Result::Ok);
+    dev = sdk::CreateDevice(rt.Get(), backend);
+    const auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+    model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    EXPECT_TRUE(model != nullptr);
+  }
+};
+
+// A CPU device that stops making graphs after a while.
+class FailingDevice : public xpcom::Implements<FailingDevice, INpuDevice> {
+ public:
+  explicit FailingDevice(INpuDevice* device) : device_(device) {}
+  int graphs_left = 1000;
+
+  XPCOM_METHOD_IMPL(Result) GetDeviceInfo(DeviceInfo* out_info) const override {
+    return device_->GetDeviceInfo(out_info);
+  }
+  XPCOM_METHOD_IMPL(Result) AllocateBuffer(size_t byte_size, uint32_t flags, IDeviceBuffer** out_buffer) override {
+    return device_->AllocateBuffer(byte_size, flags, out_buffer);
+  }
+  XPCOM_METHOD_IMPL(Result) CreateTensor(TensorDesc desc, IDeviceBuffer* buffer, ITensor** out_tensor) override {
+    return device_->CreateTensor(desc, buffer, out_tensor);
+  }
+  XPCOM_METHOD_IMPL(Result) CreateGraph(IComputeGraph** out_graph) override {
+    if (graphs_left == 0) return Result::ErrFailure;
+    --graphs_left;
+    return device_->CreateGraph(out_graph);
+  }
+  XPCOM_METHOD_IMPL(Result) Synchronize() override { return device_->Synchronize(); }
+
+ private:
+  xpcom::ComPtr<INpuDevice> device_;
+};
+
+struct Context {
+  xpcom::ComPtr<IInferenceContext> ctx;
+  xpcom::ComPtr<IBatchEvalExt> batch;
+  xpcom::ComPtr<IKvCacheExt> cache;
+
+  Context(IModel* model, uint32_t len, uint32_t sequences, uint32_t chunk = 512, DataType kv = DataType::F32) {
+    ContextExParams p{};
+    p.max_seq_len = len;
+    p.max_sequences = sequences;
+    p.max_ubatch_tokens = chunk;
+    p.k_cache_type = p.v_cache_type = kv;
+    ctx = sdk::CreateContextEx(model, p);
+    EXPECT_TRUE(ctx != nullptr);
+    batch = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+    cache = xpcom::QueryInterface<IKvCacheExt>(ctx.Get());
+    EXPECT_TRUE(batch != nullptr && cache != nullptr);
+  }
+
+  Result Eval(const sdk::Batch& b) const {
+    BatchDesc d = b.Get();
+    return batch->EvalBatch(&d);
+  }
+  Result EvalTokens(const std::vector<int32_t>& tokens) const {
+    return ctx->EvalTokens(Int32Slice(tokens.data(), tokens.size()));
+  }
+  std::vector<float> Logits() const {
+    std::vector<float> out(kVocab);
+    EXPECT_EQ(ctx->GetLogits(MutableFloatSlice(out.data(), out.size())), Result::Ok);
+    return out;
+  }
+  std::vector<float> BatchLogits(uint32_t i) const {
+    std::vector<float> out(kVocab);
+    EXPECT_EQ(batch->GetBatchLogits(i, MutableFloatSlice(out.data(), out.size())), Result::Ok);
+    return out;
+  }
+  uint32_t Length(int32_t seq) const {
+    uint32_t n = 12345;
+    EXPECT_EQ(batch->GetSeqLength(seq, &n), Result::Ok);
+    return n;
+  }
+  uint32_t Used() const {
+    KvCacheStats s{};
+    EXPECT_EQ(cache->GetKvCacheStats(&s), Result::Ok);
+    return s.used_cells;
+  }
+};
+
+// The logits after a text that has a context of its own.
+std::vector<float> Alone(IModel* model, const std::vector<int32_t>& text, DataType kv = DataType::F32) {
+  Context c(model, 128, 1, 0, kv);
+  EXPECT_EQ(c.EvalTokens(text), Result::Ok);
+  return c.Logits();
+}
+
+sdk::Batch Of(const std::vector<int32_t>& tokens, int32_t seq, bool logits = false) {
+  sdk::Batch b;
+  for (int32_t t : tokens) b.Add(t, seq, logits);
+  return b;
+}
+
+std::vector<int32_t> RandomText(Rng& rng, int n) {
+  std::vector<int32_t> text(static_cast<size_t>(n));
+  for (int32_t& t : text) t = rng.Below(static_cast<int>(kVocab));
+  return text;
+}
+
+}  // namespace
+
+// Random operations against the obvious implementation, in which every sequence has its own list. What a cell contains
+// is tracked too, since that is what must be right in the end.
+TEST_CASE(KvCellsMatchSeparateLists) {
+  using llm::KvCells;
+  using Entry = std::pair<int32_t, int32_t>;  // position, token
+  int shifts = 0, copies_made = 0, refused = 0, full = 0;
+  for (int round = 0; round < Rounds(300); ++round) {
+    Rng rng(static_cast<uint32_t>(round));
+    const size_t n_cells = static_cast<size_t>(1 + rng.Below(24));
+    const size_t n_seqs = static_cast<size_t>(1 + rng.Below(4));
+    KvCells cells(n_cells, n_seqs);
+    std::vector<Entry> content(n_cells);
+    std::vector<std::vector<Entry>> expected(n_seqs);
+    for (int step = 0; step < 60; ++step) {
+      const size_t seq = static_cast<size_t>(rng.Below(static_cast<int>(n_seqs)));
+      std::vector<Entry>& mine = expected[seq];
+      const int begin = rng.Below(20) - 2;
+      const int end = begin + rng.Below(12) - 1;
+      const auto in_range = [&](const Entry& e) { return e.first >= begin && e.first < end; };
+      switch (rng.Below(9)) {
+        case 0:
+          cells.Remove(seq, begin, end);
+          mine.erase(std::remove_if(mine.begin(), mine.end(), in_range), mine.end());
+          break;
+        case 1:
+        case 2: {
+          const size_t to = static_cast<size_t>(rng.Below(static_cast<int>(n_seqs)));
+          cells.Copy(seq, to, begin, end);
+          if (to == seq) break;
+          std::vector<Entry>& other = expected[to];
+          other.erase(std::remove_if(other.begin(), other.end(), in_range), other.end());
+          std::copy_if(mine.begin(), mine.end(), std::back_inserter(other), in_range);
+          std::sort(other.begin(), other.end());
+          break;
+        }
+        case 3:
+          if (rng.Below(6) != 0) break;
+          cells.Keep(seq);
+          for (size_t i = 0; i < n_seqs; ++i) {
+            if (i != seq) expected[i].clear();
+          }
+          break;
+        case 4:
+        case 5: {
+          const int distance = rng.Below(13) - 6;
+          std::vector<Entry> moved = mine;
+          for (Entry& e : moved) {
+            if (in_range(e)) e.first += distance;
+          }
+          bool valid = moved.empty() || moved[0].first >= 0;
+          for (size_t i = 1; i < moved.size(); ++i) valid = valid && moved[i - 1u].first < moved[i].first;
+          std::vector<KvCells::Move> moves;
+          const size_t free_before = cells.FreeCount();
+          const KvCells::ShiftResult result = cells.Shift(seq, begin, end, distance, moves);
+          EXPECT_EQ(result == KvCells::ShiftResult::BadPosition, !valid);
+          refused += !valid;
+          if (result != KvCells::ShiftResult::Ok) {
+            full += valid;
+            EXPECT_TRUE(moves.empty() && cells.FreeCount() == free_before);
+            break;
+          }
+          ++shifts;
+          copies_made += cells.FreeCount() != free_before;
+          for (const KvCells::Move& m : moves) {
+            for (uint32_t i = 0; i < m.count; ++i) {
+              content[m.to + i] = {content[m.from + i].first + distance, content[m.from + i].second};
+            }
+          }
+          mine = moved;
+          break;
+        }
+        default:
+          for (int n = rng.Below(5); n > 0 && cells.FreeCount() > 0u; --n) {
+            const int32_t position = cells.Get(seq).End() + (mine.empty() ? rng.Below(3) : 0);
+            const int32_t token = rng.Below(1000);
+            cells.Append(seq, token, position);
+            content[cells.Get(seq).cells.back()] = {position, token};
+            mine.emplace_back(position, token);
+          }
+      }
+      std::vector<bool> used(n_cells);
+      for (size_t s = 0; s < n_seqs; ++s) {
+        const KvCells::Sequence& got = cells.Get(s);
+        ASSERT_EQ(got.Size(), expected[s].size());
+        std::vector<KvCells::Run> runs;
+        cells.AppendRuns(s, got.Size(), runs);
+        std::vector<uint32_t> from_runs;
+        for (const KvCells::Run& run : runs) {
+          for (uint32_t i = 0; i < run.count; ++i) from_runs.push_back(run.first + i);
+        }
+        EXPECT_TRUE(from_runs == got.cells);
+        for (size_t i = 0; i < got.Size(); ++i) {
+          const Entry e{got.positions[i], got.tokens[i]};
+          ASSERT_TRUE(e == expected[s][i] && content[got.cells[i]] == e);
+          used[got.cells[i]] = true;
+        }
+      }
+      ASSERT_EQ(cells.FreeCount(), n_cells - static_cast<size_t>(std::count(used.begin(), used.end(), true)));
+    }
+  }
+  // A full cache is no problem for a sequence that shares nothing.
+  KvCells own(3, 1);
+  for (int32_t i = 0; i < 3; ++i) own.Append(0, i, i + 2);
+  std::vector<KvCells::Move> moves;
+  EXPECT_TRUE(own.Shift(0, 0, 100, -2, moves) == KvCells::ShiftResult::Ok);
+  EXPECT_EQ(moves.size(), 1u);
+  EXPECT_EQ(own.Get(0).End(), 3);
+  EXPECT_TRUE(shifts > 100 && copies_made > 20 && refused > 100 && full > 5);
+}
+
+// The promise of the interface: every token gets exactly the logits that it gets in a context of its own.
+TEST_CASE(SequencesMatchContextsOfTheirOwn) {
+  {
+    int checked = 0;
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      for (uint32_t window : {0u, 5u}) {
+        llm::SyntheticLlamaConfig cfg{};
+        cfg.n_embd = 128;  // heads of 32, for the quantized caches
+        cfg.sliding_window = window;
+        if (window > 0u) {
+          for (int i = 0; i < 16; ++i) cfg.rope_freqs.push_back(1.0f + 0.5f * static_cast<float>(i));
+        }
+        Model m(backend, cfg);
+        for (DataType kv : {DataType::F32, DataType::F16, DataType::Q8_0, DataType::Q4_0}) {
+          for (int round = 0; round < Rounds(2); ++round) {
+            Rng rng(static_cast<uint32_t>(round) + 1000u * static_cast<uint32_t>(kv));
+            constexpr int kSeqs = 4;
+            const uint32_t chunk = static_cast<uint32_t>(std::vector<int>{1, 3, 7, 512, 0}[static_cast<size_t>(rng.Below(5))]);
+            Context c(m.model.Get(), 48, kSeqs, chunk, kv);
+            std::vector<std::vector<int32_t>> texts(kSeqs);
+            for (int step = 0; step < 12; ++step) {
+              const size_t seq = static_cast<size_t>(rng.Below(kSeqs));
+              const int32_t id = static_cast<int32_t>(seq);
+              const int cut = rng.Below(static_cast<int>(texts[seq].size()) + 1);
+              switch (rng.Below(6)) {
+                case 0:
+                  EXPECT_EQ(c.batch->SeqRemove(id, cut, -1), Result::Ok);
+                  texts[seq].resize(static_cast<size_t>(cut));
+                  break;
+                case 1: {
+                  const size_t to = static_cast<size_t>(rng.Below(kSeqs));
+                  EXPECT_EQ(c.batch->SeqRemove(static_cast<int32_t>(to), to == seq ? cut : -1, -1), Result::Ok);
+                  EXPECT_EQ(c.batch->SeqCopy(id, static_cast<int32_t>(to), -1, cut), Result::Ok);
+                  texts[to].assign(texts[seq].begin(), texts[seq].begin() + cut);
+                  break;
+                }
+                default: {
+                  sdk::Batch b;
+                  std::vector<std::pair<uint32_t, std::vector<int32_t>>> wanted;
+                  auto after = texts;
+                  const bool mixed = rng.Below(2) == 0;
+                  size_t s = seq;
+                  for (int n = 1 + rng.Below(14); n > 0; --n) {
+                    if (mixed || rng.Below(4) == 0) s = static_cast<size_t>(rng.Below(kSeqs));
+                    const int32_t token = rng.Below(static_cast<int>(kVocab));
+                    const bool logits = rng.Below(4) == 0;
+                    after[s].push_back(token);
+                    const uint32_t i = b.Add(token, static_cast<int32_t>(s), logits);
+                    if (logits) wanted.emplace_back(i, after[s]);
+                  }
+                  const uint32_t used = c.Used();
+                  const Result hr = c.Eval(b);
+                  if (used + b.Size() > 48u) {
+                    EXPECT_EQ(hr, Result::ErrOutOfRange);
+                    EXPECT_EQ(c.Used(), used);
+                    break;
+                  }
+                  EXPECT_EQ(hr, Result::Ok);
+                  texts = after;
+                  for (const auto& [i, text] : wanted) {
+                    const bool same = c.BatchLogits(i) == Alone(m.model.Get(), text, kv);
+                    EXPECT_TRUE(same);
+                    ++checked;
+                  }
+                }
+              }
+              for (size_t i = 0; i < texts.size(); ++i) {
+                EXPECT_EQ(c.Length(static_cast<int32_t>(i)), static_cast<uint32_t>(texts[i].size()));
+              }
+            }
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(checked > 100);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(BatchLogitsAreForTheChosenTokens) {
+  {
+    Model m;
+    const std::vector<int32_t> a = {1, 5, 9, 13, 4}, b = {7, 19, 2};
+    Context c(m.model.Get(), 32, 3, 2);
+    std::vector<float> buffer(kVocab);
+    const MutableFloatSlice out(buffer.data(), buffer.size());
+    EXPECT_EQ(c.batch->GetBatchLogits(0, out), Result::ErrOutOfRange);  // nothing was evaluated
+
+    // Without a mask: the last token of each sequence.
+    std::vector<int32_t> tokens = a, seqs(a.size(), 0);
+    tokens.insert(tokens.end(), b.begin(), b.end());
+    seqs.insert(seqs.end(), b.size(), 2);
+    BatchDesc d{};
+    d.n_tokens = 8;
+    d.token_ids = tokens.data();
+    d.seq_ids = seqs.data();
+    EXPECT_EQ(c.batch->EvalBatch(&d), Result::Ok);
+    EXPECT_TRUE(c.BatchLogits(4) == Alone(m.model.Get(), a));
+    EXPECT_TRUE(c.BatchLogits(7) == Alone(m.model.Get(), b));
+    EXPECT_TRUE(c.Logits() == c.BatchLogits(4));  // those of sequence 0
+    EXPECT_EQ(c.batch->GetBatchLogits(3, out), Result::ErrNotFound);
+    EXPECT_EQ(c.batch->GetBatchLogits(8, out), Result::ErrOutOfRange);
+    EXPECT_EQ(c.batch->GetBatchLogits(4, MutableFloatSlice(buffer.data(), kVocab - 1u)), Result::ErrInvalidArg);
+    EXPECT_EQ(c.batch->GetBatchLogits(4, MutableFloatSlice(nullptr, kVocab)), Result::ErrInvalidArg);
+
+    // A batch that asks for none, and one that fails and so changes nothing.
+    EXPECT_EQ(c.Eval(Of({3}, 0)), Result::Ok);
+    EXPECT_EQ(c.batch->GetBatchLogits(0, out), Result::ErrNotFound);
+    const auto before = c.Logits();
+    EXPECT_TRUE(before == Alone(m.model.Get(), a));
+    EXPECT_EQ(c.Eval(Of({3}, 1, true)), Result::Ok);
+    const auto three = c.BatchLogits(0);
+    EXPECT_EQ(c.Eval(Of({4, 64}, 1, true)), Result::ErrInvalidArg);
+    EXPECT_TRUE(c.BatchLogits(0) == three && c.Logits() == before);
+    EXPECT_EQ(c.Length(1), 1u);
+
+    // A mix with the methods for one text.
+    EXPECT_EQ(c.EvalTokens({11, 12}), Result::Ok);
+    EXPECT_TRUE(c.Logits() == Alone(m.model.Get(), {1, 5, 9, 13, 4, 3, 11, 12}));
+    EXPECT_EQ(c.ctx->ResetKvCache(), Result::Ok);
+    EXPECT_EQ(c.Used(), 0u);
+    EXPECT_EQ(c.batch->GetBatchLogits(0, out), Result::ErrOutOfRange);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(EvalBatchChecksItsArguments) {
+  {
+    Model m;
+    Context c(m.model.Get(), 8, 2);
+    const auto eval = [&](std::vector<int32_t> tokens, std::vector<int32_t> positions, std::vector<int32_t> seqs) {
+      BatchDesc d{};
+      d.n_tokens = static_cast<uint32_t>(tokens.size());
+      d.token_ids = tokens.data();
+      if (!positions.empty()) d.positions = positions.data();
+      if (!seqs.empty()) d.seq_ids = seqs.data();
+      return c.batch->EvalBatch(&d);
+    };
+    const int32_t max = std::numeric_limits<int32_t>::max();
+    const Result bad = Result::ErrInvalidArg;
+    EXPECT_EQ(c.batch->EvalBatch(nullptr), Result::ErrInvalidPointer);
+    EXPECT_EQ(eval({}, {}, {}), bad);
+    EXPECT_EQ(eval({-1}, {}, {}), bad);
+    EXPECT_EQ(eval({1}, {}, {2}), bad);
+    EXPECT_EQ(eval({1}, {}, {-1}), bad);
+    EXPECT_EQ(eval({1}, {-1}, {}), bad);
+    EXPECT_EQ(eval({1}, {max}, {}), bad);
+    EXPECT_EQ(eval({1, 2}, {0, 2}, {}), bad);
+    EXPECT_EQ(eval({1, 2}, {0, 0}, {}), bad);
+    EXPECT_EQ(eval({1, 2, 3, 4, 5, 6, 7, 8, 9}, {}, {}), Result::ErrOutOfRange);
+    BatchDesc d{};
+    d.n_tokens = 1;
+    EXPECT_EQ(c.batch->EvalBatch(&d), bad);  // no tokens
+    EXPECT_EQ(c.Used(), 0u);
+
+    // Positions can start anywhere, and then go on.
+    EXPECT_EQ(eval({1, 2, 3}, {5, 6, 0}, {0, 0, 1}), Result::Ok);
+    EXPECT_EQ(c.Length(0), 7u);
+    EXPECT_EQ(eval({1}, {8}, {}), bad);
+    EXPECT_EQ(eval({1}, {7}, {}), Result::Ok);
+
+    // A caller with an older struct: the rest is as if null.
+    const int32_t token = 4, wrong_seq = 77;
+    d.token_ids = &token;
+    d.seq_ids = &wrong_seq;
+    d.struct_size = offsetof(BatchDesc, positions);
+    EXPECT_EQ(c.batch->EvalBatch(&d), Result::Ok);
+    EXPECT_EQ(c.Length(0), 9u);
+    d.struct_size = 0;
+    EXPECT_EQ(c.batch->EvalBatch(&d), bad);
+    EXPECT_EQ(c.Used(), 5u);
+
+    uint32_t n = 0;
+    for (int32_t seq : {-1, 2}) {
+      EXPECT_EQ(c.batch->SeqRemove(seq, -1, -1), bad);
+      EXPECT_EQ(c.batch->SeqCopy(seq, 0, -1, -1), bad);
+      EXPECT_EQ(c.batch->SeqCopy(0, seq, -1, -1), bad);
+      EXPECT_EQ(c.batch->SeqKeep(seq), bad);
+      EXPECT_EQ(c.batch->SeqShift(seq, -1, -1, 1), bad);
+      EXPECT_EQ(c.batch->GetSeqLength(seq, &n), bad);
+    }
+    EXPECT_EQ(c.batch->GetSeqLength(0, nullptr), Result::ErrInvalidPointer);
+    for (int32_t delta : {-6, max, -max - 1, max - 8}) EXPECT_EQ(c.batch->SeqShift(0, -1, -1, delta), bad);
+    EXPECT_EQ(c.batch->SeqKeep(1), Result::Ok);
+    EXPECT_EQ(c.Length(0), 0u);
+    EXPECT_EQ(c.Length(1), 1u);
+
+    ContextExParams p{};
+    for (uint32_t sequences : {0u, 1025u}) {
+      p.max_sequences = sequences;
+      xpcom::ComPtr<IInferenceContext> ctx;
+      auto ext = xpcom::QueryInterface<IModelContextExt>(m.model.Get());
+      EXPECT_EQ(ext->CreateContextEx(&p, ctx.Put()), bad);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+// A shift must not disturb the other sequences that use the same cells.
+TEST_CASE(ShiftCopiesSharedCells) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_embd = 128;
+      Model m(backend, cfg);
+      const std::vector<int32_t> text = {1, 5, 9, 13, 4, 8, 22, 31, 17, 40}, next = {7, 19};
+      for (DataType kv : {DataType::F32, DataType::Q8_0, DataType::Q4_0}) {
+        // The same on a context without other sequences.
+        Context alone(m.model.Get(), 32, 1, 512, kv);
+        EXPECT_EQ(alone.EvalTokens(text), Result::Ok);
+        EXPECT_EQ(alone.cache->ShiftKvCache(2, 3), Result::Ok);
+        EXPECT_EQ(alone.EvalTokens(next), Result::Ok);
+
+        Context c(m.model.Get(), 24, 3, 512, kv);
+        EXPECT_EQ(c.EvalTokens(text), Result::Ok);
+        EXPECT_EQ(c.batch->SeqCopy(0, 1, -1, -1), Result::Ok);
+        EXPECT_EQ(c.batch->SeqCopy(0, 2, -1, 4), Result::Ok);
+        EXPECT_EQ(c.Used(), 10u);
+        EXPECT_EQ(c.batch->SeqRemove(1, 2, 5), Result::Ok);
+        EXPECT_EQ(c.Length(1), 10u);  // there is a gap
+        EXPECT_EQ(c.batch->SeqShift(1, 5, -1, -3), Result::Ok);
+        EXPECT_EQ(c.Length(1), 7u);
+        EXPECT_EQ(c.Used(), 15u);
+        sdk::Batch b;
+        for (int32_t seq = 0; seq < 3; ++seq) {
+          for (int32_t t : next) b.Add(t, seq, true);
+        }
+        EXPECT_EQ(c.Eval(b), Result::Ok);
+        const std::vector<int32_t> all = {1, 5, 9, 13, 4, 8, 22, 31, 17, 40, 7, 19}, start = {1, 5, 9, 13, 7, 19};
+        EXPECT_TRUE(c.BatchLogits(1) == Alone(m.model.Get(), all, kv));
+        EXPECT_TRUE(c.BatchLogits(3) == alone.Logits());
+        EXPECT_TRUE(c.BatchLogits(5) == Alone(m.model.Get(), start, kv));
+
+        // Only three cells are free, too few to copy what is shared with sequence 0. Nothing changes.
+        EXPECT_EQ(c.batch->SeqCopy(0, 2, -1, -1), Result::Ok);
+        EXPECT_EQ(c.Used(), 19u);
+        EXPECT_EQ(c.batch->SeqShift(2, -1, -1, 5), Result::ErrOutOfRange);
+        EXPECT_EQ(c.cache->ShiftKvCache(1, 2), Result::ErrOutOfRange);
+        EXPECT_EQ(c.Length(0), 12u);
+        EXPECT_EQ(c.Length(2), 12u);
+        EXPECT_EQ(c.batch->SeqKeep(0), Result::Ok);
+        EXPECT_EQ(c.cache->ShiftKvCache(1, 2), Result::Ok);
+        EXPECT_EQ(c.Length(0), 10u);
+        EXPECT_EQ(c.Used(), 10u);
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(DeviceFailuresLeaveNoHalfText) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    auto cpu = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    auto dev = xpcom::MakeCom<FailingDevice>(cpu.Get());
+    const auto gguf = llm::BuildSyntheticLlamaGguf({});
+    auto model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    ASSERT_TRUE(model != nullptr);
+    Context c(model.Get(), 32, 2, 2);
+    EXPECT_EQ(c.EvalTokens({1, 5, 9}), Result::Ok);
+    const auto before = c.Logits();
+
+    // The second of three chunks fails.
+    sdk::Batch b = Of({7, 19, 2}, 0, true);
+    for (int32_t t : {4, 8, 22}) b.Add(t, 1, true);
+    dev->graphs_left = 1;
+    EXPECT_EQ(c.Eval(b), Result::ErrFailure);
+    dev->graphs_left = 1;
+    EXPECT_EQ(c.EvalTokens({7, 19, 2}), Result::ErrFailure);
+    dev->graphs_left = 1000;
+    EXPECT_EQ(c.Length(0), 3u);
+    EXPECT_EQ(c.Length(1), 0u);
+    EXPECT_EQ(c.Used(), 3u);
+    EXPECT_TRUE(c.Logits() == before);
+    EXPECT_EQ(c.Eval(b), Result::Ok);
+    EXPECT_TRUE(c.BatchLogits(2) == Alone(model.Get(), {1, 5, 9, 7, 19, 2}));
+    EXPECT_TRUE(c.BatchLogits(5) == Alone(model.Get(), {4, 8, 22}));
+
+    // Keys that were not turned cannot be used. What is before the range stays.
+    dev->graphs_left = 0;
+    EXPECT_EQ(c.batch->SeqShift(0, 4, -1, 3), Result::ErrFailure);
+    EXPECT_EQ(c.Length(0), 4u);
+    EXPECT_EQ(c.cache->ShiftKvCache(1, 1), Result::ErrFailure);
+    dev->graphs_left = 1000;
+    EXPECT_EQ(c.Length(0), 1u);
+    EXPECT_EQ(c.Length(1), 3u);
+    EXPECT_EQ(c.Used(), 4u);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(GenerationAndStatesWorkBesideOtherSequences) {
+  {
+    Model m;
+    // Three equal tokens, so that only their positions tell where the gap below is.
+    const std::vector<int32_t> prompt = {1, 5, 5, 5, 4, 8}, other = {3, 3, 17, 40, 2, 6, 11};
+    const auto generate = [&](const Context& c, uint32_t n, uint32_t shift) {
+      GenerationExParams p{};
+      p.max_new_tokens = n;
+      p.temperature = 0.0f;
+      p.stop_token_id = 1 << 20;  // never
+      p.context_shift = shift;
+      p.context_keep = 2;
+      std::vector<int32_t> ids;
+      std::string text;
+      EXPECT_EQ(sdk::GenerateExWithCallback(
+                    c.ctx.Get(), prompt, p,
+                    [&](int32_t id, xpcom::StringView) {
+                      ids.push_back(id);
+                      return true;
+                    },
+                    text, nullptr),
+                Result::Ok);
+      return ids;
+    };
+    Rng rng(1);
+    Context alone(m.model.Get(), 32, 1);
+    Context c(m.model.Get(), 32 + 7, 2);
+    EXPECT_EQ(c.Eval(Of(other, 1)), Result::Ok);  // takes the first cells
+    // Both have room for 32 tokens, so both shift at the same places.
+    EXPECT_TRUE(generate(c, 80, 1) == generate(alone, 80, 1));
+    EXPECT_EQ(c.cache->TruncateKvCache(10), Result::Ok);
+    EXPECT_EQ(alone.cache->TruncateKvCache(10), Result::Ok);
+    EXPECT_EQ(c.Eval(Of({9}, 1, true)), Result::Ok);
+    EXPECT_TRUE(c.BatchLogits(0) == Alone(m.model.Get(), {3, 3, 17, 40, 2, 6, 11, 9}));
+
+    // The state is that of sequence 0, wherever its cells are.
+    xpcom::ComPtr<xpcom::IBuffer> state, state_alone;
+    EXPECT_EQ(c.EvalTokens({7}), Result::Ok);
+    EXPECT_EQ(alone.EvalTokens({7}), Result::Ok);
+    EXPECT_EQ(c.cache->SaveState(state.Put()), Result::Ok);
+    EXPECT_EQ(alone.cache->SaveState(state_alone.Put()), Result::Ok);
+    ASSERT_EQ(state->Size(), state_alone->Size());
+    EXPECT_TRUE(std::memcmp(state->Data(), state_alone->Data(), state->Size()) == 0);
+    EXPECT_EQ(c.EvalTokens({8, 9}), Result::Ok);
+    EXPECT_EQ(c.cache->LoadState(state->AsByteSlice()), Result::Ok);
+    EXPECT_EQ(c.Length(0), 11u);
+    EXPECT_EQ(c.Length(1), 8u);
+    EXPECT_EQ(c.EvalTokens({20}), Result::Ok);
+    EXPECT_EQ(alone.EvalTokens({20}), Result::Ok);
+    EXPECT_TRUE(c.Logits() == alone.Logits());
+
+    // No room: 11 cells of sequence 0 are shared, so that loading would not free them.
+    EXPECT_EQ(c.cache->TruncateKvCache(11), Result::Ok);
+    EXPECT_EQ(c.batch->SeqCopy(0, 1, -1, -1), Result::Ok);
+    EXPECT_EQ(c.EvalTokens(RandomText(rng, 20)), Result::Ok);
+    EXPECT_EQ(c.batch->SeqCopy(0, 1, -1, -1), Result::Ok);
+    EXPECT_EQ(c.cache->LoadState(state->AsByteSlice()), Result::ErrOutOfRange);
+    EXPECT_EQ(c.Length(0), 31u);
+
+    // A gap cannot be saved, and the reuse of a prompt stops at it.
+    Context gap(m.model.Get(), 32, 1);
+    EXPECT_EQ(gap.EvalTokens(prompt), Result::Ok);
+    EXPECT_EQ(gap.batch->SeqRemove(0, 2, 3), Result::Ok);
+    EXPECT_EQ(gap.cache->SaveState(state.Put()), Result::ErrNotImplemented);
+    Context fresh(m.model.Get(), 32, 1);
+    EXPECT_TRUE(generate(gap, 8, 0) == generate(fresh, 8, 0));
+    KvCacheStats s{};
+    EXPECT_EQ(gap.cache->GetKvCacheStats(&s), Result::Ok);
+    EXPECT_EQ(s.last_reused_tokens, 2u);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(BatchGraphOperationsCheckTheirInput) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      Model m(backend);
+      constexpr uint32_t kDim = 8, kCells = 6;
+      const auto make = [&](TensorDesc desc, const void* data) {
+        xpcom::ComPtr<IDeviceBuffer> buffer;
+        xpcom::ComPtr<ITensor> tensor;
+        EXPECT_EQ(m.dev->AllocateBuffer(desc.ByteSize(), 0u, buffer.Put()), Result::Ok);
+        EXPECT_EQ(m.dev->CreateTensor(desc, buffer.Get(), tensor.Put()), Result::Ok);
+        EXPECT_EQ(tensor->WriteData(xpcom::ByteSlice(static_cast<const uint8_t*>(data), desc.ByteSize())), Result::Ok);
+        return tensor;
+      };
+      const auto ints = [&](const std::vector<int32_t>& v, uint32_t width) {
+        return make(width == 1u ? TensorDesc::Make1D(DataType::I32, v.size())
+                                : TensorDesc::Make2D(DataType::I32, width, v.size() / width),
+                    v.data());
+      };
+      const auto floats = [&](uint32_t n, float f) {
+        std::vector<float> data(size_t{kDim} * n);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = std::sin(static_cast<float>(i) * f);
+        return make(TensorDesc::Make3D(DataType::F32, kDim, 1, n), data.data());
+      };
+      auto q = floats(2, 0.7f), k = floats(kCells, 0.3f), v = floats(kCells, 0.9f);
+      const auto attend = [&](const std::vector<int32_t>& runs, const std::vector<int32_t>& rows,
+                              uint32_t run_width = 2, uint32_t row_width = 3) {
+        xpcom::ComPtr<IComputeGraph> graph;
+        EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+        auto ext = xpcom::QueryInterface<IBatchGraphExt>(graph.Get());
+        EXPECT_TRUE(ext != nullptr);
+        xpcom::ComPtr<ITensor> out;
+        EXPECT_EQ(ext->FlashAttentionRuns(q.Get(), k.Get(), v.Get(), ints(runs, run_width).Get(),
+                                          ints(rows, row_width).Get(), 0.0f, out.Put()),
+                  Result::Ok);
+        EXPECT_EQ(graph->Compile(), Result::Ok);
+        std::vector<float> result;
+        if (xpcom::Succeeded(graph->Compute())) {
+          result.resize(size_t{2} * kDim);
+          EXPECT_EQ(out->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(result.data()),
+                                                          result.size() * sizeof(float))),
+                    Result::Ok);
+        }
+        return result;
+      };
+      // The same rows in the same order, split in different ways.
+      const auto expected = attend({1, 4}, {0, 0, 4, 0, 1, 2});
+      EXPECT_EQ(expected.size(), size_t{2} * kDim);
+      EXPECT_TRUE(attend({1, 2, 0, 0, 3, 2}, {0, 0, 4, 0, 1, 2}) == expected);
+      EXPECT_TRUE(attend({1, 1, 2, 1, 3, 1, 4, 1}, {0, 0, 4, 1, 0, 2}) == expected);
+      EXPECT_TRUE(attend({1, 4}, {0, 0, 4, 0, 1, 3}) != expected);
+      const std::vector<std::pair<std::vector<int32_t>, std::vector<int32_t>>> wrong = {
+          {{1, 6}, {0, 0, 1, 0, 0, 1}},           // past the cache
+          {{-1, 3}, {0, 0, 1, 0, 0, 1}},          // before it
+          {{0, -1}, {0, 0, 0, 0, 0, 0}},          // negative length
+          {{0x7FFFFFFF, 2}, {0, 0, 1, 0, 0, 1}},  // would overflow
+          {{1, 4}, {0, 0, 5, 0, 0, 1}},           // more rows than the runs have
+          {{1, 4}, {0, 3, 2, 0, 0, 1}},           // so after skipping
+          {{1, 4}, {1, 0, 1, 0, 0, 1}},           // no such run
+          {{1, 4}, {-1, 0, 1, 0, 0, 1}},
+          {{1, 4}, {0, -1, 1, 0, 0, 1}},
+          {{1, 4}, {0, 0, -1, 0, 0, 1}},
+          {{1, 4}, {0, 0x7FFFFFFF, 0x7FFFFFFF, 0, 0, 1}},
+          {{1, 4}, {0, 0, 1}},  // for one token only
+      };
+      for (const auto& [runs, rows] : wrong) EXPECT_TRUE(attend(runs, rows).empty());
+      EXPECT_TRUE(attend({1, 4, 0, 1}, {0, 0, 1, 0, 0, 1}, 4).empty());
+      EXPECT_TRUE(attend({1, 4}, {0, 0, 1, 0, 0, 1}, 2, 2).empty());
+
+      const auto rope = [&](const std::vector<int32_t>* positions, int32_t start) {
+        xpcom::ComPtr<IComputeGraph> graph;
+        EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+        RoPEParams p{};
+        p.start_pos = start;
+        xpcom::ComPtr<ITensor> out;
+        if (positions != nullptr) {
+          auto ext = xpcom::QueryInterface<IBatchGraphExt>(graph.Get());
+          EXPECT_EQ(ext->RoPEWithPositions(k.Get(), ints(*positions, 1).Get(), nullptr, p, out.Put()), Result::Ok);
+          xpcom::ComPtr<ITensor> none;
+          EXPECT_EQ(ext->RoPEWithPositions(k.Get(), nullptr, nullptr, p, none.Put()), Result::ErrInvalidPointer);
+        } else {
+          EXPECT_EQ(graph->RoPE(k.Get(), p, out.Put()), Result::Ok);
+        }
+        EXPECT_EQ(graph->Compile(), Result::Ok);
+        std::vector<float> result;
+        if (xpcom::Succeeded(graph->Compute())) {
+          result.resize(size_t{kCells} * kDim);
+          EXPECT_EQ(out->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(result.data()),
+                                                          result.size() * sizeof(float))),
+                    Result::Ok);
+        }
+        return result;
+      };
+      const std::vector<int32_t> in_order = {7, 8, 9, 10, 11, 12}, mixed = {7, 0, 9, 3, 11, 500}, few = {1, 2, 3};
+      EXPECT_TRUE(rope(&in_order, 99) == rope(nullptr, 7));
+      const auto jumps = rope(&mixed, 0), base = rope(nullptr, 7);
+      EXPECT_TRUE(std::equal(jumps.begin() + 2 * kDim, jumps.begin() + 3 * kDim, base.begin() + 2 * kDim));
+      EXPECT_TRUE(!std::equal(jumps.begin() + kDim, jumps.begin() + 2 * kDim, base.begin() + kDim));
+      EXPECT_TRUE(rope(&few, 0).empty());
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+int main() { return litenpu_test::RunAll("test_batch"); }

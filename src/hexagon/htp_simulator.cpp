@@ -245,7 +245,7 @@ HtpStatus HtpSimulator::ProcessOpBatch(const HtpOpBatchReq& req,
     }
 
     const bool use_hmx =
-        enable_hmx && (op.opcode == HTP_OP_MUL_MAT || op.opcode == HTP_OP_FLASH_ATTN);
+        enable_hmx && (op.opcode == HTP_OP_MUL_MAT || op.opcode == HTP_OP_FLASH_ATTN || op.opcode == HTP_OP_FLASH_ATTN_RUNS);
     const bool use_hvx = !use_hmx && (op.opcode != HTP_OP_NOP);
     const uint64_t cycles = EstimateOpCycles(op, tensors, req.n_tensors, use_hmx, power_mode);
     total_cycles += cycles;
