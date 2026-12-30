@@ -188,6 +188,164 @@ TEST_CASE(JinjaTemplateGetsMessagesItCanUse) {
             "x1 {\"q\":1}");
 }
 
+TEST_CASE(ReasoningGoesWhereTheTemplateLooksForIt) {
+  const std::string reason = R"([{"role": "user", "content": "x"}, {"role": "assistant", "content": "y", "reasoning_content": "R"}])";
+  const std::string plain = R"([{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}])";
+  const std::string loop = "{% for m in messages %}";
+  for (const std::string field : {"reasoning_content", "reasoning", "thinking"}) {
+    const std::string source = loop + "{% if m." + field + " %}({{ m." + field + " }}){% endif %}{{ m.content }}{% endfor %}";
+    EXPECT_EQ(FormatEx(source, reason), "x(R)y");
+    EXPECT_EQ(FormatEx(source, plain), "xy");
+  }
+  // A part of the content.
+  const std::string parts = loop + "{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+                                   "{% if p.type == 'thinking' %}({{ p.thinking }}){% else %}{{ p.text }}{% endif %}{% endfor %}"
+                                   "{% endif %}{% endfor %}";
+  EXPECT_EQ(FormatEx(parts, reason), "x(R)y");
+  // A template that fails without the field.
+  const std::string needs = loop + "{% if m.role == 'assistant' and m.reasoning is not defined %}{{ raise_exception('no') }}"
+                                   "{% endif %}[{{ m.reasoning }}]{{ m.content }}{% endfor %}";
+  EXPECT_EQ(FormatEx(needs, plain), "[]x[]y");
+  EXPECT_EQ(FormatEx(needs, reason), "[]x[R]y");
+  // One that does not take both in a message with tool calls.
+  const std::string either = loop + "{% if m.tool_calls and m.content and m.thinking %}{{ raise_exception('no') }}{% endif %}"
+                                    "{% if m.thinking %}({{ m.thinking }}){% endif %}{{ m.content }}{% endfor %}";
+  const std::string call = R"("tool_calls": [{"type": "function", "function": {"name": "f", "arguments": "{}"}}]}])";
+  EXPECT_EQ(FormatEx(either, R"([{"role": "user", "content": "x"}, {"role": "assistant", "content": "y", "reasoning_content": "R", )" + call),
+            "xy");
+  EXPECT_EQ(FormatEx(either, R"([{"role": "user", "content": "x"}, {"role": "assistant", "content": "", "reasoning_content": "R", )" + call),
+            "x(R)");
+}
+
+TEST_CASE(ReplyParserSplitsTokens) {
+  const std::string source = kChatMl + "{# </think> [TOOL_CALLS] #}";
+  auto cfg = ChatModel(source);
+  cfg.custom_vocab[8] = "[TOOL_CALLS]";
+  cfg.custom_token_types[8] = 3;
+  cfg.custom_vocab[9] = "[ARGS]";
+  cfg.custom_token_types[9] = 3;
+  Session s(cfg);
+  EXPECT_TRUE(s.model != nullptr);
+  if (!s.model) return;
+  const auto bytes = [](const std::string& text) {
+    std::vector<int32_t> ids;
+    for (const char c : text) ids.push_back(11 + static_cast<unsigned char>(c));
+    return ids;
+  };
+  const std::string tools = R"([{"type": "function", "function": {"name": "f"}}])";
+  std::vector<int32_t> prompt = bytes("assistant\n");
+  prompt.push_back(10);  // <think>
+  ChatReplyParams params{};
+  params.tools_json = tools;
+  params.prompt_tokens = Int32Slice(prompt.data(), prompt.size());
+  auto parser = sdk::CreateReplyParser(s.model.Get(), params);
+  EXPECT_TRUE(parser != nullptr);
+  if (!parser) return;
+
+  std::vector<int32_t> ids = bytes("Hm</think>[TOOL_CALLS]\xC3\xA9");
+  std::string content;
+  std::string reasoning;
+  xpcom::ComPtr<xpcom::IBuffer> delta;
+  for (const int32_t id : ids) {
+    EXPECT_EQ(parser->AddTokens(Int32Slice(&id, 1), delta.Put()), xpcom::Result::Ok);
+    if (delta) content += sdk::GetJsonString(delta->ToString(), "content");
+    if (delta) reasoning += sdk::GetJsonString(delta->ToString(), "reasoning_content");
+    delta = nullptr;
+  }
+  EXPECT_EQ(reasoning, "Hm");
+  EXPECT_EQ(content, "[TOOL_CALLS]\xC3\xA9");  // the text is not the token
+  ids = {8, 11 + 'f', 9};
+  EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), nullptr), xpcom::Result::Ok);
+  ids = bytes("{\"a\":1}");
+  EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), delta.Put()), xpcom::Result::Ok);
+  EXPECT_TRUE(delta && delta->ToString().find(R"("function": {"name": "f", "arguments": "{\"a\":1}"})") != std::string::npos);
+
+  // Bad IDs are refused before any token is taken.
+  ids = {11 + 'x', static_cast<int32_t>(cfg.custom_vocab.size())};
+  delta = nullptr;
+  EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), delta.Put()), xpcom::Result::ErrInvalidArg);
+  EXPECT_TRUE(delta == nullptr);
+  ids[1] = -1;
+  EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), nullptr), xpcom::Result::ErrInvalidArg);
+  EXPECT_EQ(parser->AddTokens(Int32Slice(nullptr, 1), nullptr), xpcom::Result::ErrInvalidArg);
+  EXPECT_EQ(parser->AddTokens(Int32Slice{}, nullptr), xpcom::Result::Ok);
+
+  EXPECT_EQ(parser->Finish(nullptr, nullptr), xpcom::Result::Ok);
+  xpcom::ComPtr<xpcom::IBuffer> message;
+  EXPECT_EQ(parser->Finish(delta.Put(), message.Put()), xpcom::Result::Ok);
+  EXPECT_TRUE(delta == nullptr);
+  EXPECT_TRUE(message != nullptr);
+  if (message) {
+    EXPECT_EQ(sdk::GetJsonString(message->ToString(), "role"), "assistant");
+    EXPECT_EQ(sdk::GetJsonString(message->ToString(), "content"), content);
+    EXPECT_EQ(sdk::GetJsonString(message->ToString(), "name"), "");  // not from inside the call
+  }
+  EXPECT_EQ(parser->AddTokens(Int32Slice(&prompt[0], 1), nullptr), xpcom::Result::ErrFailure);
+}
+
+TEST_CASE(ReplyParserChecksItsParameters) {
+  Session s(ChatModel(kChatMl + "{# [TOOL_CALLS] #}"));
+  auto ext = xpcom::QueryInterface<IChatReplyExt>(s.model.Get());
+  EXPECT_TRUE(ext != nullptr);
+  if (!ext) return;
+  xpcom::ComPtr<IChatReplyParser> parser;
+  const auto create = [&](ChatReplyParams p) {
+    parser = nullptr;
+    return ext->CreateReplyParser(&p, parser.Put());
+  };
+  EXPECT_EQ(ext->CreateReplyParser(nullptr, parser.Put()), xpcom::Result::ErrInvalidPointer);
+  ChatReplyParams p{};
+  EXPECT_EQ(ext->CreateReplyParser(&p, nullptr), xpcom::Result::ErrInvalidPointer);
+  EXPECT_EQ(create(p), xpcom::Result::Ok);
+  p.struct_size = 3;
+  EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
+  p = {};
+  p.tool_format = static_cast<ChatReplyFormat>(7);
+  EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
+  p = {};
+  p.reasoning_format = static_cast<ChatReasoningFormat>(5);
+  EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
+  p = {};
+  p.tools_json = "{}";
+  EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
+  EXPECT_TRUE(parser == nullptr);
+  const int32_t bad = -1;
+  p = {};
+  p.prompt_tokens = Int32Slice(&bad, 1);
+  EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
+
+  // The format comes from the template, unless there are no tools or one is chosen.
+  const std::string reply = "[TOOL_CALLS]f[ARGS]{}";
+  const auto calls = [&](const ChatReplyParams& params) {
+    EXPECT_EQ(create(params), xpcom::Result::Ok);
+    if (!parser) return false;
+    std::vector<int32_t> ids;
+    for (const char c : reply) ids.push_back(11 + static_cast<unsigned char>(c));
+    xpcom::ComPtr<xpcom::IBuffer> message;
+    EXPECT_EQ(parser->AddTokens(Int32Slice(ids.data(), ids.size()), nullptr), xpcom::Result::Ok);
+    EXPECT_EQ(parser->Finish(nullptr, message.Put()), xpcom::Result::Ok);
+    return message && message->ToString().find("tool_calls") != std::string::npos;
+  };
+  p = {};
+  EXPECT_FALSE(calls(p));
+  p.tools_json = R"([{"type": "function", "function": {"name": "f"}}])";
+  EXPECT_TRUE(calls(p));
+  p.template_source = "another one";
+  EXPECT_FALSE(calls(p));
+  p.tool_format = ChatReplyFormat::Mistral;
+  EXPECT_TRUE(calls(p));
+  p.tool_format = ChatReplyFormat::None;
+  EXPECT_FALSE(calls(p));
+}
+
+TEST_CASE(JsonStringsAreRead) {
+  const std::string json = "{\"a\": {\"b\": \"no\"}, \"n\": null, \"c\": \"b\", \"b\": \"\\u00e9\\ud83d\\ude00\\n\\\"\\\\x\"}";
+  EXPECT_EQ(sdk::GetJsonString(json, "b"), "\xC3\xA9\xF0\x9F\x98\x80\n\"\\x");
+  EXPECT_EQ(sdk::GetJsonString(json, "a"), "");
+  EXPECT_EQ(sdk::GetJsonString(json, "n"), "");
+  EXPECT_EQ(sdk::GetJsonString("{\"a", "a"), "");
+}
+
 TEST_CASE(JinjaTemplateAddsOneStartToken) {
   const std::string messages = R"([{"role": "user", "content": "<s>"}])";
   const std::string with_bos = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}";

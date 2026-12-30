@@ -1,6 +1,7 @@
 #include "core/internal_factories.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -16,6 +17,7 @@
 
 #include "llm/gguf.hpp"
 #include "llm/chat_prompt.hpp"
+#include "llm/chat_reply.hpp"
 #include "llm/chat_template.hpp"
 #include "llm/sampler.hpp"
 #include "llm/tokenizer.hpp"
@@ -873,8 +875,80 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   bool rng_seeded_ = false;
 };
 
+class ChatReplyParserImpl final : public xpcom::Implements<ChatReplyParserImpl, IChatReplyParser> {
+ public:
+  ChatReplyParserImpl(std::shared_ptr<LoadedModelData> data, llm::ChatReply reply)
+      : data_(std::move(data)), reply_(std::move(reply)) {}
+
+  XPCOM_METHOD_IMPL(xpcom::Result) AddTokens(Int32Slice tokens, xpcom::IBuffer** out_delta) override {
+    if (out_delta != nullptr) *out_delta = nullptr;
+    if (tokens.data == nullptr && tokens.length != 0) return xpcom::Result::ErrInvalidArg;
+    if (finished_) return xpcom::Result::ErrFailure;
+    const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+    for (size_t i = 0; i < tokens.length; ++i) {
+      if (tokens.data[i] < 0 || static_cast<size_t>(tokens.data[i]) >= tokenizer.VocabSize()) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+    }
+    return Guard([&] {
+      for (size_t i = 0; i < tokens.length; ++i) {
+        const int32_t id = tokens.data[i];
+        const std::string piece = tokenizer.TokenToPiece(id, true);
+        if (tokenizer.IsControlToken(id)) {
+          reply_.AddControlToken(piece);
+        } else {
+          reply_.AddText(piece);
+        }
+      }
+      return WriteDelta(out_delta);
+    });
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Finish(xpcom::IBuffer** out_delta, xpcom::IBuffer** out_message) override {
+    if (out_delta != nullptr) *out_delta = nullptr;
+    if (out_message != nullptr) *out_message = nullptr;
+    finished_ = true;
+    return Guard([&] {
+      reply_.Finish();
+      if (out_message != nullptr) {
+        XPCOM_TRY(xpcom::CreateStringBuffer(llm::JsonToString(reply_.Message()), out_message));
+      }
+      const xpcom::Result hr = WriteDelta(out_delta);
+      if (xpcom::Failed(hr) && out_message != nullptr) {
+        (*out_message)->Release();
+        *out_message = nullptr;
+      }
+      return hr;
+    });
+  }
+
+ private:
+  template <typename Callable>
+  static xpcom::Result Guard(Callable&& run) {
+    try {
+      return run();
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
+  // Without out_delta, the text comes with the next one.
+  xpcom::Result WriteDelta(xpcom::IBuffer** out_delta) {
+    if (out_delta == nullptr) return xpcom::Result::Ok;
+    const llm::ReplyDelta delta = reply_.TakeDelta();
+    if (delta.Empty()) return xpcom::Result::Ok;
+    return xpcom::CreateStringBuffer(llm::JsonToString(delta.ToJson()), out_delta);
+  }
+
+  std::shared_ptr<LoadedModelData> data_;
+  llm::ChatReply reply_;
+  bool finished_ = false;
+};
+
 class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IChatTemplateExExt,
-                                                         IModelContextExt> {
+                                                         IChatReplyExt, IModelContextExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -994,6 +1068,71 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
         }
       }
       return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateReplyParser(ChatReplyParams* params,
+                                                     IChatReplyParser** out_parser) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_parser);
+    *out_parser = nullptr;
+    XPCOM_ENSURE_ARG_POINTER(params);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    ChatReplyParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    if (p.tool_format > ChatReplyFormat::DeepSeek || p.reasoning_format > ChatReasoningFormat::Gemma4 ||
+        (p.prompt_tokens.data == nullptr && p.prompt_tokens.length != 0)) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    for (size_t i = 0; i < p.prompt_tokens.length; ++i) {
+      const int32_t id = p.prompt_tokens.data[i];
+      if (id < 0 || static_cast<size_t>(id) >= data_->tokenizer.VocabSize()) return xpcom::Result::ErrInvalidArg;
+    }
+    try {
+      std::vector<std::string> names;
+      if (!p.tools_json.Empty()) {
+        llm::Json tools;
+        std::string error;
+        if (!llm::ParseJson(p.tools_json.ToStd(), tools, error) || !tools.IsArray()) return xpcom::Result::ErrInvalidArg;
+        for (const llm::Json& tool : tools.array) {
+          const llm::Json* function = tool.Find("function");
+          const llm::Json* name = (function != nullptr ? *function : tool).Find("name");
+          if (name != nullptr && name->IsString()) names.push_back(name->string);
+        }
+      }
+      const bool with_tools = !names.empty() && !data_->jinja_with_tools.source.empty();
+      const std::string_view own = with_tools ? data_->jinja_with_tools.source : data_->jinja.source;
+      const std::string_view source = p.template_source.Empty() ? own : p.template_source.ToStd();
+      auto [format, reasoning] = llm::DetectReplyFormat(source);
+      if (p.tool_format != ChatReplyFormat::Auto) {
+        format = static_cast<llm::ReplyFormat>(static_cast<uint32_t>(p.tool_format) - 1u);
+      } else if (names.empty()) {
+        format = llm::ReplyFormat::None;
+      }
+      if (p.reasoning_format != ChatReasoningFormat::Auto) {
+        reasoning = static_cast<llm::ReasoningFormat>(static_cast<uint32_t>(p.reasoning_format) - 1u);
+      }
+
+      const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+      const auto is_control = [&](const std::string& text) {
+        const int32_t id = tokenizer.FindToken(text);
+        return id >= 0 && tokenizer.IsControlToken(id);
+      };
+      // Makes the IDs of tool calls differ between replies.
+      static std::atomic<uint64_t> count{std::random_device{}()};
+      const uint64_t seed = (count.fetch_add(1) << 32) ^
+                            static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+      llm::ChatReply reply(format, reasoning, std::move(names), is_control, seed);
+      constexpr size_t kEnd = 32;  // enough for any marker, even if each token is a single byte
+      const size_t skip = p.prompt_tokens.length > kEnd ? p.prompt_tokens.length - kEnd : 0;
+      std::string end;
+      for (size_t i = skip; i < p.prompt_tokens.length; ++i) end += tokenizer.TokenToPiece(p.prompt_tokens.data[i], true);
+      reply.SetPrompt(end);
+      auto parser = xpcom::MakeCom<ChatReplyParserImpl>(data_, std::move(reply));
+      return parser->QueryInterface(xpcom::InterfaceId<IChatReplyParser>(), reinterpret_cast<void**>(out_parser));
     } catch (const std::bad_alloc&) {
       return xpcom::Result::ErrOutOfMemory;
     } catch (...) {

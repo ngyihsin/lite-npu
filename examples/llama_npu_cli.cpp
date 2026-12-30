@@ -11,6 +11,15 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "core/quant.hpp"
 #include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
@@ -67,6 +76,50 @@ const char* ProfileKindName(litenpu::QnnProfileEventKind k) {
 struct Turn {
   litenpu::ChatRole role;
   std::string text;
+  std::string json;  // the same with its reasoning; empty if there is none
+};
+
+// Whether standard output is a terminal that can show dimmed text.
+bool CanDim() {
+#if defined(_WIN32)
+  if (_isatty(_fileno(stdout)) == 0) return false;
+  HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD mode = 0;
+  return GetConsoleMode(console, &mode) != 0 &&
+         SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+#else
+  return isatty(STDOUT_FILENO) != 0;
+#endif
+}
+
+// Prints a reply as it arrives, with the reasoning dimmed or, if that is not possible, between tags.
+class ReplyPrinter {
+ public:
+  explicit ReplyPrinter(bool dim) : dim_(dim) {}
+  void Print(xpcom::IBuffer* delta) {
+    if (delta == nullptr) return;
+    const std::string json = delta->ToString();
+    const std::string reasoning = litenpu::sdk::GetJsonString(json, "reasoning_content");
+    const std::string content = litenpu::sdk::GetJsonString(json, "content");
+    if (!reasoning.empty()) {
+      if (!open_) std::cout << (dim_ ? "\x1b[2m" : "<think>\n");
+      open_ = true;
+      std::cout << reasoning;
+    }
+    if (!content.empty()) {
+      Close();
+      std::cout << content;
+    }
+    std::cout << std::flush;
+  }
+  void Close() {
+    if (open_) std::cout << (dim_ ? "\x1b[0m\n\n" : "\n</think>\n\n") << std::flush;
+    open_ = false;
+  }
+
+ private:
+  bool dim_;
+  bool open_ = false;
 };
 
 struct ChatOptions {
@@ -165,14 +218,20 @@ xpcom::Result FormatTurns(litenpu::IModel* model,
                           std::string& error) {
   using namespace litenpu;
   std::vector<ChatMessage> messages;
-  for (const Turn& t : turns) messages.push_back({t.role, t.text});
+  std::string json = "[";
+  for (const Turn& t : turns) {
+    messages.push_back({t.role, t.text});
+    if (json.size() > 1u) json += ",";
+    const std::string plain = sdk::ChatMessagesToJson({messages.back()});
+    json += t.json.empty() ? plain.substr(1, plain.size() - 2u) : t.json;
+  }
+  json += "]";
   error.clear();
   if (!options.format.empty()) {
     const xpcom::Result hr = sdk::FormatChatToVector(model, messages, tokens, options.format, add_generation_prompt);
     if (xpcom::Failed(hr)) error = "the model lacks the tokens of this format, or there is no such format";
     return hr;
   }
-  const std::string json = sdk::ChatMessagesToJson(messages);
   ChatFormatParams params{};
   params.messages_json = json;
   params.template_source = options.template_source;
@@ -240,10 +299,11 @@ int RunChat(litenpu::IModel* model,
   std::vector<Turn> turns;
   const auto reset = [&] {
     turns.clear();
-    if (!options.system.empty()) turns.push_back({ChatRole::System, options.system});
+    if (!options.system.empty()) turns.push_back({ChatRole::System, options.system, {}});
   };
   reset();
 
+  const bool dim = CanDim();
   GenerationStats stats{};
   uint32_t reused = 0;
   if (single_prompt == nullptr) {
@@ -286,7 +346,7 @@ int RunChat(litenpu::IModel* model,
       }
     }
 
-    turns.push_back({ChatRole::User, line});
+    turns.push_back({ChatRole::User, line, {}});
     KvCacheStats kv{};
     (void)cache->GetKvCacheStats(&kv);
     std::vector<int32_t> tokens;
@@ -302,9 +362,40 @@ int RunChat(litenpu::IModel* model,
     GenerationExParams gen = options.gen;
     gen.context_shift = 1;
     gen.context_keep = TokensToKeep(model, options, turns, tokens);
+    // Splits the reasoning off. The parser works on whole tokens, so it cannot tell where a stop string starts.
+    ChatReplyParams reply_params{};
+    reply_params.template_source = options.template_source;
+    reply_params.prompt_tokens = Int32Slice(tokens.data(), tokens.size());
+    xpcom::ComPtr<IChatReplyParser> parser;
+    if (options.stops.empty()) parser = sdk::CreateReplyParser(model, reply_params, &hr);
+    if (xpcom::Failed(hr)) {
+      std::cerr << "Cannot read replies: " << xpcom::ResultToString(hr) << "\n";
+      return 1;
+    }
+    ReplyPrinter printer(dim);
     hr = sdk::GenerateExWithCallback(
         ctx, tokens, gen,
-        [](int32_t /*id*/, xpcom::StringView piece) { std::cout << piece.ToStd() << std::flush; }, reply, &stats);
+        [&](int32_t id, xpcom::StringView piece) {
+          if (!parser) {
+            std::cout << piece.ToStd() << std::flush;
+            return;
+          }
+          xpcom::ComPtr<xpcom::IBuffer> delta;
+          if (id >= 0) (void)parser->AddTokens(Int32Slice(&id, 1), delta.Put());
+          printer.Print(delta.Get());
+        },
+        reply, &stats);
+    std::string message;
+    if (parser) {
+      xpcom::ComPtr<xpcom::IBuffer> delta;
+      xpcom::ComPtr<xpcom::IBuffer> whole;
+      if (xpcom::Succeeded(parser->Finish(delta.Put(), whole.Put()))) {
+        printer.Print(delta.Get());
+        message = whole->ToString();
+        reply = sdk::GetJsonString(message, "content");
+      }
+      printer.Close();
+    }
     std::cout << "\n";
     if (hr == xpcom::Result::ErrOutOfRange) {
       std::cerr << "This message does not fit in the context. Use a shorter one, or a larger --ctx-len.\n";
@@ -319,7 +410,7 @@ int RunChat(litenpu::IModel* model,
     (void)cache->GetKvCacheStats(&kv);
     reused = kv.last_reused_tokens;
     if (single_prompt != nullptr) return 0;
-    turns.push_back({ChatRole::Assistant, reply});
+    turns.push_back({ChatRole::Assistant, reply, message});
   }
 }
 

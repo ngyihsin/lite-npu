@@ -484,6 +484,39 @@ struct ChatFormatParams {
   xpcom::StringView template_source{}; // a Jinja template to use instead of the model's own
 };
 
+// How a model writes tool calls.
+enum class ChatReplyFormat : uint32_t {
+  Auto = 0,      // found out from the chat template; None if the request has no tools
+  None = 1,      // tool calls stay in the content
+  Hermes = 2,    // <tool_call>{"name": "f", "arguments": {...}}</tool_call>
+  Llama = 3,     // {"name": "f", "parameters": {...}} or [f(x=1), g()]
+  Mistral = 4,   // [TOOL_CALLS][{"name": "f", "arguments": {...}}] or [TOOL_CALLS]f[ARGS]{...}
+  Gemma4 = 5,    // <|tool_call>call:f{x:1}<tool_call|>
+  DeepSeek = 6,  // R1, V3 and V3.1
+};
+
+// How a model marks its reasoning.
+enum class ChatReasoningFormat : uint32_t {
+  Auto = 0,     // found out from the chat template
+  None = 1,     // reasoning stays in the content
+  Think = 2,    // <think>...</think>
+  Mistral = 3,  // [THINK]...[/THINK]
+  Gemma4 = 4,   // <|channel>thought\n...<channel|>
+};
+
+// For IChatReplyExt::CreateReplyParser. All of it is read during the call and not kept.
+struct ChatReplyParams {
+  uint32_t struct_size = sizeof(ChatReplyParams);
+  ChatReplyFormat tool_format = ChatReplyFormat::Auto;
+  ChatReasoningFormat reasoning_format = ChatReasoningFormat::Auto;
+  uint32_t reserved = 0;                // keeps the next member at a multiple of 8
+  xpcom::StringView tools_json{};       // the same as in ChatFormatParams
+  xpcom::StringView template_source{};  // the same as in ChatFormatParams; empty = the model's own
+  Int32Slice prompt_tokens{};           // the prompt, or its end: it may already start the reasoning
+};
+static_assert(std::is_standard_layout_v<ChatReplyParams> && std::is_trivially_copyable_v<ChatReplyParams>);
+static_assert(offsetof(ChatReplyParams, tools_json) == 16);
+
 // For IHostMemoryExt::WrapMemory.
 struct WrapMemoryParams {
   uint32_t struct_size = sizeof(WrapMemoryParams);

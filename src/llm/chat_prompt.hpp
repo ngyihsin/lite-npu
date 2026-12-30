@@ -38,6 +38,10 @@ class ChatPrompt {
   bool takes_parts_ = false;      // message contents may be a list of parts
   bool takes_system_ = true;
   bool takes_developer_ = false;  // has instructions from the developer besides those from the system
+  std::string reasoning_field_;   // where the template looks for the reasoning in a reply; empty = "reasoning_content"
+  bool reasoning_is_part_ = false;       // ... or a part of the content
+  bool reasoning_or_content_ = false;    // a reply with tool calls cannot have both
+  bool needs_reasoning_ = false;         // fails without the field
   bool trims_content_ = false;    // StepFun's models reason without end about spaces around a message
 };
 

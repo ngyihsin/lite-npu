@@ -43,6 +43,10 @@ FetchContent_MakeAvailable(lite_com)
 # Find Python3 in this scope (FetchContent_MakeAvailable runs lite-com in a child scope).
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 # Generate ABI-stable C++17 COM interfaces from idl/litenpu.xpidl.
 xpcom_generate_idl(
   TARGET litenpu_idl
@@ -114,6 +118,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/pre_tokenizer.cpp
   src/llm/tokenizer.cpp
   src/llm/chat_prompt.cpp
+  src/llm/chat_reply.cpp
   src/llm/chat_template.cpp
   src/llm/jinja.cpp
   src/llm/json.cpp
@@ -393,6 +398,7 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp
     src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp)
 
+  litenpu_add_test(test_chat_reply tests/test_chat_reply.cpp src/llm/chat_reply.cpp src/llm/json.cpp)
   litenpu_add_test(test_jinja tests/test_jinja.cpp src/llm/jinja.cpp src/llm/json.cpp src/llm/pre_tokenizer.cpp)
 
   add_executable(test_quantize tests/test_quantize.cpp)

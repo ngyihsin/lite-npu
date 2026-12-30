@@ -24,6 +24,8 @@ interface IQnnBackend;
 interface IRoPEFreqExt;
 interface IChatTemplateExt;
 interface IChatTemplateExExt;
+interface IChatReplyParser;
+interface IChatReplyExt;
 interface IGenerationExt;
 interface IModelContextExt;
 interface IKvCacheExt;
@@ -330,4 +332,26 @@ interface IChatTemplateExExt : ISupports {
   /// same as text. It fails with ErrNotFound without a template, with ErrInvalidArg for bad JSON, and with
   /// ErrFailure if the template fails. out_error then gets the reason. Each of the three may be null.
   Result FormatChatEx(in ChatFormatParams* params, out IBuffer* out_tokens, out IBuffer* out_text, out IBuffer* out_error) const;
+};
+
+/// Splits one reply into reasoning, content and tool calls while it is generated. Not safe for use by several threads
+/// at once.
+[uuid("8f10a100-1111-4000-8000-00000000001d")]
+interface IChatReplyParser : ISupports {
+  /// Takes the next tokens. out_delta gets what is new, as JSON in the form of "delta" in OpenAI's streaming API, or
+  /// null if there is nothing yet. It may be null. Fails with ErrInvalidArg, before it takes any, if one of the tokens
+  /// is not in the vocabulary, and with ErrFailure after Finish.
+  Result AddTokens(in Int32Slice tokens, out IBuffer* out_delta);
+
+  /// Ends the reply. Text that was held back because it might have become a tool call is in out_delta, which may again
+  /// be null. out_message gets the whole reply as JSON, in the form of "message" in OpenAI's API. Each of the two may
+  /// be null. More calls give the message again, and no delta.
+  Result Finish(out IBuffer* out_delta, out IBuffer* out_message);
+};
+
+/// Extension interface queried via QueryInterface on IModel.
+[uuid("8f10a100-1111-4000-8000-00000000001c")]
+interface IChatReplyExt : ISupports {
+  /// Creates a parser for one reply. Fails with ErrInvalidArg for a format that does not exist or bad JSON.
+  Result CreateReplyParser(in ChatReplyParams* params, out IChatReplyParser* out_parser) const;
 };
