@@ -83,12 +83,13 @@ inline float VecDotBlocks256Neon(DataType dt, const void* row, const float* x, s
   const auto* blocks = static_cast<const Block*>(row);
   const size_t full = k / kQuantKBlockSize;
   float32x4_t acc = vdupq_n_f32(0.0f);
+  constexpr size_t kHalvesPerScale = std::is_same_v<Block, BlockIQ4_XS> ? 2u : 1u;
   NeonWeights256 u;
   for (size_t b = 0; b < full; ++b) {
     NeonUnpack256(blocks[b], u);
     for (size_t i = 0; i < 16u; ++i) {
       const float* xi = x + b * kQuantKBlockSize + i * 16u;
-      acc = vfmaq_n_f32(acc, DotS8x16Neon(u.w[i], xi), u.scale[i]);
+      acc = vfmaq_n_f32(acc, DotS8x16Neon(u.w[i], xi), u.scale[i / kHalvesPerScale]);
       if constexpr (std::is_same_v<Block, BlockQ2_K>) {
         const float32x4_t sum = vaddq_f32(vaddq_f32(vld1q_f32(xi), vld1q_f32(xi + 4)),
                                           vaddq_f32(vld1q_f32(xi + 8), vld1q_f32(xi + 12)));

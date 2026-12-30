@@ -1285,21 +1285,82 @@ void QuantizeInt8RowScalar(const float* src, size_t k_elems, int8_t* qs, float* 
   }
 }
 
+namespace {
+
+// Dot product of 32 weights with activations, of which value i is at a[(i / 4) * stride + i % 4].
+double DotWeightGroup(const WeightGroup& g, const int8_t* a, size_t stride, float act_scale) noexcept {
+  int32_t dot[2] = {0, 0};
+  int32_t sum[2] = {0, 0};
+  for (size_t i = 0; i < kQuantBlockSize; ++i) {
+    const int32_t v = a[i / 4u * stride + i % 4u];
+    dot[i / 16u] += g.w[i] * v;
+    sum[i / 16u] += v;
+  }
+  return static_cast<double>(act_scale) *
+         (g.scale[0] * dot[0] + g.scale[1] * dot[1] + g.min[0] * sum[0] + g.min[1] * sum[1]);
+}
+
+}  // namespace
+
 float VecDotInt8Scalar(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
   double acc = 0.0;
   for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
-    const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, b);
-    int32_t dot[2] = {0, 0};
-    int32_t sum[2] = {0, 0};
-    for (size_t i = 0; i < kQuantBlockSize; ++i) {
-      const int32_t a = act.qs[b * kQuantBlockSize + i];
-      dot[i / 16u] += g.w[i] * a;
-      sum[i / 16u] += a;
-    }
-    acc += static_cast<double>(act.scales[b]) *
-           (g.scale[0] * dot[0] + g.scale[1] * dot[1] + g.min[0] * sum[0] + g.min[1] * sum[1]);
+    acc += DotWeightGroup(UnpackWeightGroup(weight_type, weight_row, b), act.qs + b * kQuantBlockSize, 4u, act.scales[b]);
   }
   return static_cast<float>(acc);
+}
+
+void PackInt8Panel(const Int8Row* rows, size_t n_rows, size_t k_elems, int8_t* qs, float* scales, float* sums,
+                   float* half_sums) noexcept {
+  for (size_t t = 0; t < kInt8PanelRows; ++t) {
+    const bool used = t < n_rows;
+    for (size_t i = 0; i < k_elems; i += 4u) {
+      int32_t four = 0;
+      if (used) std::memcpy(&four, rows[t].qs + i, sizeof(four));
+      std::memcpy(qs + i * kInt8PanelRows + t * 4u, &four, sizeof(four));
+    }
+    for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
+      scales[b * kInt8PanelRows + t] = used ? rows[t].scales[b] : 0.0f;
+      sums[b * kInt8PanelRows + t] = used ? rows[t].sums[b] : 0.0f;
+      for (size_t half = 0; half < 2u; ++half) {
+        int32_t sum = 0;
+        for (size_t i = 0; used && i < 16u; ++i) sum += rows[t].qs[b * kQuantBlockSize + half * 16u + i];
+        half_sums[(b * 2u + half) * kInt8PanelRows + t] = used ? rows[t].scales[b] * static_cast<float>(sum) : 0.0f;
+      }
+    }
+  }
+}
+
+void VecDotInt8PanelScalar(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                           float out[kInt8PanelRows]) noexcept {
+  double acc[kInt8PanelRows] = {};
+  for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
+    const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, b);
+    for (size_t t = 0; t < kInt8PanelRows; ++t) {
+      acc[t] += DotWeightGroup(g, act.qs + b * kQuantBlockSize * kInt8PanelRows + t * 4u, 4u * kInt8PanelRows,
+                               act.scales[b * kInt8PanelRows + t]);
+    }
+  }
+  for (size_t t = 0; t < kInt8PanelRows; ++t) out[t] = static_cast<float>(acc[t]);
+}
+
+void VecDotInt8Panel(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                     float out[kInt8PanelRows]) noexcept {
+  switch (ActiveSimdKind()) {
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+    case SimdKind::Avx2FmaF16c:
+      return VecDotInt8PanelAvx2(weight_type, weight_row, act, k_elems, out);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case SimdKind::Arm64Neon:
+#if defined(LITENPU_HAS_DOTPROD_DISPATCH)
+      if (HasDotProd()) return VecDotInt8PanelNeonDotProd(weight_type, weight_row, act, k_elems, out);
+#endif
+      return VecDotInt8PanelNeon(weight_type, weight_row, act, k_elems, out);
+#endif
+    default:
+      return VecDotInt8PanelScalar(weight_type, weight_row, act, k_elems, out);
+  }
 }
 
 void QuantizeInt8Row(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
@@ -1338,6 +1399,11 @@ float VecDotInt8(DataType weight_type, const void* weight_row, const Int8Row& ac
 #if defined(__aarch64__) || defined(_M_ARM64)
 float VecDotInt8Neon(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
   return VecDotInt8NeonImpl(weight_type, weight_row, act, k_elems);
+}
+
+void VecDotInt8PanelNeon(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                         float out[kInt8PanelRows]) noexcept {
+  VecDotInt8PanelNeonImpl(weight_type, weight_row, act, k_elems, out);
 }
 #endif
 

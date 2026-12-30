@@ -11,11 +11,12 @@
 namespace litenpu::core {
 namespace {
 
-// 256 weights as signed bytes, with a scale and an offset for every 16: value = scale * w + min.
+// 256 weights as bytes: value = scale * w + min. There is one scale and one min per group of 32 or 16 weights, as in
+// AvxWeights256.
 struct NeonWeights256 {
   int8x16_t w[16];
   float scale[16];
-  float min[16];  // only set for Q2_K
+  float min[16];  // only set for formats that have one
 };
 
 inline int8x16x2_t NeonIq4Lookup(const uint8_t* q, const int8_t* table = kIq4Levels) noexcept {
@@ -63,7 +64,7 @@ inline void NeonUnpack256(const BlockIQ4_XS& b, NeonWeights256& out) noexcept {
     const int8x16x2_t w = NeonIq4Lookup(b.qs + 16u * g);
     out.w[2u * g] = w.val[0];
     out.w[2u * g + 1u] = w.val[1];
-    out.scale[2u * g] = out.scale[2u * g + 1u] = d * static_cast<float>(Iq4XsScale(b, g));
+    out.scale[g] = d * static_cast<float>(Iq4XsScale(b, g));
   }
 }
 

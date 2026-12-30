@@ -2,6 +2,9 @@
 
 // ARM64 int8 kernels. quant.cpp builds them for baseline ARMv8, quant_int8_neon_dotprod.cpp again with
 // the dot-product extension. Everything has internal linkage so the two builds cannot be mixed up.
+//
+// The kernels work as in quant_int8_avx2.hpp: one floating-point total for each scale in 256 weights, and the same
+// operations in the same order for one token and for a panel, so that both give bit-identical results.
 
 #include <arm_neon.h>
 
@@ -22,25 +25,6 @@ inline float NeonHalfToFloat(uint16_t h) noexcept {
 #endif
 }
 
-inline float32x4_t DotS8x16(int8x16_t w, const int8_t* a) noexcept {
-  const int8x16_t va = vld1q_s8(a);
-#if defined(__ARM_FEATURE_DOTPROD)
-  return vcvtq_f32_s32(vdotq_s32(vdupq_n_s32(0), w, va));
-#else
-  const int32x4_t lo = vpaddlq_s16(vmull_s8(vget_low_s8(w), vget_low_s8(va)));
-  return vcvtq_f32_s32(vpadalq_s16(lo, vmull_s8(vget_high_s8(w), vget_high_s8(va))));
-#endif
-}
-
-inline float32x4_t DotS8x32(int8x16_t w0, int8x16_t w1, const int8_t* a) noexcept {
-#if defined(__ARM_FEATURE_DOTPROD)
-  const int32x4_t lo = vdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(a));
-  return vcvtq_f32_s32(vdotq_s32(lo, w1, vld1q_s8(a + 16)));
-#else
-  return vaddq_f32(DotS8x16(w0, a), DotS8x16(w1, a + 16));
-#endif
-}
-
 // 16 bits -> 16 bytes holding 0x10 where the bit is set.
 inline uint8x16_t ExpandBitsTo0x10(const uint8_t* bits) noexcept {
   static const uint8_t kMask[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
@@ -50,197 +34,326 @@ inline uint8x16_t ExpandBitsTo0x10(const uint8_t* bits) noexcept {
 
 inline int8x16_t AsS8(uint8x16_t v) noexcept { return vreinterpretq_s8_u8(v); }
 
-// Shared shape of the 32-weight formats: value = d * (q + offset) + m, with unsigned q.
-template <typename Block>
-inline float NeonBlockScale(const Block& b) noexcept {
-  return NeonHalfToFloat(b.d);
-}
-inline float NeonBlockScale(const BlockMXFP4& b) noexcept { return Mxfp4Scale(b); }
-
-template <typename Block, typename Unpack, typename Bias>
-inline float NeonDotBlocks32(const void* row, const Int8Row& act, size_t k, Unpack unpack, Bias bias) noexcept {
-  const auto* blocks = static_cast<const Block*>(row);
-  float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-  float bias_sum = 0.0f;
-  for (size_t b = 0; b < k / kQuantBlockSize; ++b) {
-    const float d = NeonBlockScale(blocks[b]);
-    const int8x16x2_t w = unpack(blocks[b]);
-    acc[b & 1u] = vfmaq_n_f32(acc[b & 1u], DotS8x32(w.val[0], w.val[1], act.qs + b * kQuantBlockSize),
-                              d * act.scales[b]);
-    bias_sum += bias(blocks[b], d) * act.sums[b];
-  }
-  return vaddvq_f32(vaddq_f32(acc[0], acc[1])) + bias_sum;
-}
-
-inline int8x16x2_t NeonNibbles(const uint8_t* q) noexcept {
+inline void NeonNibbles(const uint8_t* q, int8x16_t w[2]) noexcept {
   const uint8x16_t raw = vld1q_u8(q);
-  return {{AsS8(vandq_u8(raw, vdupq_n_u8(0x0F))), AsS8(vshrq_n_u8(raw, 4))}};
+  w[0] = AsS8(vandq_u8(raw, vdupq_n_u8(0x0F)));
+  w[1] = AsS8(vshrq_n_u8(raw, 4));
 }
 
-inline int8x16x2_t NeonNibblesWithHighBits(const uint8_t* q, const uint8_t* qh) noexcept {
-  const int8x16x2_t lo = NeonNibbles(q);
-  return {{vorrq_s8(lo.val[0], AsS8(ExpandBitsTo0x10(qh))), vorrq_s8(lo.val[1], AsS8(ExpandBitsTo0x10(qh + 2)))}};
+inline void NeonNibblesWithHighBits(const uint8_t* q, const uint8_t* qh, int8x16_t w[2]) noexcept {
+  NeonNibbles(q, w);
+  w[0] = vorrq_s8(w[0], AsS8(ExpandBitsTo0x10(qh)));
+  w[1] = vorrq_s8(w[1], AsS8(ExpandBitsTo0x10(qh + 2)));
 }
 
-// Q4_K / Q5_K: eight groups of 32 unsigned weights with 6-bit scales and mins.
-template <typename Block>
-inline float NeonDotBlocksK(const void* row, const Int8Row& act, size_t k) noexcept {
-  constexpr bool kHasHighBits = sizeof(Block) == sizeof(BlockQ5_K);
-  const auto* blocks = static_cast<const Block*>(row);
-  const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
-  float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-  float32x4_t acc_min = vdupq_n_f32(0.0f);
-  for (size_t b = 0; b < k / kQuantKBlockSize; ++b) {
-    const Block& blk = blocks[b];
-    uint64_t scales = 0;
-    uint64_t mins = 0;
-    UnpackScalesMinsK4(blk.scales, scales, mins);
-    const uint16x8_t s16 = vmovl_u8(vcreate_u8(scales));
-    const uint16x8_t m16 = vmovl_u8(vcreate_u8(mins));
-    const float dv = NeonHalfToFloat(blk.d);
-    const float mv = NeonHalfToFloat(blk.dmin);
-    const float* a_scale = act.scales + b * 8u;
-    const float* a_sum = act.sums + b * 8u;
-    float d[8];
-    vst1q_f32(d, vmulq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(s16))), dv), vld1q_f32(a_scale)));
-    vst1q_f32(d + 4, vmulq_f32(vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(s16))), dv), vld1q_f32(a_scale + 4)));
-    acc_min = vfmaq_f32(acc_min, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(m16))), mv), vld1q_f32(a_sum));
-    acc_min = vfmaq_f32(acc_min, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(m16))), mv), vld1q_f32(a_sum + 4));
-    uint8x16_t high[2] = {vdupq_n_u8(0), vdupq_n_u8(0)};
+// Weights 64 * j to 64 * j + 63 of a Q4_K or Q5_K block. high holds the block's high bits and moves on to the next 64.
+template <bool kHasHighBits>
+inline void NeonUnpack64K(const uint8_t* qs, size_t j, uint8x16_t high[2], int8x16_t w[4]) noexcept {
+  for (size_t i = 0; i < 2u; ++i) {
+    const uint8x16_t raw = vld1q_u8(qs + j * 32u + i * 16u);
+    uint8x16_t lo = vandq_u8(raw, vdupq_n_u8(0x0F));
+    uint8x16_t hi = vshrq_n_u8(raw, 4);
     if constexpr (kHasHighBits) {
-      high[0] = vld1q_u8(blk.qh);
-      high[1] = vld1q_u8(blk.qh + 16);
+      lo = vorrq_u8(lo, vshlq_n_u8(vandq_u8(high[i], vdupq_n_u8(1)), 4));
+      hi = vorrq_u8(hi, vshlq_n_u8(vandq_u8(high[i], vdupq_n_u8(2)), 3));
+      high[i] = vshrq_n_u8(high[i], 2);
     }
-    for (size_t j = 0; j < 4u; ++j) {
-      uint8x16_t lo[2];
-      uint8x16_t hi[2];
-      for (size_t i = 0; i < 2u; ++i) {
-        const uint8x16_t raw = vld1q_u8(blk.qs + j * 32u + i * 16u);
-        lo[i] = vandq_u8(raw, mask_lo);
-        hi[i] = vshrq_n_u8(raw, 4);
-        if constexpr (kHasHighBits) {
-          lo[i] = vorrq_u8(lo[i], vshlq_n_u8(vandq_u8(high[i], vdupq_n_u8(1)), 4));
-          hi[i] = vorrq_u8(hi[i], vshlq_n_u8(vandq_u8(high[i], vdupq_n_u8(2)), 3));
-          high[i] = vshrq_n_u8(high[i], 2);
-        }
-      }
-      const int8_t* a = act.qs + b * kQuantKBlockSize + j * 64u;
-      acc[0] = vfmaq_n_f32(acc[0], DotS8x32(AsS8(lo[0]), AsS8(lo[1]), a), d[2u * j]);
-      acc[1] = vfmaq_n_f32(acc[1], DotS8x32(AsS8(hi[0]), AsS8(hi[1]), a + 32), d[2u * j + 1u]);
-    }
+    w[i] = AsS8(lo);
+    w[2u + i] = AsS8(hi);
   }
-  return vaddvq_f32(vsubq_f32(vaddq_f32(acc[0], acc[1]), acc_min));
 }
 
-// Q6_K: signed 6-bit weights with one scale per 16.
-inline float NeonDotBlocksQ6K(const void* row, const Int8Row& act, size_t k) noexcept {
-  const auto* blocks = static_cast<const BlockQ6_K*>(row);
+template <typename Block>
+inline void NeonHighBitsK(const Block& blk, uint8x16_t high[2]) noexcept {
+  high[0] = high[1] = vdupq_n_u8(0);
+  if constexpr (std::is_same_v<Block, BlockQ5_K>) {
+    high[0] = vld1q_u8(blk.qh);
+    high[1] = vld1q_u8(blk.qh + 16);
+  }
+}
+
+// Weights i * 16 to i * 16 + 15 of each group of 32 in half of a Q6_K block, as signed values.
+inline void NeonUnpackQ6K(const BlockQ6_K& blk, size_t half, size_t i, int8x16_t w[4]) noexcept {
   const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
   const uint8x16_t mask_hi = vdupq_n_u8(0x30);
-  const int8x16_t bias = vdupq_n_s8(32);
-  float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-  for (size_t b = 0; b < k / kQuantKBlockSize; ++b) {
-    const BlockQ6_K& blk = blocks[b];
-    const float d = NeonHalfToFloat(blk.d);
-    for (size_t half = 0; half < 2u; ++half) {
-      for (size_t i = 0; i < 2u; ++i) {
-        const uint8x16_t l0 = vld1q_u8(blk.ql + half * 64u + i * 16u);
-        const uint8x16_t l1 = vld1q_u8(blk.ql + half * 64u + 32u + i * 16u);
-        const uint8x16_t h = vld1q_u8(blk.qh + half * 32u + i * 16u);
-        const uint8x16_t q[4] = {
-            vorrq_u8(vandq_u8(l0, mask_lo), vandq_u8(vshlq_n_u8(h, 4), mask_hi)),
-            vorrq_u8(vandq_u8(l1, mask_lo), vandq_u8(vshlq_n_u8(h, 2), mask_hi)),
-            vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(h, mask_hi)),
-            vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(vshrq_n_u8(h, 2), mask_hi))};
-        for (size_t j = 0; j < 4u; ++j) {
-          const size_t group = half * 4u + j;
-          const float scale = d * act.scales[b * 8u + group] * static_cast<float>(blk.scales[group * 2u + i]);
-          const int8_t* a = act.qs + b * kQuantKBlockSize + group * 32u + i * 16u;
-          acc[j & 1u] = vfmaq_n_f32(acc[j & 1u], DotS8x16(vsubq_s8(AsS8(q[j]), bias), a), scale);
+  const uint8x16_t l0 = vld1q_u8(blk.ql + half * 64u + i * 16u);
+  const uint8x16_t l1 = vld1q_u8(blk.ql + half * 64u + 32u + i * 16u);
+  const uint8x16_t h = vld1q_u8(blk.qh + half * 32u + i * 16u);
+  const uint8x16_t q[4] = {vorrq_u8(vandq_u8(l0, mask_lo), vandq_u8(vshlq_n_u8(h, 4), mask_hi)),
+                           vorrq_u8(vandq_u8(l1, mask_lo), vandq_u8(vshlq_n_u8(h, 2), mask_hi)),
+                           vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(h, mask_hi)),
+                           vorrq_u8(vshrq_n_u8(l1, 4), vandq_u8(vshrq_n_u8(h, 2), mask_hi))};
+  for (size_t j = 0; j < 4u; ++j) w[j] = vsubq_s8(AsS8(q[j]), vdupq_n_s8(32));
+}
+
+// Adds the products of 16 weights and activations to four sums.
+inline int32x4_t AddDot16(int32x4_t sum, int8x16_t w, const int8_t* a) noexcept {
+  const int8x16_t va = vld1q_s8(a);
+#if defined(__ARM_FEATURE_DOTPROD)
+  return vdotq_s32(sum, w, va);
+#else
+  sum = vpadalq_s16(sum, vmull_s8(vget_low_s8(w), vget_low_s8(va)));
+  return vpadalq_s16(sum, vmull_s8(vget_high_s8(w), vget_high_s8(va)));
+#endif
+}
+
+// Lane i holds the sum of the four lanes of v[i].
+inline float32x4_t SumLanes(const int32x4_t v[4]) noexcept {
+  return vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(v[0], v[1]), vpaddq_s32(v[2], v[3])));
+}
+
+template <typename Block>
+inline void NeonUnpackK(const Block& b, NeonWeights256& out) noexcept {
+  uint64_t scales = 0;
+  uint64_t mins = 0;
+  UnpackScalesMinsK4(b.scales, scales, mins);
+  uint8x16_t high[2];
+  NeonHighBitsK(b, high);
+  for (size_t j = 0; j < 4u; ++j) NeonUnpack64K<std::is_same_v<Block, BlockQ5_K>>(b.qs, j, high, out.w + 4u * j);
+  const auto store = [](uint64_t bytes, float factor, float* to) {
+    const uint16x8_t v = vmovl_u8(vcreate_u8(bytes));
+    vst1q_f32(to, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(v))), factor));
+    vst1q_f32(to + 4, vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(v))), factor));
+  };
+  store(scales, NeonHalfToFloat(b.d), out.scale);
+  store(mins, -NeonHalfToFloat(b.dmin), out.min);
+}
+inline void NeonUnpack256(const BlockQ4_K& b, NeonWeights256& out) noexcept { NeonUnpackK(b, out); }
+inline void NeonUnpack256(const BlockQ5_K& b, NeonWeights256& out) noexcept { NeonUnpackK(b, out); }
+
+inline void NeonUnpack256(const BlockQ6_K& b, NeonWeights256& out) noexcept {
+  const float d = NeonHalfToFloat(b.d);
+  for (size_t half = 0; half < 2u; ++half) {
+    for (size_t i = 0; i < 2u; ++i) {
+      int8x16_t w[4];
+      NeonUnpackQ6K(b, half, i, w);
+      for (size_t j = 0; j < 4u; ++j) out.w[(half * 4u + j) * 2u + i] = w[j];
+    }
+  }
+  for (size_t i = 0; i < 16u; ++i) out.scale[i] = d * static_cast<float>(b.scales[i]);
+}
+
+// Formats with 32 weights per block.
+inline void NeonUnpack32(const BlockQ8_0& b, int8x16_t w[2], float& scale, float&) noexcept {
+  w[0] = vld1q_s8(b.qs);
+  w[1] = vld1q_s8(b.qs + 16);
+  scale = NeonHalfToFloat(b.d);
+}
+inline void NeonUnpack32(const BlockQ4_0& b, int8x16_t w[2], float& scale, float& min) noexcept {
+  NeonNibbles(b.qs, w);
+  scale = NeonHalfToFloat(b.d);
+  min = -8.0f * scale;
+}
+inline void NeonUnpack32(const BlockQ4_1& b, int8x16_t w[2], float& scale, float& min) noexcept {
+  NeonNibbles(b.qs, w);
+  scale = NeonHalfToFloat(b.d);
+  min = NeonHalfToFloat(b.m);
+}
+inline void NeonUnpack32(const BlockQ5_0& b, int8x16_t w[2], float& scale, float& min) noexcept {
+  NeonNibblesWithHighBits(b.qs, b.qh, w);
+  scale = NeonHalfToFloat(b.d);
+  min = -16.0f * scale;
+}
+inline void NeonUnpack32(const BlockQ5_1& b, int8x16_t w[2], float& scale, float& min) noexcept {
+  NeonNibblesWithHighBits(b.qs, b.qh, w);
+  scale = NeonHalfToFloat(b.d);
+  min = NeonHalfToFloat(b.m);
+}
+template <typename Block>  // IQ4_NL and MXFP4
+inline void NeonUnpack32(const Block& b, int8x16_t w[2], float& scale, float&) noexcept {
+  const int8x16x2_t v = NeonLookup32(b);
+  w[0] = v.val[0];
+  w[1] = v.val[1];
+  scale = NeonScale32(b);
+}
+
+// Calls fn(u, first, groups) with up to 8 unpacked groups of 32 weights at a time, starting at group first of the row.
+template <typename Block, typename Fn>
+inline void NeonForEach256(const void* row, size_t k, Fn&& fn) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
+  NeonWeights256 u;
+  if constexpr (sizeof(Block) > sizeof(BlockQ8_0)) {
+    for (size_t b = 0; b < k / kQuantKBlockSize; ++b) {
+      NeonUnpack256(blocks[b], u);
+      fn(u, b * 8u, size_t{8});
+    }
+  } else {
+    const size_t n_blocks = k / kQuantBlockSize;
+    for (size_t b = 0; b < n_blocks; b += 8u) {
+      const size_t groups = n_blocks - b < 8u ? n_blocks - b : 8u;
+      for (size_t g = 0; g < groups; ++g) NeonUnpack32(blocks[b + g], u.w + 2u * g, u.scale[g], u.min[g]);
+      fn(u, b, groups);
+    }
+  }
+}
+
+// kPer16: the format has a scale (and a min) for each 16 weights instead of 32.
+template <typename Block, bool kMins, bool kPer16>
+inline float NeonDotRow(const void* row, const Int8Row& act, size_t k) noexcept {
+  constexpr size_t kLanes = kPer16 ? 16u : 8u;
+  float32x4_t acc[kLanes / 4u];
+  for (auto& a : acc) a = vdupq_n_f32(0.0f);
+  NeonForEach256<Block>(row, k, [&](NeonWeights256& u, size_t first, size_t groups) {
+    const float* act_scales = act.scales + first;
+    const float* act_sums = act.sums + first;
+    float padded[2][8] = {};
+    if (groups < 8u) {
+      for (size_t g = 0; g < 8u; ++g) {
+        if (g < groups) {
+          padded[0][g] = act_scales[g];
+          padded[1][g] = act_sums[g];
+        } else {
+          u.scale[g] = u.min[g] = 0.0f;
         }
       }
+      act_scales = padded[0];
+      act_sums = padded[1];
     }
+    const int8_t* qs = act.qs + first * 32u;
+    for (size_t i = 0; i < kLanes; i += 4u) {
+      int32x4_t dots[4];
+      int32x4_t ones[4];
+      for (size_t j = 0; j < 4u; ++j) {
+        dots[j] = ones[j] = vdupq_n_s32(0);
+        if constexpr (kPer16) {
+          dots[j] = AddDot16(dots[j], u.w[i + j], qs + (i + j) * 16u);
+          if constexpr (kMins) ones[j] = AddDot16(ones[j], vdupq_n_s8(1), qs + (i + j) * 16u);
+        } else if (i + j < groups) {
+          dots[j] = AddDot16(dots[j], u.w[2u * (i + j)], qs + (i + j) * 32u);
+          dots[j] = AddDot16(dots[j], u.w[2u * (i + j) + 1u], qs + (i + j) * 32u + 16u);
+        }
+      }
+      float32x4_t as;
+      if constexpr (kPer16) {  // each activation scale is for two lanes
+        const float32x2_t two = vld1_f32(act_scales + i / 2u);
+        as = vcombine_f32(vdup_lane_f32(two, 0), vdup_lane_f32(two, 1));
+      } else {
+        as = vld1q_f32(act_scales + i);
+      }
+      float32x4_t& total = acc[i / 4u];
+      total = vfmaq_f32(total, vmulq_f32(vld1q_f32(u.scale + i), as), SumLanes(dots));
+      if constexpr (kMins) {
+        const float32x4_t sums = kPer16 ? vmulq_f32(as, SumLanes(ones)) : vld1q_f32(act_sums + i);
+        total = vfmaq_f32(total, vld1q_f32(u.min + i), sums);
+      }
+    }
+  });
+  if constexpr (kPer16) {
+    acc[0] = vaddq_f32(acc[0], acc[2]);
+    acc[1] = vaddq_f32(acc[1], acc[3]);
   }
   return vaddvq_f32(vaddq_f32(acc[0], acc[1]));
 }
 
-// Q2_K, Q3_K, IQ4_XS and the formats of quant_iq.hpp.
-template <typename Block>
-inline float NeonDotBlocks256(const void* row, const Int8Row& act, size_t k) noexcept {
-  const auto* blocks = static_cast<const Block*>(row);
-  float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
-  NeonWeights256 u;
-  for (size_t b = 0; b < k / kQuantKBlockSize; ++b) {
-    NeonUnpack256(blocks[b], u);
-    for (size_t i = 0; i < 16u; ++i) {
-      const int8_t* a = act.qs + b * kQuantKBlockSize + i * 16u;
-      const float as = act.scales[b * 8u + i / 2u];
-      acc[i & 1u] = vfmaq_n_f32(acc[i & 1u], DotS8x16(u.w[i], a), u.scale[i] * as);
-      if constexpr (std::is_same_v<Block, BlockQ2_K>) {
-        acc[i & 1u] = vfmaq_n_f32(acc[i & 1u], DotS8x16(vdupq_n_s8(1), a), u.min[i] * as);
+// Adds the products of weights 4 * lane to 4 * lane + 3 of w with 4 activations of each token.
+template <int lane>
+inline void NeonAddFour(int32x4_t sum[2], int8x16_t w, const int8_t* a) noexcept {
+  const int8x16_t a0 = vld1q_s8(a);
+  const int8x16_t a1 = vld1q_s8(a + 16);
+#if defined(__ARM_FEATURE_DOTPROD)
+  sum[0] = vdotq_laneq_s32(sum[0], a0, w, lane);
+  sum[1] = vdotq_laneq_s32(sum[1], a1, w, lane);
+#else
+  const int8x8_t four = vreinterpret_s8_s32(vdup_laneq_s32(vreinterpretq_s32_s8(w), lane));
+  const auto dot = [&](int8x16_t v) {  // for the 4 tokens of v
+    return vpaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(v), four)), vpaddlq_s16(vmull_s8(vget_high_s8(v), four)));
+  };
+  sum[0] = vaddq_s32(sum[0], dot(a0));
+  sum[1] = vaddq_s32(sum[1], dot(a1));
+#endif
+}
+
+template <typename Block, bool kMins, bool kPer16>
+inline void NeonDotPanel(const void* row, const Int8Panel& act, size_t k, float* out) noexcept {
+  constexpr size_t kLanes = kPer16 ? 16u : 8u;
+  float32x4_t acc[kLanes][2];  // the lanes of NeonDotRow, for 8 tokens each
+  for (auto& a : acc) a[0] = a[1] = vdupq_n_f32(0.0f);
+  NeonForEach256<Block>(row, k, [&](const NeonWeights256& u, size_t first, size_t groups) {
+    for (size_t i = 0; i < groups * kLanes / 8u; ++i) {
+      int32x4_t sum[2] = {vdupq_n_s32(0), vdupq_n_s32(0)};
+      constexpr size_t kHalves = kPer16 ? 1u : 2u;
+      for (size_t h = 0; h < kHalves; ++h) {
+        const int8x16_t w = u.w[i * kHalves + h];
+        const int8_t* a = act.qs + (first * 2u + i * kHalves + h) * 16u * kInt8PanelRows;
+        NeonAddFour<0>(sum, w, a);
+        NeonAddFour<1>(sum, w, a + 32);
+        NeonAddFour<2>(sum, w, a + 64);
+        NeonAddFour<3>(sum, w, a + 96);
+      }
+      const float* scales = act.scales + (first + (kPer16 ? i / 2u : i)) * kInt8PanelRows;
+      const float* sums = kPer16 ? act.half_sums + (first * 2u + i) * kInt8PanelRows
+                                 : act.sums + (first + i) * kInt8PanelRows;
+      for (size_t h = 0; h < 2u; ++h) {
+        const float32x4_t scale = vmulq_n_f32(vld1q_f32(scales + 4u * h), u.scale[i]);
+        acc[i][h] = vfmaq_f32(acc[i][h], scale, vcvtq_f32_s32(sum[h]));
+        if constexpr (kMins) acc[i][h] = vfmaq_f32(acc[i][h], vdupq_n_f32(u.min[i]), vld1q_f32(sums + 4u * h));
       }
     }
+  });
+  for (size_t h = 0; h < 2u; ++h) {
+    for (size_t n = kLanes / 2u; n >= 4u; n /= 2u) {
+      for (size_t i = 0; i < n; ++i) acc[i][h] = vaddq_f32(acc[i][h], acc[n + i][h]);
+    }
+    // The order of vaddvq_f32.
+    vst1q_f32(out + 4u * h, vaddq_f32(vaddq_f32(acc[0][h], acc[1][h]), vaddq_f32(acc[2][h], acc[3][h])));
   }
-  return vaddvq_f32(vaddq_f32(acc[0], acc[1]));
+}
+
+template <bool kHasMins, bool kIsPer16>
+struct NeonTraits {
+  static constexpr bool kMins = kHasMins;
+  static constexpr bool kPer16 = kIsPer16;
+};
+
+// Calls fn with a null pointer to the block type and the traits of a format, or returns otherwise.
+template <typename Result, typename Fn>
+inline Result VisitNeonFormat(DataType dt, Result otherwise, Fn&& fn) noexcept {
+  switch (dt) {
+    case DataType::Q8_0:
+      return fn(static_cast<const BlockQ8_0*>(nullptr), NeonTraits<false, false>());
+    case DataType::Q4_0:
+      return fn(static_cast<const BlockQ4_0*>(nullptr), NeonTraits<true, false>());
+    case DataType::Q4_1:
+      return fn(static_cast<const BlockQ4_1*>(nullptr), NeonTraits<true, false>());
+    case DataType::Q5_0:
+      return fn(static_cast<const BlockQ5_0*>(nullptr), NeonTraits<true, false>());
+    case DataType::Q5_1:
+      return fn(static_cast<const BlockQ5_1*>(nullptr), NeonTraits<true, false>());
+    case DataType::IQ4_NL:
+      return fn(static_cast<const BlockIQ4_NL*>(nullptr), NeonTraits<false, false>());
+    case DataType::MXFP4:
+      return fn(static_cast<const BlockMXFP4*>(nullptr), NeonTraits<false, false>());
+    case DataType::Q4_K:
+      return fn(static_cast<const BlockQ4_K*>(nullptr), NeonTraits<true, false>());
+    case DataType::Q5_K:
+      return fn(static_cast<const BlockQ5_K*>(nullptr), NeonTraits<true, false>());
+    case DataType::Q6_K:
+      return fn(static_cast<const BlockQ6_K*>(nullptr), NeonTraits<false, true>());
+    case DataType::Q2_K:
+      return fn(static_cast<const BlockQ2_K*>(nullptr), NeonTraits<true, true>());
+    case DataType::Q3_K:
+      return fn(static_cast<const BlockQ3_K*>(nullptr), NeonTraits<false, true>());
+    case DataType::IQ4_XS:
+      return fn(static_cast<const BlockIQ4_XS*>(nullptr), NeonTraits<false, false>());
+    default:
+      return VisitIqBlock(dt, otherwise, [&](auto* block) { return fn(block, NeonTraits<false, true>()); });
+  }
 }
 
 inline float VecDotInt8NeonImpl(DataType weight_type, const void* row, const Int8Row& act, size_t k) noexcept {
-  switch (weight_type) {
-    case DataType::Q8_0:
-      return NeonDotBlocks32<BlockQ8_0>(
-          row, act, k, [](const BlockQ8_0& b) { return int8x16x2_t{{vld1q_s8(b.qs), vld1q_s8(b.qs + 16)}}; },
-          [](const BlockQ8_0&, float) { return 0.0f; });
-    case DataType::Q4_0:
-      return NeonDotBlocks32<BlockQ4_0>(
-          row, act, k, [](const BlockQ4_0& b) { return NeonNibbles(b.qs); },
-          [](const BlockQ4_0&, float d) { return -8.0f * d; });
-    case DataType::Q4_1:
-      return NeonDotBlocks32<BlockQ4_1>(
-          row, act, k, [](const BlockQ4_1& b) { return NeonNibbles(b.qs); },
-          [](const BlockQ4_1& b, float) { return NeonHalfToFloat(b.m); });
-    case DataType::Q5_0:
-      return NeonDotBlocks32<BlockQ5_0>(
-          row, act, k, [](const BlockQ5_0& b) { return NeonNibblesWithHighBits(b.qs, b.qh); },
-          [](const BlockQ5_0&, float d) { return -16.0f * d; });
-    case DataType::Q5_1:
-      return NeonDotBlocks32<BlockQ5_1>(
-          row, act, k, [](const BlockQ5_1& b) { return NeonNibblesWithHighBits(b.qs, b.qh); },
-          [](const BlockQ5_1& b, float) { return NeonHalfToFloat(b.m); });
-    case DataType::Q4_K:
-      return NeonDotBlocksK<BlockQ4_K>(row, act, k);
-    case DataType::Q5_K:
-      return NeonDotBlocksK<BlockQ5_K>(row, act, k);
-    case DataType::Q6_K:
-      return NeonDotBlocksQ6K(row, act, k);
-    case DataType::Q2_K:
-      return NeonDotBlocks256<BlockQ2_K>(row, act, k);
-    case DataType::Q3_K:
-      return NeonDotBlocks256<BlockQ3_K>(row, act, k);
-    case DataType::IQ4_NL:
-      return NeonDotBlocks32<BlockIQ4_NL>(
-          row, act, k, [](const BlockIQ4_NL& b) { return NeonIq4Lookup(b.qs); },
-          [](const BlockIQ4_NL&, float) { return 0.0f; });
-    case DataType::MXFP4:
-      return NeonDotBlocks32<BlockMXFP4>(
-          row, act, k, [](const BlockMXFP4& b) { return NeonLookup32(b); },
-          [](const BlockMXFP4&, float) { return 0.0f; });
-    case DataType::IQ4_XS:
-      return NeonDotBlocks256<BlockIQ4_XS>(row, act, k);
-    case DataType::IQ1_S:
-    case DataType::IQ1_M:
-    case DataType::IQ2_XXS:
-    case DataType::IQ2_XS:
-    case DataType::IQ2_S:
-    case DataType::IQ3_XXS:
-    case DataType::IQ3_S:
-    case DataType::TQ1_0:
-    case DataType::TQ2_0:
-      return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
-        return NeonDotBlocks256<std::remove_const_t<std::remove_pointer_t<decltype(block)>>>(row, act, k);
-      });
-    default:
-      return 0.0f;
-  }
+  return VisitNeonFormat(weight_type, 0.0f, [&](auto* block, auto traits) {
+    using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
+    return NeonDotRow<Block, decltype(traits)::kMins, decltype(traits)::kPer16>(row, act, k);
+  });
+}
+
+inline void VecDotInt8PanelNeonImpl(DataType weight_type, const void* row, const Int8Panel& act, size_t k,
+                                    float* out) noexcept {
+  VisitNeonFormat(weight_type, false, [&](auto* block, auto traits) {
+    using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
+    NeonDotPanel<Block, decltype(traits)::kMins, decltype(traits)::kPer16>(row, act, k, out);
+    return true;
+  });
 }
 
 inline void QuantizeInt8RowNeonImpl(const float* src, size_t k, int8_t* qs, float* scales, float* sums) noexcept {

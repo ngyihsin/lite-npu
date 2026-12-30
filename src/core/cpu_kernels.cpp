@@ -424,9 +424,17 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
   const auto* x_base = reinterpret_cast<const float*>(BytePtr(x));
   auto* y_base = reinterpret_cast<float*>(MutBytePtr(out));
 
+  // Tokens are handled in tiles of up to 8, so that a weight row is only read, and in int8 panels only unpacked, once
+  // for all of them.
+  constexpr size_t kTile = kInt8PanelRows;
+  constexpr size_t kMinPanelTokens = 4;  // below this, one token at a time is faster
+  const size_t tiles = (m + kTile - 1u) / kTile;
+  const auto tile_tokens = [&](size_t t) noexcept { return std::min<size_t>(m - t * kTile, kTile); };
+
   // Round each activation row to int8 once, then use integer dot products for every weight row.
   const bool int8_act = UseInt8Activations(w.dtype, k);
   const size_t x_blocks = k / kQuantBlockSize;
+  const size_t tile_scales = x_blocks * kTile;
   // Generating needs one row at a time, so keep usual row sizes on the stack instead of allocating.
   constexpr size_t kStackElems = 8192;
   int8_t stack_qs[kStackElems];
@@ -438,68 +446,92 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
   int8_t* act_qs = stack_qs;
   float* act_scales = stack_scales;
   float* act_sums = stack_sums;
-  if (int8_act && static_cast<size_t>(m) * k > kStackElems) {
-    heap_qs.resize(static_cast<size_t>(m) * k);
-    heap_scales.resize(static_cast<size_t>(m) * x_blocks);
-    heap_sums.resize(heap_scales.size());
-    act_qs = heap_qs.data();
+  if (int8_act && (m >= kMinPanelTokens || static_cast<size_t>(m) * k > kStackElems)) {
+    constexpr size_t kAlign = 64;  // the panel kernels are about 10% slower when loads cross cache lines
+    heap_qs.resize(tiles * kTile * k + kAlign);
+    heap_scales.resize(tiles * tile_scales);
+    heap_sums.resize(tiles * tile_scales * 3u);  // sums, then half sums
+    act_qs = heap_qs.data() + (kAlign - reinterpret_cast<uintptr_t>(heap_qs.data()) % kAlign) % kAlign;
     act_scales = heap_scales.data();
     act_sums = heap_sums.data();
   }
+  const auto round_row = [&](size_t row_m, int8_t* qs, float* scales, float* sums) noexcept {
+    QuantizeInt8Row(x_base + row_m * k, k, qs, scales, sums);
+    return Int8Row{qs, scales, sums};
+  };
   if (int8_act) {
-    const double round_ns = DotNsPerElem() * static_cast<double>(k);
-    ParallelFor(pool, m, MinChunkItems(round_ns), [&](size_t m_begin, size_t m_end) {
-      for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
-        QuantizeInt8Row(x_base + row_m * k, k, act_qs + row_m * k, act_scales + row_m * x_blocks,
-                        act_sums + row_m * x_blocks);
+    const double round_ns = DotNsPerElem() * static_cast<double>(k) * static_cast<double>(std::min<size_t>(m, kTile));
+    ParallelFor(pool, tiles, MinChunkItems(round_ns), [&](size_t t_begin, size_t t_end) {
+      std::vector<int8_t> qs;
+      std::vector<float> scales;
+      std::vector<float> sums;
+      for (size_t t = t_begin; t < t_end; ++t) {
+        const size_t tokens = tile_tokens(t);
+        int8_t* tile_qs = act_qs + t * kTile * k;
+        float* tile_scale = act_scales + t * tile_scales;
+        float* tile_sum = act_sums + t * tile_scales * 3u;
+        if (tokens < kMinPanelTokens) {
+          for (size_t i = 0; i < tokens; ++i) {
+            round_row(t * kTile + i, tile_qs + i * k, tile_scale + i * x_blocks, tile_sum + i * x_blocks);
+          }
+          continue;
+        }
+        qs.resize(kTile * k);
+        scales.resize(tile_scales);
+        sums.resize(tile_scales);
+        Int8Row rows[kTile];
+        for (size_t i = 0; i < tokens; ++i) {
+          rows[i] = round_row(t * kTile + i, qs.data() + i * k, scales.data() + i * x_blocks, sums.data() + i * x_blocks);
+        }
+        PackInt8Panel(rows, tokens, k, tile_qs, tile_scale, tile_sum, tile_sum + tile_scales);
       }
     });
   }
-  const auto dot = [&](const uint8_t* w_row, size_t row_m) noexcept {
-    if (int8_act) {
-      const Int8Row act{act_qs + row_m * k, act_scales + row_m * x_blocks, act_sums + row_m * x_blocks};
-      return VecDotInt8(w.dtype, w_row, act, k);
+
+  // One weight row with every token of tile t.
+  const auto dot_tile = [&](size_t row_n, size_t t) noexcept {
+    const uint8_t* w_row = w_base + row_n * w_stride;
+    const size_t tokens = tile_tokens(t);
+    float* y = y_base + t * kTile * n + row_n;
+    const int8_t* tile_qs = act_qs + t * kTile * k;
+    const float* tile_scale = act_scales + t * tile_scales;
+    const float* tile_sum = act_sums + t * tile_scales * 3u;
+    if (int8_act && tokens >= kMinPanelTokens) {
+      float dots[kTile];
+      VecDotInt8Panel(w.dtype, w_row, {tile_qs, tile_scale, tile_sum, tile_sum + tile_scales}, k, dots);
+      for (size_t i = 0; i < tokens; ++i) y[i * n] = dots[i];
+      return;
     }
-    return VecDotToF32(w.dtype, w_row, x_base + row_m * k, k);
+    for (size_t i = 0; i < tokens; ++i) {
+      y[i * n] = int8_act ? VecDotInt8(w.dtype, w_row,
+                                       {tile_qs + i * k, tile_scale + i * x_blocks, tile_sum + i * x_blocks}, k)
+                          : VecDotToF32(w.dtype, w_row, x_base + (t * kTile + i) * k, k);
+    }
   };
 
-  const double dot_ns = DotNsPerElem(int8_act) * static_cast<double>(k);
-  const size_t min_n_chunk = MinChunkItems(dot_ns * static_cast<double>(m));
-
+  const double token_ns = DotNsPerElem(int8_act) * static_cast<double>(k) *
+                          (int8_act && m >= kMinPanelTokens ? 0.35 : 1.0);
+  const size_t min_n_chunk = MinChunkItems(token_ns * static_cast<double>(m));
   if (m == 1u) {
     ParallelFor(pool, n, min_n_chunk, [&](size_t n_begin, size_t n_end) {
       for (size_t row_n = n_begin; row_n < n_end; ++row_n) {
         const uint8_t* w_row = w_base + row_n * w_stride;
-        y_base[row_n] = dot(w_row, 0);
+        y_base[row_n] = int8_act ? VecDotInt8(w.dtype, w_row, {act_qs, act_scales, act_sums}, k)
+                                 : VecDotToF32(w.dtype, w_row, x_base, k);
       }
     });
-    return HTP_STATUS_OK;
-  }
-
-  // Prefill (m > 1): partition output rows n across threads and tile m so each weight row
-  // stays hot in L1 cache across up to kMTile prompt tokens.
-  if (n >= min_n_chunk * 2u || m < 4u) {
-    constexpr uint32_t kMTile = 8u;
+  } else if (n >= min_n_chunk * 2u || tiles == 1u) {
     ParallelFor(pool, n, min_n_chunk, [&](size_t n_begin, size_t n_end) {
-      for (uint32_t m0 = 0; m0 < m; m0 += kMTile) {
-        const uint32_t m1 = std::min<uint32_t>(m0 + kMTile, m);
-        for (size_t row_n = n_begin; row_n < n_end; ++row_n) {
-          const uint8_t* w_row = w_base + row_n * w_stride;
-          for (uint32_t row_m = m0; row_m < m1; ++row_m) {
-            y_base[static_cast<size_t>(row_m) * n + row_n] = dot(w_row, row_m);
-          }
-        }
+      for (size_t t = 0; t < tiles; ++t) {
+        for (size_t row_n = n_begin; row_n < n_end; ++row_n) dot_tile(row_n, t);
       }
     });
   } else {
-    // Tall/narrow case (large m, small n): parallelize across m rows.
-    ParallelFor(pool, m, MinChunkItems(dot_ns * static_cast<double>(n)), [&](size_t m_begin, size_t m_end) {
-      for (size_t row_m = m_begin; row_m < m_end; ++row_m) {
-        float* y_row = y_base + row_m * n;
-        for (uint32_t row_n = 0; row_n < n; ++row_n) {
-          const uint8_t* w_row = w_base + static_cast<size_t>(row_n) * w_stride;
-          y_row[row_n] = dot(w_row, row_m);
-        }
+    // Few weight rows and many tokens: divide the tokens instead.
+    const double tile_ns = token_ns * static_cast<double>(n) * static_cast<double>(kTile);
+    ParallelFor(pool, tiles, MinChunkItems(tile_ns), [&](size_t t_begin, size_t t_end) {
+      for (size_t t = t_begin; t < t_end; ++t) {
+        for (size_t row_n = 0; row_n < n; ++row_n) dot_tile(row_n, t);
       }
     });
   }

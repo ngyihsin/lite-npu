@@ -8,4 +8,9 @@ float VecDotInt8NeonDotProd(DataType weight_type, const void* weight_row, const 
   return VecDotInt8NeonImpl(weight_type, weight_row, act, k_elems);
 }
 
+void VecDotInt8PanelNeonDotProd(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                                float out[kInt8PanelRows]) noexcept {
+  VecDotInt8PanelNeonImpl(weight_type, weight_row, act, k_elems, out);
+}
+
 }  // namespace litenpu::core

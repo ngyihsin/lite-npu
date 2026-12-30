@@ -91,7 +91,7 @@ TEST_CASE(GgufRoundtripAndPrefillVsStepKvCacheEquivalence) {
         hex_ctx->GetLogits(MutableFloatSlice(step_logits.data(), step_logits.size()))));
 
     for (uint32_t i = 0; i < mi.vocab_size; ++i) {
-      EXPECT_NEAR(prefill_logits[i], step_logits[i], 1e-4);
+      EXPECT_EQ(prefill_logits[i], step_logits[i]);  // rounding activations would magnify any difference
     }
 
     // 3. Hexagon NPU vs CPU backend parity on identical GGUF model.
