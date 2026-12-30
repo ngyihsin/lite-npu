@@ -1,5 +1,6 @@
 #include "core/internal_factories.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <new>
@@ -134,7 +135,7 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 };
 
 class CpuComputeGraph final
-    : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt> {
+    : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt> {
  public:
   CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
       : device_(std::move(device)), pool_(pool) {}
@@ -317,20 +318,38 @@ class CpuComputeGraph final
                                                   ITensor* v_cache,
                                                   FlashAttnParams params,
                                                   ITensor** out_tensor) override {
+    FlashAttnExParams p{};
+    p.start_pos = params.start_pos;
+    p.kv_len = params.kv_len;
+    p.scale = params.scale;
+    p.causal = params.causal;
+    return FlashAttentionEx(q, k_cache, v_cache, &p, out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FlashAttentionEx(ITensor* q,
+                                                    ITensor* k_cache,
+                                                    ITensor* v_cache,
+                                                    FlashAttnExParams* params,
+                                                    ITensor** out_tensor) override {
     XPCOM_ENSURE_ARG_POINTER(q);
     XPCOM_ENSURE_ARG_POINTER(k_cache);
     XPCOM_ENSURE_ARG_POINTER(v_cache);
+    XPCOM_ENSURE_ARG_POINTER(params);
     XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    FlashAttnExParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
     TensorDesc qd{};
     XPCOM_TRY(q->GetDesc(&qd));
     TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, qd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
     XPCOM_TRY(CreateNodeTensor(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN;
-    desc.params[0] = params.start_pos;
-    desc.params[1] = params.kv_len;
-    desc.params[2] = PackFloatParam(params.scale);
-    desc.params[3] = static_cast<int32_t>(params.causal);
+    desc.params[0] = p.start_pos;
+    desc.params[1] = p.kv_len;
+    desc.params[2] = PackFloatParam(p.scale);
+    desc.params[3] = static_cast<int32_t>(p.causal);
+    desc.params[4] = static_cast<int32_t>(std::min<uint32_t>(p.window, INT32_MAX));
     RecordOpWithDesc(desc, {q, k_cache, v_cache}, {*out_tensor});
     return xpcom::Result::Ok;
   }

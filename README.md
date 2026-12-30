@@ -168,7 +168,11 @@ The error is measured against the same model with `F32` weights, so it includes 
 
 After a shift, the remaining tokens still carry some influence of the dropped ones, so the output can differ from that of the shorter text.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+### Sliding-window attention
+
+If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
+
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

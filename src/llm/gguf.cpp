@@ -977,6 +977,10 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     w.WriteKvString(arch + ".rope.scaling.type", cfg.rope_scaling_type);
     ++n_kv;
   }
+  if (cfg.sliding_window != 0u) {
+    w.WriteKvU32(arch + ".attention.sliding_window", cfg.sliding_window);
+    ++n_kv;
+  }
   w.WriteKvStringArray("tokenizer.ggml.tokens", vocab);
   ++n_kv;
   w.WriteKvI32("tokenizer.ggml.bos_token_id", cfg.bos_token_id);

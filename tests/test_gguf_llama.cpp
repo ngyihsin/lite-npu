@@ -1555,6 +1555,115 @@ TEST_CASE(ShiftedKvCacheMatchesShorterText) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
+// With one layer, a model with a window must give the same logits as one that never saw the older tokens.
+TEST_CASE(SlidingWindowIgnoresOlderTokens) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      auto dev = sdk::CreateDevice(rt.Get(), backend);
+      const std::vector<int32_t> text = {1, 5, 9, 13, 4, 8, 22, 31, 17, 40};
+      const auto logits = [&](const char* arch, uint32_t window, size_t skip, size_t batch) {
+        llm::SyntheticLlamaConfig cfg{};
+        cfg.architecture = arch;
+        cfg.n_layers = 1;
+        cfg.weight_type = DataType::F32;
+        cfg.sliding_window = window;
+        const auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+        auto model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+        std::vector<float> out;
+        EXPECT_TRUE(model != nullptr);
+        if (!model) return out;
+        auto ctx = MakeKvContext(model.Get(), DataType::F32, DataType::F32);
+        for (size_t i = skip; i < text.size(); i += batch) {
+          const auto first = text.begin() + static_cast<std::ptrdiff_t>(i);
+          const auto n = static_cast<std::ptrdiff_t>(std::min(batch, text.size() - i));
+          out = EvalForLogits(ctx.Get(), std::vector<int32_t>(first, first + n), cfg.vocab_size);
+        }
+        return out;
+      };
+      const auto full = logits("llama", 0, 0, 10);
+      for (size_t batch : {size_t{1}, size_t{4}, size_t{10}}) {
+        const auto windowed = logits("llama", 4, 0, batch);
+        EXPECT_TRUE(WorstDifference(windowed, logits("llama", 0, 6, 4)) < 1e-4);
+        EXPECT_TRUE(WorstDifference(windowed, full) > 0.01);
+      }
+      EXPECT_TRUE(logits("llama", 10, 0, 10) == full);  // wide enough for everything
+      EXPECT_TRUE(logits("qwen2", 4, 0, 10) == logits("qwen2", 0, 0, 10));  // ignored for Qwen
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(FlashAttentionExChecksItsArguments) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      auto dev = sdk::CreateDevice(rt.Get(), backend);
+      const uint32_t dim = 8, len = 5;
+      const auto make = [&](uint32_t n, float f) {
+        std::vector<float> data(size_t{dim} * n);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = std::sin(static_cast<float>(i) * f);
+        const TensorDesc desc = TensorDesc::Make3D(DataType::F32, dim, 1, n);
+        xpcom::ComPtr<IDeviceBuffer> buffer;
+        xpcom::ComPtr<ITensor> tensor;
+        EXPECT_EQ(dev->AllocateBuffer(desc.ByteSize(), 0u, buffer.Put()), xpcom::Result::Ok);
+        EXPECT_EQ(dev->CreateTensor(desc, buffer.Get(), tensor.Put()), xpcom::Result::Ok);
+        EXPECT_EQ(tensor->WriteData(xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(data.data()),
+                                                     data.size() * sizeof(float))),
+                  xpcom::Result::Ok);
+        return tensor;
+      };
+      auto q = make(1, 0.7f);
+      auto k = make(len, 0.3f);
+      auto v = make(len, 0.9f);
+      // A null params runs the original FlashAttention.
+      const auto run = [&](FlashAttnExParams* params) {
+        xpcom::ComPtr<IComputeGraph> graph;
+        EXPECT_EQ(dev->CreateGraph(graph.Put()), xpcom::Result::Ok);
+        xpcom::ComPtr<ITensor> result;
+        if (params != nullptr) {
+          auto ext = xpcom::QueryInterface<IAttentionExt>(graph.Get());
+          EXPECT_TRUE(ext != nullptr);
+          EXPECT_EQ(ext->FlashAttentionEx(q.Get(), k.Get(), v.Get(), params, result.Put()), xpcom::Result::Ok);
+        } else {
+          FlashAttnParams p{};
+          p.start_pos = 4;
+          p.kv_len = 5;
+          EXPECT_EQ(graph->FlashAttention(q.Get(), k.Get(), v.Get(), p, result.Put()), xpcom::Result::Ok);
+        }
+        EXPECT_EQ(graph->Compile(), xpcom::Result::Ok);
+        EXPECT_EQ(graph->Compute(), xpcom::Result::Ok);
+        std::vector<float> out(dim);
+        EXPECT_EQ(result->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(out.data()),
+                                                           out.size() * sizeof(float))),
+                  xpcom::Result::Ok);
+        return out;
+      };
+      const auto full = run(nullptr);
+      FlashAttnExParams p{};
+      p.start_pos = 4;
+      p.kv_len = 5;
+      EXPECT_TRUE(run(&p) == full);
+      p.window = 2;
+      EXPECT_TRUE(run(&p) != full);
+      p.struct_size = offsetof(FlashAttnExParams, window);  // a caller that does not know about windows
+      EXPECT_TRUE(run(&p) == full);
+
+      xpcom::ComPtr<IComputeGraph> graph;
+      EXPECT_EQ(dev->CreateGraph(graph.Put()), xpcom::Result::Ok);
+      auto ext = xpcom::QueryInterface<IAttentionExt>(graph.Get());
+      xpcom::ComPtr<ITensor> result;
+      p.struct_size = 0;
+      EXPECT_EQ(ext->FlashAttentionEx(q.Get(), k.Get(), v.Get(), &p, result.Put()), xpcom::Result::ErrInvalidArg);
+      EXPECT_EQ(ext->FlashAttentionEx(q.Get(), k.Get(), v.Get(), nullptr, result.Put()),
+                xpcom::Result::ErrInvalidPointer);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
 TEST_CASE(TruncateSaveAndLoadKvCache) {
   {
     auto rt = sdk::AcquireRuntime();

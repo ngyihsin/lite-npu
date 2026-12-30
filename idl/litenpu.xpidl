@@ -26,6 +26,7 @@ interface IChatTemplateExt;
 interface IGenerationExt;
 interface IModelContextExt;
 interface IKvCacheExt;
+interface IAttentionExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -290,4 +291,11 @@ interface IKvCacheExt : ISupports {
   /// Fails with ErrInvalidArg if they are not or the data is damaged, and with ErrOutOfRange if the tokens do
   /// not fit. The context is unchanged after these errors.
   Result LoadState(in ByteSlice state);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph.
+[uuid("8f10a100-1111-4000-8000-000000000018")]
+interface IAttentionExt : ISupports {
+  /// FlashAttention with more options. Fields beyond params->struct_size take their defaults.
+  Result FlashAttentionEx(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in FlashAttnExParams* params, out ITensor* out_tensor);
 };

@@ -150,27 +150,32 @@ bool SavePromptCache(litenpu::IInferenceContext* ctx, const std::string& path) {
 }
 
 // Lays out the conversation. If it takes more than max_tokens, forgets the oldest turns until it takes at most
-// half of that, so that this is not needed again right away. Keeps the system message and the last message.
+// half of that, so that this is not needed again right away. Keeps the system message and the last message. If
+// even those do not fit, forgets nothing.
 xpcom::Result FormatToFit(litenpu::IModel* model,
                           const std::string& format,
                           size_t max_tokens,
                           std::vector<Turn>& turns,
                           std::vector<int32_t>& tokens) {
   using litenpu::ChatRole;
+  std::vector<Turn> kept = turns;
   size_t limit = max_tokens;
   size_t dropped = 0;
   for (;;) {
     std::vector<litenpu::ChatMessage> messages;
-    for (const Turn& t : turns) messages.push_back({t.role, t.text});
+    for (const Turn& t : kept) messages.push_back({t.role, t.text});
     const xpcom::Result hr = litenpu::sdk::FormatChatToVector(model, messages, tokens, format);
-    const size_t first = turns[0].role == ChatRole::System ? 1u : 0u;
-    if (xpcom::Failed(hr) || tokens.size() <= limit || turns.size() < first + 3u) {
-      if (dropped > 0u) std::cerr << "(forgot the " << dropped << " oldest messages to make room)\n";
+    const size_t first = kept[0].role == ChatRole::System ? 1u : 0u;
+    if (xpcom::Failed(hr) || tokens.size() <= limit || kept.size() < first + 3u) {
+      if (xpcom::Succeeded(hr) && dropped > 0u && tokens.size() <= max_tokens) {
+        std::cerr << "(forgot the " << dropped << " oldest messages to make room)\n";
+        turns = std::move(kept);
+      }
       return hr;
     }
     limit = max_tokens / 2u;
-    turns.erase(turns.begin() + static_cast<std::ptrdiff_t>(first),
-                turns.begin() + static_cast<std::ptrdiff_t>(first + 2u));  // a message and its answer
+    kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(first),
+               kept.begin() + static_cast<std::ptrdiff_t>(first + 2u));  // a message and its answer
     dropped += 2u;
   }
 }
