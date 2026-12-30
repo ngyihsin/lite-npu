@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -122,12 +123,85 @@ class ReplyPrinter {
   bool open_ = false;
 };
 
+struct SamplingOptions {
+  litenpu::SamplerParams params{};
+  std::vector<std::string> dry_breakers = {"\n", ":", "\"", "*"};
+  std::vector<litenpu::TokenBias> logit_bias;
+  uint32_t mirostat = 0;  // 1 or 2 = instead of the samplers in order
+  std::vector<litenpu::SamplerKind> order = {
+      litenpu::SamplerKind::Penalties, litenpu::SamplerKind::Dry,  litenpu::SamplerKind::TopNSigma,
+      litenpu::SamplerKind::TopK,      litenpu::SamplerKind::TypicalP, litenpu::SamplerKind::TopP,
+      litenpu::SamplerKind::MinP,      litenpu::SamplerKind::Xtc,  litenpu::SamplerKind::Temperature};
+
+  SamplingOptions() {
+    params.temperature = 0.0f;
+    params.min_p = 0.0f;
+  }
+};
+
+// Reads names such as "top_k;temperature".
+bool ParseSamplerOrder(const std::string& text, std::vector<litenpu::SamplerKind>& out) {
+  using litenpu::SamplerKind;
+  out.clear();
+  for (size_t begin = 0; begin <= text.size();) {
+    const size_t end = std::min(text.find(';', begin), text.size());
+    std::string name = text.substr(begin, end - begin);
+    for (char& c : name) c = c == '-' ? '_' : c;
+    begin = end + 1u;
+    bool found = false;
+    for (const auto& [known, kind] :
+         {std::pair{"penalties", SamplerKind::Penalties}, std::pair{"dry", SamplerKind::Dry},
+          std::pair{"top_n_sigma", SamplerKind::TopNSigma}, std::pair{"top_k", SamplerKind::TopK},
+          std::pair{"typ_p", SamplerKind::TypicalP}, std::pair{"typical_p", SamplerKind::TypicalP},
+          std::pair{"top_p", SamplerKind::TopP}, std::pair{"min_p", SamplerKind::MinP},
+          std::pair{"xtc", SamplerKind::Xtc}, std::pair{"temperature", SamplerKind::Temperature}}) {
+      if (name == known) {
+        out.push_back(kind);
+        found = true;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+// Puts the samplers together in the same way as llama.cpp.
+xpcom::ComPtr<litenpu::ISamplerChain> MakeSampler(litenpu::IModel* model, const SamplingOptions& options) {
+  using litenpu::SamplerKind;
+  const std::vector<xpcom::StringView> breakers(options.dry_breakers.begin(), options.dry_breakers.end());
+  std::vector<litenpu::SamplerParams> samplers;
+  const auto add = [&](SamplerKind kind) {
+    litenpu::SamplerParams p = options.params;
+    p.kind = kind;
+    p.dry_breakers = {breakers.data(), breakers.size()};
+    p.logit_bias = {options.logit_bias.data(), options.logit_bias.size()};
+    if (options.mirostat != 0u) p.dynatemp_range = 0.0f;
+    samplers.push_back(p);
+  };
+  add(SamplerKind::LogitBias);
+  if (options.mirostat != 0u) {
+    add(SamplerKind::Temperature);
+    add(options.mirostat == 1u ? SamplerKind::Mirostat : SamplerKind::MirostatV2);
+  } else {
+    for (const SamplerKind kind : options.order) add(kind);
+    const bool greedy = !options.order.empty() && options.order.back() == SamplerKind::Temperature &&
+                        options.params.temperature <= 0.0f && options.params.dynatemp_range <= 0.0f;
+    add(greedy ? SamplerKind::Greedy : SamplerKind::Distribution);
+  }
+  xpcom::Result hr = xpcom::Result::Ok;
+  std::string error;
+  auto chain = litenpu::sdk::CreateSamplerChain(model, samplers, &hr, &error);
+  if (!chain) std::cerr << "Cannot sample: " << (error.empty() ? xpcom::ResultToString(hr) : error.c_str()) << "\n";
+  return chain;
+}
+
 struct ChatOptions {
   std::string system;
   std::string format;           // a built-in format; empty = the model's own template
   std::string template_source;  // a Jinja template to use instead
   bool thinking = true;
   litenpu::GenerationExParams gen{};
+  SamplingOptions sampling;
   std::vector<std::string> stops;
 };
 
@@ -147,6 +221,15 @@ void PrintUsage(const char* argv0) {
       << "  --mlock                   Keep the weights in RAM (CPU)\n"
       << "  --temp <t> --top-k <n> --top-p <p> --min-p <p> --seed <n>\n"
       << "  --repeat-penalty <x> --repeat-last-n <n> --freq-penalty <x> --pres-penalty <x>\n"
+      << "  --top-n-sigma <n> --typical <p> --xtc-probability <p> --xtc-threshold <p>\n"
+      << "  --dynatemp-range <t> --dynatemp-exp <x>      Vary the temperature with the entropy\n"
+      << "  --dry-multiplier <x> --dry-base <x> --dry-allowed-length <n> --dry-penalty-last-n <n>\n"
+      << "  --dry-sequence-breaker <text>   Instead of newline, colon, quote and asterisk (repeatable);\n"
+      << "                            'none' = no breakers\n"
+      << "  --mirostat <0|1|2> --mirostat-ent <tau> --mirostat-lr <eta>   Instead of the samplers above\n"
+      << "  --logit-bias <id><+/-x>   Change the logit of a token, such as 42-1.5; 42-inf bans it (repeatable)\n"
+      << "  --samplers <names>        Which to use and in what order, by default penalties;dry;top_n_sigma;\n"
+      << "                            top_k;typ_p;top_p;min_p;xtc;temperature\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
       << "Chat:\n"
       << "  --chat                    Talk to the model; reads messages from standard input\n"
@@ -171,6 +254,22 @@ bool ParseFloat(const char* s, float& out) {
   char* end = nullptr;
   out = std::strtof(s, &end);
   return end != s && *end == '\0' && std::isfinite(out);
+}
+
+// Reads a token ID with a signed number, such as "42-1.5" or "42-inf".
+bool ParseLogitBias(const std::string& text, litenpu::TokenBias& out) {
+  const size_t sign = text.find_first_of("+-");
+  uint64_t id = 0;
+  if (sign == std::string::npos ||
+      !ParseUint(text.substr(0, sign).c_str(), std::numeric_limits<int32_t>::max(), id)) {
+    return false;
+  }
+  out.token_id = static_cast<int32_t>(id);
+  if (text.compare(sign, std::string::npos, "-inf") == 0) {
+    out.bias = -std::numeric_limits<float>::infinity();
+    return true;
+  }
+  return ParseFloat(text.c_str() + sign, out.bias);
 }
 
 // Loads a state saved by an earlier run. Starts without one if there is none or it does not fit.
@@ -624,6 +723,8 @@ int main(int argc, char** argv) {
   ModelLoadExParams load_params{};
   ChatOptions options;
   options.gen.context_keep = 1;
+  SamplerParams& sampling = options.sampling.params;
+  bool own_breakers = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -710,25 +811,62 @@ int main(int argc, char** argv) {
       options.template_source.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
       ok = ok && !options.template_source.empty();
     } else if (arg == "--temp") {
-      f32(options.gen.temperature);
+      f32(sampling.temperature);
       has_temp = true;
     } else if (arg == "--top-k") {
-      u32(options.gen.top_k);
+      u32(sampling.top_k);
     } else if (arg == "--top-p") {
-      f32(options.gen.top_p);
+      f32(sampling.top_p);
     } else if (arg == "--min-p") {
-      f32(options.gen.min_p);
+      f32(sampling.min_p);
     } else if (arg == "--repeat-penalty") {
-      f32(options.gen.repeat_penalty);
-      ok = ok && options.gen.repeat_penalty > 0.0f;
+      f32(sampling.repeat_penalty);
+      ok = ok && sampling.repeat_penalty > 0.0f;
     } else if (arg == "--repeat-last-n") {
-      u32(options.gen.repeat_last_n);
+      u32(sampling.repeat_last_n);
     } else if (arg == "--freq-penalty") {
-      f32(options.gen.frequency_penalty);
+      f32(sampling.frequency_penalty);
     } else if (arg == "--pres-penalty") {
-      f32(options.gen.presence_penalty);
+      f32(sampling.presence_penalty);
+    } else if (arg == "--top-n-sigma") {
+      f32(sampling.top_n_sigma);
+    } else if (arg == "--typical") {
+      f32(sampling.typical_p);
+    } else if (arg == "--xtc-probability") {
+      f32(sampling.xtc_probability);
+    } else if (arg == "--xtc-threshold") {
+      f32(sampling.xtc_threshold);
+    } else if (arg == "--dynatemp-range") {
+      f32(sampling.dynatemp_range);
+    } else if (arg == "--dynatemp-exp") {
+      f32(sampling.dynatemp_exponent);
+    } else if (arg == "--dry-multiplier") {
+      f32(sampling.dry_multiplier);
+    } else if (arg == "--dry-base") {
+      f32(sampling.dry_base);
+    } else if (arg == "--dry-allowed-length") {
+      u32(sampling.dry_allowed_length);
+    } else if (arg == "--dry-penalty-last-n") {
+      u32(sampling.dry_last_n);
+    } else if (arg == "--dry-sequence-breaker") {
+      if (!own_breakers) options.sampling.dry_breakers.clear();
+      own_breakers = true;
+      if (ok && std::strcmp(value, "none") != 0) options.sampling.dry_breakers.emplace_back(value);
+    } else if (arg == "--mirostat") {
+      u32(options.sampling.mirostat);
+      ok = ok && options.sampling.mirostat <= 2u;
+    } else if (arg == "--mirostat-ent") {
+      f32(sampling.mirostat_tau);
+    } else if (arg == "--mirostat-lr") {
+      f32(sampling.mirostat_eta);
+    } else if (arg == "--logit-bias") {
+      TokenBias bias{};
+      ok = ok && ParseLogitBias(value, bias);
+      options.sampling.logit_bias.push_back(bias);
+    } else if (arg == "--samplers") {
+      ok = ok && ParseSamplerOrder(value, options.sampling.order);
     } else if (arg == "--seed") {
-      ok = ok && ParseUint(value, std::numeric_limits<uint64_t>::max(), options.gen.seed);
+      u32(sampling.seed);
     } else if (arg == "--stop") {
       ok = ok && *value != '\0';
       if (ok) options.stops.emplace_back(value);
@@ -744,7 +882,7 @@ int main(int argc, char** argv) {
   }
   if (max_tokens == 0) max_tokens = chat ? 512 : 16;
   if (ctx_len == 0) ctx_len = chat ? 2048 : 256;
-  if (chat && !has_temp) options.gen.temperature = 0.7f;
+  if (chat && !has_temp) sampling.temperature = 0.7f;
   options.gen.max_new_tokens = max_tokens;
   const std::vector<xpcom::StringView> stop_views(options.stops.begin(), options.stops.end());
   options.gen.stop_strings = StringViewSlice(stop_views.data(), stop_views.size());
@@ -856,12 +994,17 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+    auto sampler = MakeSampler(model.Get(), options.sampling);
+    if (!sampler) return 1;
+    options.gen.sampler = sampler.Get();
+
     if (!prompt_cache.empty()) LoadPromptCache(ctx.Get(), prompt_cache);
 
     if (chat) {
       std::cout << "=== Chat ===\n";
       int rc = RunChat(model.Get(), ctx.Get(), options, has_prompt ? &prompt : nullptr);
       if (rc == 0 && !prompt_cache.empty() && !SavePromptCache(ctx.Get(), prompt_cache)) rc = 1;
+      sampler.Reset();
       ctx.Reset();
       model.Reset();
       dev.Reset();

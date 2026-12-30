@@ -20,6 +20,7 @@
 #include "llm/chat_reply.hpp"
 #include "llm/chat_template.hpp"
 #include "llm/sampler.hpp"
+#include "llm/sampler_chain.hpp"
 #include "llm/tokenizer.hpp"
 #include "xpcom/implements.hpp"
 #include "xpcom/slice.hpp"
@@ -487,7 +488,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       cfg.presence_penalty = p.presence_penalty;
       cfg.repeat_last_n = p.repeat_last_n;
       std::mt19937_64 rng(p.seed);
+      if (p.sampler != nullptr) {
+        XPCOM_TRY(p.sampler->Reset());
+        for (size_t i = 0; i < prompt_tokens.length; ++i) XPCOM_TRY(p.sampler->Accept(prompt_tokens.data[i]));
+      }
+      std::vector<TokenCandidate> candidates;
       const auto sample = [&](int32_t* id) {
+        if (p.sampler != nullptr) return SampleWith(p.sampler, candidates, id);
         *id = llm::SampleToken(logits_, kv_tokens_, cfg, rng);
         return xpcom::Result::Ok;
       };
@@ -784,6 +791,25 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
+  xpcom::Result SampleWith(ISampler* sampler, std::vector<TokenCandidate>& buffer, int32_t* out_id) const {
+    buffer.resize(logits_.size());
+    for (size_t i = 0; i < logits_.size(); ++i) buffer[i] = {static_cast<int32_t>(i), logits_[i], 0.0f};
+    TokenCandidates candidates{};
+    candidates.data = buffer.data();
+    candidates.size = buffer.size();
+    XPCOM_TRY(sampler->Apply(&candidates));
+    // An application's own sampler may get this wrong.
+    if (candidates.data == nullptr || candidates.selected < 0 ||
+        static_cast<size_t>(candidates.selected) >= candidates.size) {
+      return xpcom::Result::ErrNotFound;
+    }
+    const int32_t id = candidates.data[candidates.selected].id;
+    if (id < 0 || static_cast<size_t>(id) >= logits_.size()) return xpcom::Result::ErrOutOfRange;
+    XPCOM_TRY(sampler->Accept(id));
+    *out_id = id;
+    return xpcom::Result::Ok;
+  }
+
   // Evaluates new_tokens after the current position, then generates.
   template <typename Sample>
   xpcom::Result RunGeneration(Int32Slice new_tokens,
@@ -948,7 +974,7 @@ class ChatReplyParserImpl final : public xpcom::Implements<ChatReplyParserImpl, 
 };
 
 class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IChatTemplateExExt,
-                                                         IChatReplyExt, IModelContextExt> {
+                                                         IChatReplyExt, IModelContextExt, ISamplerFactoryExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -1073,6 +1099,16 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
     } catch (...) {
       return xpcom::Result::ErrFailure;
     }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateChain(ISamplerChain** out_chain) const override {
+    return llm::CreateSamplerChain(out_chain);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateSampler(SamplerParams* params,
+                                                 ISampler** out_sampler,
+                                                 xpcom::IBuffer** out_error) const override {
+    return llm::CreateSampler(data_->tokenizer, data_->info.vocab_size, params, out_sampler, out_error);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateReplyParser(ChatReplyParams* params,

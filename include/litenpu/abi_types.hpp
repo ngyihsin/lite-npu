@@ -23,6 +23,7 @@
 namespace litenpu {
 
 struct ITensor;
+struct ISampler;
 
 inline constexpr uint32_t kAbiVersion = 1u;
 
@@ -611,6 +612,86 @@ struct StringViewSlice {
   constexpr bool Empty() const noexcept { return length == 0; }
 };
 
+struct TokenCandidate {
+  int32_t id = 0;
+  float logit = 0.0f;
+  float p = 0.0f;  // only some samplers fill it in, and later ones do not keep it up to date
+};
+
+// The tokens that may come next, for ISampler::Apply. The caller owns the array.
+struct TokenCandidates {
+  uint32_t struct_size = sizeof(TokenCandidates);
+  uint32_t sorted = 0;           // 1 = data is in descending order of logit
+  TokenCandidate* data = nullptr;
+  size_t size = 0;               // samplers that drop candidates make it smaller
+  int32_t selected = -1;         // index in data of the token to use; -1 = none selected yet
+  uint32_t reserved = 0;
+};
+
+struct TokenBias {
+  int32_t token_id = 0;
+  float bias = 0.0f;  // added to the logit; minus infinity = never use the token
+};
+
+struct TokenBiasSlice {
+  const TokenBias* data = nullptr;
+  size_t length = 0;
+
+  constexpr TokenBiasSlice() noexcept = default;
+  constexpr TokenBiasSlice(const TokenBias* ptr, size_t len) noexcept : data(ptr), length(len) {}
+  constexpr bool Empty() const noexcept { return length == 0; }
+};
+
+// The samplers of ISamplerFactoryExt::CreateSampler, with the SamplerParams fields that each uses. They work like
+// those of llama.cpp. Only the last four select a token.
+enum class SamplerKind : uint32_t {
+  None = 0,           // not valid
+  Penalties = 1,      // repeat_penalty, frequency_penalty, presence_penalty, repeat_last_n
+  Dry = 2,            // dry_*: lowers tokens that would continue a repeated sequence
+  TopNSigma = 3,      // top_n_sigma
+  TopK = 4,           // top_k
+  TypicalP = 5,       // typical_p, min_keep
+  TopP = 6,           // top_p, min_keep
+  MinP = 7,           // min_p, min_keep
+  Xtc = 8,            // xtc_*, min_keep, seed: sometimes drops all likely tokens but the least likely of them
+  Temperature = 9,    // temperature, dynatemp_*
+  LogitBias = 10,     // logit_bias
+  Greedy = 11,        // the most likely token
+  Distribution = 12,  // seed: a random token, according to the probabilities
+  Mirostat = 13,      // mirostat_*, seed: a random token, with a constant surprise on average
+  MirostatV2 = 14,    // the same, version 2
+};
+
+// For ISamplerFactoryExt::CreateSampler. All of it is read during the call and not kept.
+struct SamplerParams {
+  uint32_t struct_size = sizeof(SamplerParams);
+  SamplerKind kind = SamplerKind::None;
+  uint32_t min_keep = 0;           // never leave fewer candidates than this
+  uint32_t top_k = 40;             // 0 = off
+  float top_p = 0.95f;             // <= 0 or >= 1 = off
+  float min_p = 0.05f;             // <= 0 = off
+  float temperature = 0.8f;        // <= 0 = only the most likely token is left
+  float dynatemp_range = 0.0f;     // the temperature varies by this much either way, with the entropy; <= 0 = off
+  float dynatemp_exponent = 1.0f;
+  float repeat_penalty = 1.0f;     // > 0; 1 = off
+  float frequency_penalty = 0.0f;  // subtracted once per earlier occurrence
+  float presence_penalty = 0.0f;   // subtracted once if the token occurred at all
+  uint32_t repeat_last_n = 64;     // how many accepted tokens the three penalties look back
+  float typical_p = 1.0f;          // <= 0 or >= 1 = off
+  float xtc_probability = 0.0f;    // how often it acts; <= 0 = off
+  float xtc_threshold = 0.1f;      // which tokens are likely; > 0.5 = off
+  float top_n_sigma = 0.0f;        // drop logits this many standard deviations below the highest; <= 0 = off
+  float dry_multiplier = 0.0f;     // 0 = off
+  float dry_base = 1.75f;          // >= 1
+  uint32_t dry_allowed_length = 2;
+  uint32_t dry_last_n = 64;        // how many accepted tokens to search for repeated sequences
+  float mirostat_tau = 5.0f;       // the surprise to aim at, in bits
+  float mirostat_eta = 0.1f;       // how fast it adapts
+  uint32_t seed = 42;
+  StringViewSlice dry_breakers{};  // texts that no repeated sequence crosses
+  TokenBiasSlice logit_bias{};
+};
+
 // Parameters of IGenerationExt::GenerateEx. Always passed by pointer, so fields can be added at the end:
 // the callee reads struct_size bytes and uses the defaults below for the rest.
 struct GenerationExParams {
@@ -630,6 +711,9 @@ struct GenerationExParams {
   StringViewSlice stop_strings{};   // generation ends before the first of these; none may be empty
   uint32_t context_shift = 0;       // 1 = when the context is full, drop older tokens and go on
   uint32_t context_keep = 0;        // how many tokens at the start are never dropped by that
+  // Picks the tokens instead of the fields from temperature to repeat_last_n and seed, which are then not used. Only
+  // borrowed for the call. GenerateEx first resets it and lets it accept the whole prompt, then each token it picked.
+  ISampler* sampler = nullptr;
 };
 
 // Filled in by IKvCacheExt::GetKvCacheStats. Passed by pointer; the caller sets struct_size.
@@ -897,6 +981,15 @@ static_assert(std::is_standard_layout_v<KvCacheStats>);
 static_assert(std::is_trivially_copyable_v<KvCacheStats>);
 static_assert(std::is_standard_layout_v<ContextExParams>);
 static_assert(std::is_trivially_copyable_v<ContextExParams>);
+static_assert(std::is_standard_layout_v<GenerationExParams> && std::is_trivially_copyable_v<GenerationExParams>);
+static_assert(offsetof(GenerationExParams, sampler) == offsetof(GenerationExParams, context_keep) + 4u);
+static_assert(std::is_standard_layout_v<TokenCandidate> && std::is_trivially_copyable_v<TokenCandidate>);
+static_assert(sizeof(TokenCandidate) == 12);
+static_assert(std::is_standard_layout_v<TokenCandidates> && std::is_trivially_copyable_v<TokenCandidates>);
+static_assert(offsetof(TokenCandidates, data) == 8);
+static_assert(std::is_standard_layout_v<TokenBias> && std::is_trivially_copyable_v<TokenBias>);
+static_assert(std::is_standard_layout_v<SamplerParams> && std::is_trivially_copyable_v<SamplerParams>);
+static_assert(offsetof(SamplerParams, dry_breakers) == 96);
 static_assert(std::is_standard_layout_v<ChatMessage>);
 static_assert(std::is_trivially_copyable_v<ChatMessage>);
 static_assert(std::is_trivially_copyable_v<ChatMessageSlice>);
