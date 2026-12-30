@@ -154,6 +154,10 @@ TEST_CASE(NumbersStayWithinTheirLimits) {
       {Limits(R"("maximum": -3.5)", "number"), {"-3.5", "-3.51", "-4", "-100.25"}, {"-3.4", "-3", "0", "3.5"}},
       {Limits(R"("minimum": 0.00001)", "number"), {"0.00001", "0.1", "7.123456789"}, {"0", "0.000009", "-1"}},
       {Limits(R"("maximum": 0, "exclusiveMaximum": 0)", "number"), {"-0.5"}, {"0", "0.0", "-0"}},
+      // Numbers have up to 15 digits, also if larger ones would be allowed.
+      {Limits(R"("minimum": -1e16, "maximum": 1e16)", "number"), {"-999999999999999", "0.5", "999999999999999"}, {"1e16"}},
+      {Limits(R"("minimum": 999999999999998.5)", "number"), {"999999999999999"}, {"999999999999998", "-999999999999999"}},
+      {Limits(R"("maximum": -0.0)", "number"), {"-0.5", "0"}, {"0.5"}},
       {Limits(R"("minimum": 1.5, "maximum": 3.5)", "integer"), {"2", "3"}, {"1", "4", "2.0"}},
       {Limits(R"("exclusiveMinimum": 1, "exclusiveMaximum": 4)", "integer"), {"2", "3"}, {"1", "4"}},
       {Limits(R"("minimum": 1e3)", "integer"), {"1000", "123456789"}, {"999", "1"}},
@@ -357,6 +361,12 @@ TEST_CASE(BadSchemasAreExplained) {
       {R"({"type": "string", "enum": [1]})", "no value is valid"},
       {R"({"type": "integer", "minimum": 5, "maximum": 4})", "no value is valid"},
       {R"({"type": "integer", "exclusiveMinimum": 4, "exclusiveMaximum": 5})", "no value is valid"},
+      {R"({"type": "number", "minimum": 1e16})", "no value is valid"},
+      {R"({"type": "number", "minimum": 1e16, "maximum": 2e16})", "no value is valid"},
+      {R"({"type": "number", "maximum": -1e16})", "no value is valid"},
+      {R"({"type": "number", "exclusiveMinimum": 999999999999999})", "no value is valid"},
+      {R"({"type": "number", "exclusiveMaximum": -999999999999999})", "no value is valid"},
+      {R"({"type": "integer", "minimum": 1e16})", "no value is valid"},
       {R"({"properties": {"a": false}, "required": ["a"]})", "/properties/a: no value is valid"},
       {R"({"additionalProperties": false, "required": ["a"]})", "the property a is required but not allowed"},
       {R"({"$ref": "#/$defs/a"})", "/$ref: there is nothing at #/$defs/a"},
@@ -375,6 +385,13 @@ TEST_CASE(BadSchemasAreExplained) {
   both.json_schema = "{}";
   EXPECT_TRUE(sdk::CreateGrammar(s.model.Get(), both, &hr, &error) == nullptr);
   ExpectContains(error, "only one of grammar and json_schema");
+  for (auto field : {&SamplerParams::grammar, &SamplerParams::json_schema}) {
+    SamplerParams no_data{};
+    (no_data.*field).length = 3;
+    EXPECT_TRUE(sdk::CreateGrammar(s.model.Get(), no_data, &hr, &error) == nullptr);
+    EXPECT_EQ(hr, Result::ErrInvalidArg);
+    ExpectContains(error, "has no data");
+  }
   // An application that was built before these fields existed.
   both.struct_size = offsetof(SamplerParams, json_schema);
   EXPECT_TRUE(sdk::CreateGrammar(s.model.Get(), both, &hr, &error) != nullptr);

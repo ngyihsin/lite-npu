@@ -843,6 +843,8 @@ std::string FindError(const SamplerParams& p, size_t vocab_size) {
     }
     if (std::isnan(b.bias) || b.bias == kInfinity) return "logit_bias: a bias must be a number or minus infinity";
   }
+  if (p.grammar.data == nullptr && p.grammar.length != 0u) return "grammar has no data";
+  if (p.json_schema.data == nullptr && p.json_schema.length != 0u) return "json_schema has no data";
   if (p.grammar_trigger_words.data == nullptr && p.grammar_trigger_words.length != 0u) {
     return "grammar_trigger_words has no data";
   }

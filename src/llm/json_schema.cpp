@@ -194,14 +194,16 @@ std::string Integers(int64_t low, int64_t high) {
   return out;
 }
 
-// A limit of at least 0 for numbers with a fraction.
+// The size of a limit for numbers with a fraction, without its sign.
 struct Decimal {
   int64_t whole = 0;
   std::string fraction;  // without zeros at the end
   bool exclusive = false;
 };
 
+// Sizes above kLargestInteger become that. This is only right for the larger of two limits.
 Decimal ToDecimal(double value, bool exclusive) {
+  value = std::abs(value);
   if (value > static_cast<double>(kLargestInteger)) return {kLargestInteger, "", false};
   std::string text = DoubleToString(value);
   int exponent = 0;
@@ -302,13 +304,17 @@ std::string PositiveNumbers(const Decimal& low, const Decimal& high, bool high_i
 std::string Numbers(const Limit& low, const Limit& high) {
   const Decimal most{kLargestInteger, "", false};
   const Decimal zero{};
+  // No number that we write is that far from 0.
+  const double largest = static_cast<double>(kLargestInteger);
+  const bool no_negative = high.set && high.value < -largest;
+  const bool no_positive = low.set && low.value > largest;
   std::string out;
-  if (!low.set || low.value < 0.0) {
+  if ((!low.set || low.value < 0.0) && !no_negative) {
     const Decimal from = high.set && high.value <= 0.0 ? ToDecimal(-high.value, high.exclusive) : zero;
     const std::string ways = PositiveNumbers(from, low.set ? ToDecimal(-low.value, low.exclusive) : most, low.set);
     if (!ways.empty()) out = "\"-\" (" + ways + ")";
   }
-  if (!high.set || high.value >= 0.0) {
+  if ((!high.set || high.value >= 0.0) && !no_positive) {
     const Decimal from = low.set && low.value >= 0.0 ? ToDecimal(low.value, low.exclusive) : zero;
     const std::string ways = PositiveNumbers(from, high.set ? ToDecimal(high.value, high.exclusive) : most, high.set);
     if (!ways.empty()) out += (out.empty() ? "" : " | ") + ways;
