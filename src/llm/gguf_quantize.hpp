@@ -29,12 +29,14 @@ struct QuantizeOptions {
   std::function<void(const QuantizeTensorReport&)> on_tensor;  // called before each tensor is written
 };
 
+// Not part of the litenpu library: its interface uses standard library types, which must not cross that boundary.
+//
 // Writes a copy of a GGUF model with its matrices in another type. Picks the same types and computes the same weights as
 // llama-quantize does without an importance matrix; metadata and other tensors are copied unchanged. False on failure,
 // with the reason in error; the output is then left as it was.
-LITENPU_API bool QuantizeGguf(const QuantizeOptions& options, std::string* error);
+bool QuantizeGguf(const QuantizeOptions& options, std::string* error);
 
 // The accepted types, separated by spaces.
-LITENPU_API std::string QuantizeTypeNames();
+std::string QuantizeTypeNames();
 
 }  // namespace litenpu::llm

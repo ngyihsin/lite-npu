@@ -271,16 +271,19 @@ void WriteConverted(const PlannedTensor& p, core::ThreadPool& pool, std::ofstrea
     const auto n = static_cast<size_t>(std::min(rows_at_once, rows - first));
     const uint8_t* source = t.data_ptr + first * bytes_in;
     std::atomic<bool> finite{true};
+    std::atomic<bool> encoded{true};
     const size_t min_chunk = std::max<size_t>(1u, 16384u / cols);
     core::ParallelFor(&pool, n, min_chunk, [&](size_t begin, size_t end) {
       std::vector<float> row(cols);
       for (size_t r = begin; r < end; ++r) {
         core::DequantizeRowToF32(t.dtype, source + r * bytes_in, row.data(), cols);
         if (!std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); })) finite = false;
-        if (!finite || !core::QuantizeRowFromF32(p.type, row.data(), converted.data() + r * bytes_out, cols)) return;
+        if (!finite) return;
+        if (!core::QuantizeRowFromF32(p.type, row.data(), converted.data() + r * bytes_out, cols)) encoded = false;
       }
     });
     if (!finite) Fail(t.name + " contains a value that is not a finite number");
+    if (!encoded) Fail(std::string("cannot write type ") + DataTypeName(p.type));
     out.write(reinterpret_cast<const char*>(converted.data()), static_cast<std::streamsize>(n * bytes_out));
   }
 }

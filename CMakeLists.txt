@@ -109,7 +109,6 @@ add_library(litenpu ${_litenpu_lib_type}
   src/core/runtime.cpp
   src/qnn/qnn_engine.cpp
   src/llm/gguf.cpp
-  src/llm/gguf_quantize.cpp
   src/llm/tokenizer.cpp
   src/llm/chat_template.cpp
   src/llm/sampler.cpp
@@ -293,11 +292,33 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Offline quantizer (counterpart of llama-quantize)
+# Its code is not in the litenpu library and does not use it, so no C++ standard library types cross that boundary.
 # ---------------------------------------------------------------------------
+if(LITENPU_BUILD_EXAMPLES OR LITENPU_BUILD_TESTS)
+  find_package(Threads REQUIRED)
+  add_library(litenpu_quantizer STATIC
+    src/llm/gguf_quantize.cpp
+    src/llm/gguf.cpp
+    src/core/thread_pool.cpp
+    ${LITENPU_QUANT_SOURCES}
+  )
+  target_compile_features(litenpu_quantizer PUBLIC cxx_std_17)
+  set_target_properties(litenpu_quantizer PROPERTIES CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  target_include_directories(litenpu_quantizer PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_link_libraries(litenpu_quantizer PUBLIC xpcom::xpcom Threads::Threads)
+  if(MSVC)
+    target_compile_options(litenpu_quantizer PRIVATE /W4)
+  else()
+    target_compile_options(litenpu_quantizer PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
 if(LITENPU_BUILD_EXAMPLES)
   add_executable(litenpu_quantize examples/litenpu_quantize.cpp)
-  target_include_directories(litenpu_quantize PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(litenpu_quantize PRIVATE litenpu::litenpu)
+  target_link_libraries(litenpu_quantize PRIVATE litenpu_quantizer)
   if(MSVC)
     target_compile_options(litenpu_quantize PRIVATE /W4)
   else()
@@ -353,9 +374,17 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} ${LITENPU_KERNEL_SOURCES})
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
-  litenpu_add_test(test_quantize tests/test_quantize.cpp ${LITENPU_QUANT_SOURCES})
-  set_tests_properties(test_quantize PROPERTIES TIMEOUT 180)  # slow in debug builds with a sanitizer
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
+
+  add_executable(test_quantize tests/test_quantize.cpp)
+  target_link_libraries(test_quantize PRIVATE litenpu_quantizer)
+  if(MSVC)
+    target_compile_options(test_quantize PRIVATE /W4)
+  else()
+    target_compile_options(test_quantize PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME test_quantize COMMAND test_quantize)
+  set_tests_properties(test_quantize PROPERTIES TIMEOUT 180)  # slow in debug builds with a sanitizer
 
   # Opt-in real-model GGUF end-to-end runner (invoked by scripts/verify_real_gguf.py in CI).
   add_executable(test_real_gguf tests/test_real_gguf.cpp)

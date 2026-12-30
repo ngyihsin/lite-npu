@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "core/quant.hpp"
-#include "litenpu/sdk.hpp"
+#include "gguf_rank4.hpp"
 #include "llm/gguf.hpp"
 #include "llm/gguf_quantize.hpp"
 #include "test_harness.hpp"
@@ -88,10 +88,6 @@ std::vector<float> Values(const llm::GgufTensorInfo& t) {
   std::vector<float> values(cols * rows);
   for (size_t r = 0; r < rows; ++r) core::DequantizeRowToF32(t.dtype, t.data_ptr + r * row_bytes, &values[r * cols], cols);
   return values;
-}
-
-size_t Find(const std::vector<uint8_t>& bytes, const std::string& text) {
-  return std::string(bytes.begin(), bytes.end()).find(text);
 }
 
 }  // namespace
@@ -205,29 +201,8 @@ TEST_CASE(ShortRowsAndVectorsStayValid) {
   cfg.weight_type = DataType::F16;
   cfg.rope_freqs.assign(8, 1.5f);
   std::vector<uint8_t> bytes = llm::BuildSyntheticLlamaGguf(cfg);
-
-  // Store the frequencies with rank 2, as some programs do: [8, 1] instead of [8]. The header grows by 8 bytes.
   const std::string name = "rope_freqs.weight";
-  const size_t at = Find(bytes, name) + name.size();
-  bytes[at] = 2;
-  bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(at) + 12, {1, 0, 0, 0, 0, 0, 0, 0});
-  llm::GgufFile header;
-  // Drop 8 bytes of padding again, or add 24.
-  const bool had_room = llm::ParseGguf(xpcom::ByteSlice(bytes.data(), bytes.size()), header);
-  ASSERT_TRUE(had_room);
-  const auto data_at = static_cast<size_t>(header.data_offset);
-  size_t old_data_at = 0;
-  {
-    const std::vector<uint8_t> original = llm::BuildSyntheticLlamaGguf(cfg);
-    llm::GgufFile parsed;
-    ASSERT_TRUE(llm::ParseGguf(xpcom::ByteSlice(original.data(), original.size()), parsed));
-    old_data_at = static_cast<size_t>(parsed.data_offset) + 8u;
-  }
-  if (data_at < old_data_at) {
-    bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(data_at), bytes.begin() + static_cast<std::ptrdiff_t>(old_data_at));
-  } else {
-    bytes.insert(bytes.begin() + static_cast<std::ptrdiff_t>(old_data_at), data_at - old_data_at, 0);
-  }
+  ::litenpu_test::StoreVectorWithRank4(bytes, name, cfg.model_name);
   WriteFile(in, bytes);
 
   size_t fallbacks = 0;
@@ -240,16 +215,6 @@ TEST_CASE(ShortRowsAndVectorsStayValid) {
   EXPECT_EQ(q.TypeOf("blk.0.attn_q.weight"), DataType::Q5_0);
   EXPECT_EQ(q.TypeOf(name), DataType::F32);
   EXPECT_TRUE(Values(*q.Find(name)) == std::vector<float>(8, 1.5f));
-
-  // The result runs.
-  auto rt = sdk::AcquireRuntime();
-  ASSERT_TRUE(rt != nullptr);
-  xpcom::ComPtr<INpuBackend> backend;
-  ASSERT_TRUE(xpcom::Succeeded(rt->FindBackend(BackendKind::Cpu, backend.Put())));
-  xpcom::ComPtr<INpuDevice> device;
-  ASSERT_TRUE(xpcom::Succeeded(backend->CreateDevice(DeviceConfig{}, device.Put())));
-  auto model = sdk::LoadModelFromFile(rt.Get(), device.Get(), out);
-  EXPECT_TRUE(model != nullptr);
 }
 
 TEST_CASE(ThreadsDoNotChangeTheFileAndItCanReplaceTheInput) {

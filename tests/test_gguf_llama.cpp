@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "gguf_rank4.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 #include "llm/unicode_tables.hpp"
@@ -800,6 +801,37 @@ TEST_CASE(UnsupportedArchitectureAndRopeScalingRejected) {
     }
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(RopeFrequenciesWithRank4Load) {
+  auto rt = sdk::AcquireRuntime();
+  ASSERT_TRUE(rt != nullptr);
+  xpcom::ComPtr<INpuBackend> backend;
+  ASSERT_TRUE(xpcom::Succeeded(rt->FindBackend(BackendKind::Cpu, backend.Put())));
+  xpcom::ComPtr<INpuDevice> device;
+  ASSERT_TRUE(xpcom::Succeeded(backend->CreateDevice(DeviceConfig{}, device.Put())));
+
+  llm::SyntheticLlamaConfig cfg{};
+  cfg.rope_freqs = {1.0f, 1.0f, 2.0f, 4.0f, 8.0f, 8.0f, 16.0f, 32.0f};
+  std::vector<uint8_t> bytes = llm::BuildSyntheticLlamaGguf(cfg);
+  const auto logits = [&](std::vector<float>& out) {
+    auto model = sdk::LoadModelFromMemory(rt.Get(), device.Get(), xpcom::ByteSlice(bytes.data(), bytes.size()));
+    if (!model) return false;
+    ContextParams params{};
+    params.max_seq_len = 32;
+    xpcom::ComPtr<IInferenceContext> context;
+    if (xpcom::Failed(model->CreateContext(params, context.Put()))) return false;
+    const std::vector<int32_t> tokens = {1, 4, 9, 10, 11, 5};
+    out.resize(cfg.vocab_size);
+    return xpcom::Succeeded(context->EvalTokens(Int32Slice(tokens.data(), tokens.size()))) &&
+           xpcom::Succeeded(context->GetLogits(MutableFloatSlice(out.data(), out.size())));
+  };
+  std::vector<float> rank1;
+  ASSERT_TRUE(logits(rank1));
+  ::litenpu_test::StoreVectorWithRank4(bytes, "rope_freqs.weight", cfg.model_name);
+  std::vector<float> rank4;
+  ASSERT_TRUE(logits(rank4));
+  EXPECT_TRUE(rank1 == rank4);
 }
 
 // Regression test for review item #4: Llama 3.1/3.2 rope_freqs.weight end-to-end on CPU & Hexagon.

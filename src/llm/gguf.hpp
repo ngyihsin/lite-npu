@@ -136,7 +136,7 @@ xpcom::Result OpenGgufFiles(const std::string& path,
                             std::vector<xpcom::ComPtr<MappedFileBuffer>>& files);
 
 // Parses a GGUF v2/v3 binary buffer in memory (non-owning tensor data_ptr views).
-LITENPU_API bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error = nullptr);
+bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error = nullptr);
 
 // Spec parameters for generating a valid synthetic GGUF v3 binary.
 struct SyntheticLlamaConfig {
