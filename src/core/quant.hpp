@@ -67,7 +67,40 @@ struct BlockQ6_K {
   int8_t scales[kQuantKBlockSize / 16];  // 16 8-bit signed sub-block scales
   uint16_t d;                        // FP16 super-block scale
 };
+
+// GGML Q2_K super-block (256 weights, 84 bytes).
+struct BlockQ2_K {
+  uint8_t scales[kQuantKBlockSize / 16];  // per 16 weights: 4-bit scale (low) and 4-bit min (high)
+  uint8_t qs[kQuantKBlockSize / 4];       // 256 2-bit quants
+  uint16_t d;                             // FP16 super-block scale for quantized scales
+  uint16_t dmin;                          // FP16 super-block scale for quantized mins
+};
+
+// GGML Q3_K super-block (256 weights, 110 bytes).
+struct BlockQ3_K {
+  uint8_t hmask[kQuantKBlockSize / 8];  // high bits of 256 3-bit quants
+  uint8_t qs[kQuantKBlockSize / 4];     // low 2 bits of 256 3-bit quants
+  uint8_t scales[kQuantKScaleSize];     // 16 scales, 6 bits each
+  uint16_t d;                           // FP16 super-block scale
+};
+
+// GGML IQ4_NL block (32 weights, 18 bytes): 4-bit indexes into kIq4Levels.
+struct BlockIQ4_NL {
+  uint16_t d;  // FP16 scale
+  uint8_t qs[kQuantBlockSize / 2];
+};
+
+// GGML IQ4_XS super-block (256 weights, 136 bytes): eight groups of 32 indexes into kIq4Levels.
+struct BlockIQ4_XS {
+  uint16_t d;         // FP16 super-block scale
+  uint16_t scales_h;  // upper 2 bits of eight 6-bit scales
+  uint8_t scales_l[kQuantKBlockSize / 64];  // lower 4 bits
+  uint8_t qs[kQuantKBlockSize / 2];
+};
 #pragma pack(pop)
+
+// The weight levels of IQ4_NL and IQ4_XS, closer together near zero. Fixed by the file format.
+constexpr int8_t kIq4Levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 must be 34 bytes");
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes");
@@ -77,6 +110,10 @@ static_assert(sizeof(BlockQ5_1) == 24, "BlockQ5_1 must be 24 bytes");
 static_assert(sizeof(BlockQ4_K) == 144, "BlockQ4_K must be 144 bytes");
 static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K must be 176 bytes");
 static_assert(sizeof(BlockQ6_K) == 210, "BlockQ6_K must be 210 bytes");
+static_assert(sizeof(BlockQ2_K) == 84, "BlockQ2_K must be 84 bytes");
+static_assert(sizeof(BlockQ3_K) == 110, "BlockQ3_K must be 110 bytes");
+static_assert(sizeof(BlockIQ4_NL) == 18, "BlockIQ4_NL must be 18 bytes");
+static_assert(sizeof(BlockIQ4_XS) == 136, "BlockIQ4_XS must be 136 bytes");
 
 // Bit-exact IEEE-754 half/bfloat16 conversions.
 float Fp16ToFp32(uint16_t h) noexcept;
@@ -99,7 +136,8 @@ void QuantizeF32ToQ6_K(const float* src, BlockQ6_K* dst, size_t n_elems) noexcep
 // Dequantizes a single row of any supported DataType to F32.
 void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems) noexcept;
 
-// Encodes a single row from F32 into any supported float/quantized DataType.
+// Encodes a single row from F32. Returns false, and writes nothing, for types that can only be read: I32, Q2_K,
+// Q3_K, IQ4_NL and IQ4_XS.
 bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems) noexcept;
 
 // Exact scalar reference implementation of VecDotToF32 (also used for tail blocks & parity tests).
@@ -177,6 +215,20 @@ static inline void UnpackScalesMinsK4(const uint8_t* packed, uint64_t& scales, u
   const uint32_t m_hi = ((u[2] >> 4) & 0x0F0F0F0Fu) | (((u[1] >> 6) & 0x03030303u) << 4);
   scales = (static_cast<uint64_t>(s_hi) << 32) | (u[0] & 0x3F3F3F3Fu);
   mins = (static_cast<uint64_t>(m_hi) << 32) | (u[1] & 0x3F3F3F3Fu);
+}
+
+// The 6-bit signed scale of 16 weights (index i of 16) in a Q3_K block.
+static inline int Q3KScale(const BlockQ3_K& b, size_t i) noexcept {
+  const int lo = (b.scales[i % 8u] >> (i < 8u ? 0u : 4u)) & 0x0F;
+  const int hi = (b.scales[8u + i % 4u] >> (2u * (i / 4u))) & 3;
+  return (lo | (hi << 4)) - 32;
+}
+
+// The 6-bit signed scale of 32 weights (group g of 8) in an IQ4_XS block.
+static inline int Iq4XsScale(const BlockIQ4_XS& b, size_t g) noexcept {
+  const int lo = (b.scales_l[g / 2u] >> (4u * (g % 2u))) & 0x0F;
+  const int hi = (b.scales_h >> (2u * g)) & 3;
+  return (lo | (hi << 4)) - 32;
 }
 
 // Direct quantized dot product: dot(weight_row[dt], act_row[F32]) without full dequant buffer.

@@ -1,0 +1,65 @@
+#pragma once
+
+// Unpacks Q2_K, Q3_K, IQ4_NL and IQ4_XS weights for the ARM64 kernels. Internal linkage, because
+// quant_int8_neon.hpp is built twice (see there).
+
+#include <arm_neon.h>
+
+#include "core/quant.hpp"
+
+namespace litenpu::core {
+namespace {
+
+// 256 weights as signed bytes, with a scale and an offset for every 16: value = scale * w + min.
+struct NeonWeights256 {
+  int8x16_t w[16];
+  float scale[16];
+  float min[16];  // only set for Q2_K
+};
+
+inline int8x16x2_t NeonIq4Lookup(const uint8_t* q) noexcept {
+  const int8x16_t levels = vld1q_s8(kIq4Levels);
+  const uint8x16_t raw = vld1q_u8(q);
+  return {{vqtbl1q_s8(levels, vandq_u8(raw, vdupq_n_u8(0x0F))), vqtbl1q_s8(levels, vshrq_n_u8(raw, 4))}};
+}
+
+// The 2-bit fields of weights 16 * i to 16 * i + 15 of a block with 64 bytes of them.
+inline int8x16_t NeonUnpack2Bits(const uint8_t* qs, size_t i) noexcept {
+  const uint8x16_t raw = vld1q_u8(qs + (i / 8u) * 32u + (i % 2u) * 16u);
+  const int8x16_t shift = vdupq_n_s8(static_cast<int8_t>(-static_cast<int>(2u * ((i / 2u) % 4u))));
+  return vreinterpretq_s8_u8(vandq_u8(vshlq_u8(raw, shift), vdupq_n_u8(3)));
+}
+
+inline void NeonUnpack256(const BlockQ2_K& b, NeonWeights256& out) noexcept {
+  const float d = Fp16ToFp32(b.d);
+  const float dmin = Fp16ToFp32(b.dmin);
+  for (size_t i = 0; i < 16u; ++i) {
+    out.w[i] = NeonUnpack2Bits(b.qs, i);
+    out.scale[i] = d * static_cast<float>(b.scales[i] & 0x0F);
+    out.min[i] = -dmin * static_cast<float>(b.scales[i] >> 4);
+  }
+}
+
+inline void NeonUnpack256(const BlockQ3_K& b, NeonWeights256& out) noexcept {
+  const float d = Fp16ToFp32(b.d);
+  for (size_t i = 0; i < 16u; ++i) {
+    const uint8x16_t high = vld1q_u8(b.hmask + (i % 2u) * 16u);
+    const uint8x16_t set = vtstq_u8(high, vdupq_n_u8(static_cast<uint8_t>(1u << (i / 2u))));
+    // Subtract 4 where the high bit is clear.
+    out.w[i] = vsubq_s8(NeonUnpack2Bits(b.qs, i), vreinterpretq_s8_u8(vbicq_u8(vdupq_n_u8(4), set)));
+    out.scale[i] = d * static_cast<float>(Q3KScale(b, i));
+  }
+}
+
+inline void NeonUnpack256(const BlockIQ4_XS& b, NeonWeights256& out) noexcept {
+  const float d = Fp16ToFp32(b.d);
+  for (size_t g = 0; g < 8u; ++g) {
+    const int8x16x2_t w = NeonIq4Lookup(b.qs + 16u * g);
+    out.w[2u * g] = w.val[0];
+    out.w[2u * g + 1u] = w.val[1];
+    out.scale[2u * g] = out.scale[2u * g + 1u] = d * static_cast<float>(Iq4XsScale(b, g));
+  }
+}
+
+}  // namespace
+}  // namespace litenpu::core

@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "core/quant.hpp"
+#include "core/quant_unpack_neon.hpp"
 
 namespace litenpu::core {
 namespace {
@@ -157,6 +158,26 @@ inline float NeonDotBlocksQ6K(const void* row, const Int8Row& act, size_t k) noe
   return vaddvq_f32(vaddq_f32(acc[0], acc[1]));
 }
 
+// Q2_K, Q3_K and IQ4_XS.
+template <typename Block>
+inline float NeonDotBlocks256(const void* row, const Int8Row& act, size_t k) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
+  float32x4_t acc[2] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+  NeonWeights256 u;
+  for (size_t b = 0; b < k / kQuantKBlockSize; ++b) {
+    NeonUnpack256(blocks[b], u);
+    for (size_t i = 0; i < 16u; ++i) {
+      const int8_t* a = act.qs + b * kQuantKBlockSize + i * 16u;
+      const float as = act.scales[b * 8u + i / 2u];
+      acc[i & 1u] = vfmaq_n_f32(acc[i & 1u], DotS8x16(u.w[i], a), u.scale[i] * as);
+      if constexpr (sizeof(Block) == sizeof(BlockQ2_K)) {
+        acc[i & 1u] = vfmaq_n_f32(acc[i & 1u], DotS8x16(vdupq_n_s8(1), a), u.min[i] * as);
+      }
+    }
+  }
+  return vaddvq_f32(vaddq_f32(acc[0], acc[1]));
+}
+
 inline float VecDotInt8NeonImpl(DataType weight_type, const void* row, const Int8Row& act, size_t k) noexcept {
   switch (weight_type) {
     case DataType::Q8_0:
@@ -185,6 +206,16 @@ inline float VecDotInt8NeonImpl(DataType weight_type, const void* row, const Int
       return NeonDotBlocksK<BlockQ5_K>(row, act, k);
     case DataType::Q6_K:
       return NeonDotBlocksQ6K(row, act, k);
+    case DataType::Q2_K:
+      return NeonDotBlocks256<BlockQ2_K>(row, act, k);
+    case DataType::Q3_K:
+      return NeonDotBlocks256<BlockQ3_K>(row, act, k);
+    case DataType::IQ4_NL:
+      return NeonDotBlocks32<BlockIQ4_NL>(
+          row, act, k, [](const BlockIQ4_NL& b) { return NeonIq4Lookup(b.qs); },
+          [](const BlockIQ4_NL&, float) { return 0.0f; });
+    case DataType::IQ4_XS:
+      return NeonDotBlocks256<BlockIQ4_XS>(row, act, k);
     default:
       return 0.0f;
   }
