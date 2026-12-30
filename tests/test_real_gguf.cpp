@@ -90,7 +90,8 @@ void PrintUsage(const char* argv0) {
             << "       " << argv0
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
             << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] [--sample-seed <N>]"
-            << " < NUL-separated messages, tools, JSON Schema of the reply (JSON; the last two are optional)\n"
+            << " < NUL-separated messages, tools, JSON Schema of the reply (JSON), and"
+            << " auto or required for strict tool calls; the last three are optional\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat-json < NUL-separated groups of 5: messages,"
             << " tools, variables (JSON), template (empty = the model's own), flags (g = generation prompt, t = thinking)\n";
@@ -159,7 +160,7 @@ int PrintJinjaChatTokens(const std::string& model_path) {
 // then the whole message, one per line.
 int AnswerChat(const std::string& model_path, uint32_t max_tokens, std::optional<uint64_t> sample_seed) {
   std::vector<std::string> fields = ReadNulSeparatedStdin();
-  fields.resize(3);
+  fields.resize(4);
   auto rt = sdk::AcquireRuntime();
   auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}) : nullptr;
   auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
@@ -194,6 +195,15 @@ int AnswerChat(const std::string& model_path, uint32_t max_tokens, std::optional
     grammar = sdk::CreateJsonGrammar(model.Get(), fields[2], nullptr, &error);
     if (!grammar) {
       std::cerr << "Cannot use the schema: " << error << "\n";
+      return 1;
+    }
+    gen.grammar = grammar.Get();
+  }
+  if (!fields[3].empty()) {
+    grammar = sdk::CreateToolGrammar(model.Get(), params, fields[3] == "required" ? ToolChoice::Required : ToolChoice::Auto,
+                                     nullptr, &error);
+    if (!grammar) {
+      std::cerr << "Cannot make a grammar for the tools: " << error << "\n";
       return 1;
     }
     gen.grammar = grammar.Get();

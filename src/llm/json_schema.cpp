@@ -371,17 +371,26 @@ const std::unordered_map<std::string_view, const char*>& NamedRules() {
 
 class SchemaCompiler {
  public:
-  SchemaCompiler(const Json& root, bool ignore_unsupported) : root_(root), ignore_unsupported_(ignore_unsupported) {}
+  SchemaCompiler(const Json& root, const JsonSchemaOptions& options)
+      : root_(root), options_(options), ignore_unsupported_(options.ignore_unsupported) {}
 
   std::string Run() {
-    const std::string start = RuleFor({&root_}, &root_);
+    static const Json only_object = [] {
+      Json schema;
+      schema.Set("type", Json::String("object"));
+      return schema;
+    }();
+    Schemas schemas{&root_};
+    const Json* type = root_.Find("type");
+    if (options_.only_objects && (type == nullptr || type->string != "object")) schemas.push_back(&only_object);
+    const std::string start = RuleFor(std::move(schemas), &root_);
     // Children are translated from a list, so that a long chain of them does not need a deep stack.
     while (!waiting_.empty()) {
       const Waiting next = std::move(waiting_.front());
       waiting_.pop_front();
       Define(next.name, Translate(next.schemas));
     }
-    out_ += "root ::= " + start + "\n";
+    out_ += options_.root + " ::= " + start + "\n";
     std::vector<std::string_view> names(used_.begin(), used_.end());
     for (size_t i = 0; i < names.size(); ++i) {
       const std::string_view body = NamedRules().at(names[i]);
@@ -391,6 +400,7 @@ class SchemaCompiler {
           names.push_back(name);
         }
       }
+      if (options_.named_rules != nullptr && !options_.named_rules->insert(names[i]).second) continue;
       Define(std::string(names[i]), std::string(body));
     }
     return std::move(out_);
@@ -466,7 +476,7 @@ class SchemaCompiler {
     if (out_.size() > kMaxGrammarBytes) throw Error{"schema: its grammar is too large"};
   }
 
-  std::string NewName() { return "r" + std::to_string(++rule_count_); }
+  std::string NewName() { return options_.prefix + "r" + std::to_string(++rule_count_); }
 
   // The same text gives the same rule.
   std::string AddRule(const std::string& body) {
@@ -1298,6 +1308,7 @@ class SchemaCompiler {
   }
 
   const Json& root_;
+  const JsonSchemaOptions& options_;
   const bool ignore_unsupported_;
   size_t steps_ = 0;
   std::string out_;
@@ -1315,8 +1326,14 @@ std::string JsonSchemaToGbnf(std::string_view schema, bool ignore_unsupported, s
   Json root;
   std::string error;
   if (!ParseJson(schema, root, error)) return error;
+  JsonSchemaOptions options;
+  options.ignore_unsupported = ignore_unsupported;
+  return JsonSchemaToGbnf(root, options, out_gbnf);
+}
+
+std::string JsonSchemaToGbnf(const Json& root, const JsonSchemaOptions& options, std::string& out_gbnf) {
   try {
-    out_gbnf = SchemaCompiler(root, ignore_unsupported).Run();
+    out_gbnf = SchemaCompiler(root, options).Run();
     return {};
   } catch (const Error& e) {
     return e.text;

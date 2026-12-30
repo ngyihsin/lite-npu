@@ -844,6 +844,7 @@ std::string FindError(const SamplerParams& p, size_t vocab_size) {
     if (std::isnan(b.bias) || b.bias == kInfinity) return "logit_bias: a bias must be a number or minus infinity";
   }
   if (p.grammar.data == nullptr && p.grammar.length != 0u) return "grammar has no data";
+  if (p.tool_choice > ToolChoice::Required) return "tool_choice is not known";
   if (p.json_schema.data == nullptr && p.json_schema.length != 0u) return "json_schema has no data";
   if (p.grammar_trigger_words.data == nullptr && p.grammar_trigger_words.length != 0u) {
     return "grammar_trigger_words has no data";
@@ -873,12 +874,23 @@ std::string FindError(const SamplerParams& p, size_t vocab_size) {
 std::unique_ptr<Sampler> MakeGrammar(const SamplerParams& p,
                                      const GgufTokenizer& tokenizer,
                                      std::shared_ptr<const GrammarVocab> vocab,
+                                     const ToolGrammarMaker& make_tool_grammar,
                                      std::string& out_error) {
   const auto view = [](xpcom::StringView s) {
     return s.length != 0u ? std::string_view(s.data, s.length) : std::string_view();
   };
   std::string source;
-  if (p.json_schema.length != 0u) {
+  if (p.tool_calls != nullptr) {
+    if (p.grammar.length != 0u || p.json_schema.length != 0u) {
+      out_error = "tool_calls cannot be used together with grammar or json_schema";
+    } else if (p.grammar_trigger_words.length != 0u || p.grammar_trigger_tokens.length != 0u) {
+      out_error = "tool_calls cannot be used together with triggers";
+    } else {
+      out_error = make_tool_grammar(p, source);
+      if (!out_error.empty()) out_error = "tool_calls: " + out_error;
+    }
+    if (!out_error.empty()) return nullptr;
+  } else if (p.json_schema.length != 0u) {
     if (p.grammar.length != 0u) {
       out_error = "only one of grammar and json_schema can be used";
       return nullptr;
@@ -890,7 +902,7 @@ std::unique_ptr<Sampler> MakeGrammar(const SamplerParams& p,
     }
   }
   Grammar grammar;
-  out_error = grammar.Parse(p.json_schema.length != 0u ? std::string_view(source) : view(p.grammar), tokenizer);
+  out_error = grammar.Parse(!source.empty() ? std::string_view(source) : view(p.grammar), tokenizer);
   if (!out_error.empty()) {
     out_error = "grammar: " + out_error;
     return nullptr;
@@ -958,6 +970,7 @@ Result CreateSamplerChain(ISamplerChain** out_chain) noexcept {
 Result CreateSampler(const GgufTokenizer& tokenizer,
                      size_t vocab_size,
                      const std::function<std::shared_ptr<const GrammarVocab>()>& grammar_vocab,
+                     const ToolGrammarMaker& make_tool_grammar,
                      const SamplerParams* params,
                      ISampler** out_sampler,
                      xpcom::IBuffer** out_error) noexcept {
@@ -975,7 +988,7 @@ Result CreateSampler(const GgufTokenizer& tokenizer,
       std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
       error = FindError(p, vocab_size);
       if (error.empty()) {
-        sampler = p.kind == SamplerKind::Grammar ? MakeGrammar(p, tokenizer, grammar_vocab(), error)
+        sampler = p.kind == SamplerKind::Grammar ? MakeGrammar(p, tokenizer, grammar_vocab(), make_tool_grammar, error)
                                                  : MakeSampler(p, tokenizer, vocab_size);
       }
       if (error.empty() && !sampler) error = "there is no sampler of this kind";

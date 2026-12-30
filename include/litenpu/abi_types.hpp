@@ -664,6 +664,11 @@ enum class SamplerKind : uint32_t {
 };
 
 // For ISamplerFactoryExt::CreateSampler. All of it is read during the call and not kept.
+enum class ToolChoice : uint32_t {
+  Auto = 0,      // the model may answer or call tools
+  Required = 1,  // it has to call a tool; only reasoning may come before that
+};
+
 struct SamplerParams {
   uint32_t struct_size = sizeof(SamplerParams);
   SamplerKind kind = SamplerKind::None;
@@ -698,6 +703,12 @@ struct SamplerParams {
   // Instead of grammar: a JSON Schema that the text has to be valid for. Keywords that cannot be enforced are an error.
   xpcom::StringView json_schema{};
   uint32_t ignore_unsupported_schema_keywords = 0;  // 1 = no error; the text may then break those keywords
+  // Instead of the two: a whole reply of the model in its own format, with tool calls. Each names one of the tools, and
+  // its arguments are valid for the schema of the tool, for which the line above counts too. This has to be the same as
+  // for IChatReplyExt::CreateReplyParser, which then finds these calls. Cannot be combined with triggers.
+  const ChatReplyParams* tool_calls = nullptr;
+  ToolChoice tool_choice = ToolChoice::Auto;
+  uint32_t single_tool_call = 0;  // 1 = never more than one call in a reply
 };
 
 // Parameters of IGenerationExt::GenerateEx. Always passed by pointer, so fields can be added at the end:

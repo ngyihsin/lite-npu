@@ -125,6 +125,10 @@ Json CallJson(const ReplyCall& call, bool whole) {
 
 }  // namespace
 
+bool IsPlainToolName(std::string_view name) {
+  return !name.empty() && std::all_of(name.begin(), name.end(), IsNameChar);
+}
+
 std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view t) {
   ReasoningFormat reasoning = ReasoningFormat::None;
   if (Contains(t, "<|channel|>") && Contains(t, "<|message|>") && Contains(t, "<|start|>")) {
@@ -145,7 +149,7 @@ std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view t) {
   } else if (Contains(t, "<｜tool▁call▁begin｜>")) {
     format = ReplyFormat::DeepSeek;
   } else if (Contains(t, "<tool_call>") && Contains(t, "\"name\"") && Contains(t, "\"arguments\"") &&
-             !Contains(t, "<function=") && !Contains(t, "<arg_key>")) {
+             !Contains(t, "<function=") && !Contains(t, "<arg_key>") && !Contains(t, "<tool_calls>[")) {
     format = ReplyFormat::Hermes;
   } else if (Contains(t, "<tool_call>") && Contains(t, "<function=") && Contains(t, "<parameter=")) {
     format = ReplyFormat::QwenXml;

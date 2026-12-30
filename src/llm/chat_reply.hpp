@@ -30,6 +30,9 @@ enum class ReasoningFormat { None, Think, MistralThink, Gemma4, Harmony };
 // Finds out both from the markers in a chat template.
 std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view template_source);
 
+// Whether a name can be written without quotes, as some formats do.
+bool IsPlainToolName(std::string_view name);
+
 struct ReplyTool {
   std::string name;
   Json parameters{};  // JSON schema; tells the types of values that a model writes as plain text
@@ -74,6 +77,8 @@ class JsonStream {
 // is held back until that is certain. If it is none, it becomes content.
 class ChatReply {
  public:
+  enum class Start { Reply, Reasoning, Message };  // Message = the text of a Harmony message
+
   // is_control tells whether a marker is a control token of the model. If it is, only the token counts, and not the same
   // text. A call without such a marker counts only if it names one of the tools.
   ChatReply(ReplyFormat format,
@@ -87,6 +92,12 @@ class ChatReply {
 
   // Starts inside the reasoning if the prompt ends with the marker for it.
   void SetPrompt(std::string_view end_of_prompt);
+  // What the reply starts with. To be called right after SetPrompt.
+  Start StartsWith() const noexcept {
+    return state_ == State::Reasoning     ? Start::Reasoning
+           : state_ == State::HarmonyBody ? Start::Message
+                                          : Start::Reply;
+  }
 
   void AddText(std::string_view bytes);              // may end inside a character
   void AddControlToken(const std::string& text);  // ignored if it is no marker of the format
