@@ -10,7 +10,15 @@ using namespace litenpu::llm;
 
 namespace {
 
-const std::vector<std::string> kTools = {"get_weather", "noop"};
+const std::vector<ReplyTool> kTools = [] {
+  Json schema;
+  std::string error;
+  ParseJson(R"({"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "units": {"type": "array"},
+      "opt": {"type": ["object", "null"]}, "flag": {"type": "boolean"}, "either": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+      "mode": {"enum": ["1", "2"]}, "fixed": {"const": "7"}}})",
+            schema, error);
+  return std::vector<ReplyTool>{{"get_weather", schema}, {"noop"}};
+}();
 
 struct Setup {
   ReplyFormat format = ReplyFormat::None;
@@ -125,11 +133,15 @@ const Setup kGemma{ReplyFormat::Gemma4, ReasoningFormat::Gemma4, "<|turn>model\n
                    {"<|tool_call>", "<tool_call|>", "<|\"|>", "<|channel>", "<channel|>"}};
 const Setup kDeepSeek{ReplyFormat::DeepSeek, ReasoningFormat::Think, "<｜Assistant｜><think>", {}};
 
+const Setup kXml{ReplyFormat::QwenXml, ReasoningFormat::Think, "", {}};
+const Setup kHarmony{ReplyFormat::Harmony, ReasoningFormat::Harmony, "<|start|>assistant",
+                     {"<|start|>", "<|channel|>", "<|message|>", "<|constrain|>", "<|end|>", "<|call|>", "<|return|>"}};
+
 const std::string kParis = "{\"city\": \"Paris\"}";
 
 }  // namespace
 
-// The expected results of the next seven tests are those of llama.cpp b13800, except where a comment says otherwise.
+// The expected results of the next nine tests are those of llama.cpp b13800, except where a comment says otherwise.
 TEST_CASE(PlainRepliesStayAsTheyAre) {
   EXPECT_EQ(Parse({}, "Hello\n\nthere \n"), "R() C(Hello\n\nthere \n)");
   EXPECT_EQ(Parse({}, " <think>x</think> <tool_call>"), "R() C( <think>x</think> <tool_call>)");
@@ -213,6 +225,94 @@ TEST_CASE(DeepSeekCalls) {
             "R(Hm.) C() get_weather" + kParis);
 }
 
+TEST_CASE(XmlCalls) {
+  const auto param = [](const std::string& name, const std::string& value) {
+    return "<parameter=" + name + ">\n" + value + "\n</parameter>\n";
+  };
+  const auto call = [](const std::string& name, const std::string& params) {
+    return "<function=" + name + ">\n" + params + "</function>\n</tool_call>";
+  };
+  const std::string paris = call("get_weather", param("city", "Paris"));
+  EXPECT_EQ(Parse(kXml, "OK\n\n<tool_call>\n" + paris + "\n<tool_call>\n" + call("noop", "")),
+            "R() C(OK\n\n) get_weather" + kParis + " noop{}");
+  EXPECT_EQ(Parse(kXml, "Let me see.\n" + paris), "R() C(Let me see.\n) get_weather" + kParis);
+  EXPECT_EQ(Parse(kXml, "<think>\nHm.\n</think>\n\n<tool_call>\n" + paris), "R(Hm.) C() get_weather" + kParis);
+  EXPECT_EQ(Parse(kXml, "<think>\nHm.\n<tool_call>\n" + paris), "R(Hm.) C() get_weather" + kParis);
+  EXPECT_EQ(Parse(kXml, "#include <functional>\n<function=x"), "R() C(#include <functional>\n<function=x)");
+  // The types come from the schema.
+  EXPECT_EQ(Parse(kXml, "<tool_call>\n" + call("get_weather", param("city", "12") + param("days", "-3") + param("units", "[\"a\", {}]") +
+                                                                 param("opt", "{\"k\": 1.50}") + param("flag", "true") +
+                                                                 param("either", "2.5") + param("mode", "1"))),
+            "R() C() get_weather{\"city\": \"12\", \"days\": -3, \"units\": [\"a\", {}], \"opt\": {\"k\": 1.50}, \"flag\": true, "
+            "\"either\": 2.5, \"mode\": \"1\"}");
+  EXPECT_EQ(Parse(kXml, "<tool_call>\n" + call("get_weather", param("city", "a \"b\"\n </param>\n\n\\\n"))),
+            "R() C() get_weather{\"city\": \"a \\\"b\\\"\\n </param>\\n\\n\\\\\\n\"}");
+  for (const std::string value : {"<parameter=city>\n</parameter>\n", "<parameter=city>\n\n</parameter>\n", "<parameter=city></parameter>"}) {
+    EXPECT_EQ(Parse(kXml, "<tool_call>\n" + call("get_weather", value)), "R() C() get_weather{\"city\": \"\"}");
+  }
+  // llama.cpp drops these.
+  EXPECT_EQ(Parse(kXml, "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>"),
+            "R() C() get_weather" + kParis);
+  EXPECT_EQ(Parse(kXml, "<tool_call>\n" + call("get_weather", param("flag", "True") + param("opt", "None") + param("days", "two"))),
+            "R() C() get_weather{\"flag\": true, \"opt\": null, \"days\": \"two\"}");
+  EXPECT_EQ(Parse(kXml, "<tool_call>\n" + call("nope", "")), "R() C(<tool_call>\n" + call("nope", "") + ")");
+  EXPECT_EQ(Parse(kXml, "<think><tool_call>\n" + call("nope", "") + "</think>x"), "R(<tool_call>\n" + call("nope", "") + ") C(x)");
+  EXPECT_EQ(Parse(kXml, "<tool_call>\n" + call("get_weather", param("either", "[1]") + param("fixed", "7"))),
+            "R() C() get_weather{\"either\": \"[1]\", \"fixed\": \"7\"}");
+  // Cut off.
+  EXPECT_EQ(Parse(kXml, "<function=get_weather>\n<parameter=city>\nPa\n</par"), "R() C() get_weather{\"city\": \"Pa\\n</par");
+  EXPECT_EQ(Parse(kXml, "<function=get_weather>\n<parameter=city>\nPa"), "R() C() get_weather{\"city\": \"Pa");
+  EXPECT_EQ(Parse(kXml, "<function=get_weather>\n<parameter=days>\n1"), "R() C() get_weather{\"days\": 1");
+  EXPECT_EQ(Parse(kXml, "<function=noop>\noops"), "R() C(oops) noop{");
+}
+
+TEST_CASE(HarmonyMessages) {
+  const std::string start = "<|start|>assistant";
+  const std::string think = "<|channel|>analysis<|message|>Hm.\nSo<|end|>" + start;
+  const std::string final = "<|channel|>final<|message|>Hi";
+  const std::string to = " to=functions.get_weather";
+  EXPECT_EQ(Parse(kHarmony, final), "R() C(Hi)");
+  EXPECT_EQ(Parse(kHarmony, think + final + "<|return|>"), "R(Hm.\nSo) C(Hi)");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>analysis<|message|>Hm. s"), "R(Hm. s) C()");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>commentary to=assistant" + think + final), "R(Hm.\nSo) C(Hi)");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>final <|constrain|>json<|message|>{\"a\": 1}"), "R() C({\"a\": 1})");
+  EXPECT_EQ(Parse(kHarmony, to + "<|channel|>commentary <|constrain|>json<|message|>" + kParis), "R() C() get_weather" + kParis);
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>analysis" + to + "<|message|>" + kParis), "R() C() get_weather" + kParis);
+  EXPECT_EQ(Parse(kHarmony, think + "<|channel|>commentary<|message|>Let me see.<|end|>" + start + "<|channel|>commentary" + to +
+                                " <|constrain|>json<|message|>" + kParis + "<|call|>"),
+            "R(Hm.\nSo) C(Let me see.) get_weather" + kParis);
+  // llama.cpp puts nothing between messages, and fails for the rest.
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>commentary<|message|>One.<|end|>" + start + final), "R() C(One.\n\nHi)");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>commentary to=python<|message|>print(1)"), "R() C(to=python\nprint(1))");
+  EXPECT_EQ(Parse(kHarmony, "Hello"), "R() C(Hello)");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>final"), "R() C(final)");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>commentary to=functions.noop<|message|>oops<|call|>"), "R() C(oops) noop");
+  EXPECT_EQ(Parse(kHarmony, "<|channel|>analysis<|message|>Hm." + final), "R(Hm.) C(Hi)");
+  // Without tools, or without splitting off the reasoning.
+  Setup s = kHarmony;
+  s.format = ReplyFormat::None;
+  EXPECT_EQ(Parse(s, think + "<|channel|>commentary" + to + "<|message|>{}"), "R(Hm.\nSo) C(to=functions.get_weather\n{})");
+  s = kHarmony;
+  s.reasoning = ReasoningFormat::None;
+  EXPECT_EQ(Parse(s, think + final), "R() C(Hm.\nSo\n\nHi)");
+  // The prompt already started a message.
+  s = kHarmony;
+  s.prompt = "<|start|>assistant<|channel|>analysis<|message|>";
+  EXPECT_EQ(Parse(s, "Hm.<|end|>" + start + final), "R(Hm.) C(Hi)");
+  s.prompt = "<|start|>assistant<|channel|>final<|message|>";
+  EXPECT_EQ(Parse(s, "Hi"), "R() C(Hi)");
+  // The same text instead of the tokens is no header.
+  ChatReply r(kHarmony.format, kHarmony.reasoning, kTools, [](const std::string&) { return true; }, 7);
+  r.AddText(" to=functions.noop<|message|>{}");
+  r.Finish();
+  EXPECT_EQ(r.Message().Find("tool_calls"), nullptr);
+  // If the markers are no control tokens, a call has to name a known tool.
+  s = kHarmony;
+  s.control.clear();
+  EXPECT_EQ(Parse(s, to + "<|message|>" + kParis), "R() C() get_weather" + kParis);
+  EXPECT_EQ(Parse(s, " to=functions.nope<|message|>{}"), "R() C(to=functions.nope\n{})");
+}
+
 TEST_CASE(TextThatIsNoCallIsKept) {
   for (const std::string text : {"<tool_call>\nhello\n</tool_call>", "<tool_call>{\"name\": \"nope\", \"arguments\": {}}</tool_call>",
                                  "<tool_call>{\"name\": \"noop\"", "<tool_call>{\"name\": \"noop\", \"arguments\": 1}</tool_call>",
@@ -270,10 +370,12 @@ TEST_CASE(HostileRepliesEndSoon) {
     return out;
   };
   const size_t n = 50000;
-  for (const Setup& s : {kHermes, kLlama, kMistral, kGemma, kDeepSeek}) {
+  for (const Setup& s : {kHermes, kLlama, kMistral, kGemma, kDeepSeek, kXml, kHarmony}) {
     for (const std::string part : {"[", "{", "[noop(", "[noop(a='", "[noop(a=\"\\\"", "<tool_call>", "<tool_call>{\"name\": \"noop\", ",
                                    "[TOOL_CALLS][{", "<|tool_call>call:noop{", "<|tool_call>call:noop{<|\"|>", "<think>", " ",
-                                   "<｜tool▁call▁begin｜>noop", "{\"name\": \"noop\", \"parameters\": {\"a\": [", "\xF0"}) {
+                                   "<｜tool▁call▁begin｜>noop", "{\"name\": \"noop\", \"parameters\": {\"a\": [", "\xF0", "<function=noop>", "<function=noop><parameter=a>",
+                                   "<parameter=", "\n</parameter", "<|start|>", "<|channel|>", "<|channel|>final<|message|>", " to=",
+                                   "<|end|>"}) {
       const Client c = Run(s, repeat(part, n), n + 100u);
       EXPECT_TRUE(c.calls.size() <= n);
     }
@@ -300,6 +402,8 @@ TEST_CASE(FormatsAreFoundInTemplates) {
   EXPECT_TRUE(is("", ReplyFormat::None, ReasoningFormat::None));
   EXPECT_TRUE(is("<tool_call>\\n{\"name\": <f>, \"arguments\": <a>}\\n</tool_call> </think>", ReplyFormat::Hermes, ReasoningFormat::Think));
   EXPECT_TRUE(is("<tool_call> <function= \"name\" \"arguments\"", ReplyFormat::None, ReasoningFormat::None));
+  EXPECT_TRUE(is("<tool_call> <function= <parameter= <think></think>", ReplyFormat::QwenXml, ReasoningFormat::Think));
+  EXPECT_TRUE(is("<|start|> <|channel|> <|message|>", ReplyFormat::Harmony, ReasoningFormat::Harmony));
   EXPECT_TRUE(is("[TOOL_CALLS] [THINK]", ReplyFormat::Mistral, ReasoningFormat::MistralThink));
 }
 

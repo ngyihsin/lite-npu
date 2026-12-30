@@ -181,8 +181,9 @@ parser->Finish(last_delta.Put(), message.Put());  // {"role": "assistant", "cont
 
 Add the message to the conversation, then one with the role `tool` for each result, and generate again.
 
-- **Formats:** Hermes and Qwen, Llama 3 (JSON and Pythonic), Mistral, Gemma 4 and DeepSeek R1, V3 and V3.1. The parser finds out from the chat template which one a model uses; `tool_format` and `reasoning_format` choose one by hand. Calls in other formats stay in the content.
+- **Formats:** Hermes and Qwen, Llama 3 (JSON and Pythonic), Mistral, Gemma 4, DeepSeek R1, V3 and V3.1, Qwen3-Coder and Qwen3.5 (XML), and gpt-oss (Harmony). The parser finds out from the chat template which one a model uses; `tool_format` and `reasoning_format` choose one by hand. Calls in other formats stay in the content.
 - **What counts as a call:** if a marker such as `[TOOL_CALLS]` is a control token of the model, only that token counts, not the same text. In formats that use ordinary text, a call must name one of the tools in `tools_json`. The model can still call a tool with any arguments, so check them before you act on them.
+- **Types in XML calls:** Qwen3-Coder writes values as plain text, so their types come from the JSON schema in `tools_json`. A value that does not fit its type is passed on as a string.
 - **Broken calls:** nothing is lost. Text that turns out not to be a call becomes content, and a call that is cut off keeps the arguments it has, which are then not valid JSON.
 - **Stop strings:** the parser sees whole tokens, so its content can include a stop string and what follows it in the same token.
 

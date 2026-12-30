@@ -493,6 +493,8 @@ enum class ChatReplyFormat : uint32_t {
   Mistral = 4,   // [TOOL_CALLS][{"name": "f", "arguments": {...}}] or [TOOL_CALLS]f[ARGS]{...}
   Gemma4 = 5,    // <|tool_call>call:f{x:1}<tool_call|>
   DeepSeek = 6,  // R1, V3 and V3.1
+  QwenXml = 7,   // <tool_call><function=f><parameter=x>1</parameter></function></tool_call>, as Qwen3-Coder and Qwen3.5
+  Harmony = 8,   // gpt-oss: <|channel|>commentary to=functions.f<|message|>{...}<|call|>
 };
 
 // How a model marks its reasoning.
@@ -502,6 +504,7 @@ enum class ChatReasoningFormat : uint32_t {
   Think = 2,    // <think>...</think>
   Mistral = 3,  // [THINK]...[/THINK]
   Gemma4 = 4,   // <|channel>thought\n...<channel|>
+  Harmony = 5,  // gpt-oss: <|channel|>analysis<|message|>...<|end|>
 };
 
 // For IChatReplyExt::CreateReplyParser. All of it is read during the call and not kept.

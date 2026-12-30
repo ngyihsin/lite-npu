@@ -20,13 +20,20 @@ enum class ReplyFormat {
   Mistral,   // [TOOL_CALLS][{"name": "f", "arguments": {...}, "id": "..."}] or [TOOL_CALLS]f[ARGS]{...}
   Gemma4,    // <|tool_call>call:f{x:1}<tool_call|>
   DeepSeek,  // <｜tool▁call▁begin｜>f<｜tool▁sep｜>{...}<｜tool▁call▁end｜>
+  QwenXml,   // <tool_call><function=f><parameter=x>1</parameter></function></tool_call>
+  Harmony,   // <|channel|>commentary to=functions.f<|message|>{...}<|call|>
 };
 
 // How a model marks its reasoning.
-enum class ReasoningFormat { None, Think, MistralThink, Gemma4 };
+enum class ReasoningFormat { None, Think, MistralThink, Gemma4, Harmony };
 
 // Finds out both from the markers in a chat template.
 std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view template_source);
+
+struct ReplyTool {
+  std::string name;
+  Json parameters{};  // JSON schema; tells the types of values that a model writes as plain text
+};
 
 struct ReplyCall {
   std::string id;
@@ -71,7 +78,7 @@ class ChatReply {
   // text. A call without such a marker counts only if it names one of the tools.
   ChatReply(ReplyFormat format,
             ReasoningFormat reasoning,
-            std::vector<std::string> tools,
+            std::vector<ReplyTool> tools,
             const std::function<bool(const std::string&)>& is_control,
             uint64_t id_seed);
 
@@ -98,7 +105,7 @@ class ChatReply {
     size_t end;
   };
   enum class Match { No, Partial, Yes };
-  enum class State { Start, Reasoning, Content, Header, Arguments, Tail, Whole, List };
+  enum class State { Start, Reasoning, Content, Header, Arguments, Tail, Whole, List, Xml, XmlValue, HarmonyHeader, HarmonyBody, HarmonyEnd };
   class Cursor;
 
   void Append(std::string_view bytes);
@@ -116,6 +123,12 @@ class ChatReply {
   bool StepTail();
   bool StepWhole();
   bool StepList();
+  bool StepXml();
+  bool StepXmlValue();
+  bool StepHarmonyHeader();
+  bool StepHarmonyBody();
+  bool StepHarmonyEnd();
+  bool XmlHeader(Cursor& c);
   bool ObjectHeader(Cursor& c);
   bool NextPythonCall(Cursor& c);
   bool FinishWhole(std::string_view text);
@@ -130,7 +143,7 @@ class ChatReply {
   std::string NewId();
 
   ReplyFormat format_;
-  std::vector<std::string> tools_;
+  std::vector<ReplyTool> tools_;
   uint64_t id_state_;
 
   std::vector<Marker> markers_;  // all of the format; the pointers below point into it
@@ -143,6 +156,13 @@ class ChatReply {
   Marker* arguments_begin_ = nullptr;
   Marker* id_begin_ = nullptr;
   Marker* quote_ = nullptr;
+  Marker* function_begin_ = nullptr;
+  bool harmony_ = false;
+  bool reasons_ = false;            // split off the reasoning in Harmony messages
+  Marker* start_ = nullptr;
+  Marker* channel_ = nullptr;
+  Marker* message_ = nullptr;
+  std::vector<Marker*> message_end_;
 
   State state_ = State::Start;
   std::string buffer_;         // valid UTF-8
@@ -165,6 +185,10 @@ class ChatReply {
   JsonStream json_;
   std::string open_;            // brackets, for calls that are not JSON
   char quote_char_ = 0;
+  unsigned value_types_ = 0;    // of the parameter that StepXmlValue reads
+  bool value_begins_ = false;
+  bool value_on_own_line_ = false;
+  bool in_analysis_ = false;    // the Harmony message is reasoning
 
   bool reasoning_starts_ = false;
   bool leading_ = true;         // no content since the start, the reasoning or a call
