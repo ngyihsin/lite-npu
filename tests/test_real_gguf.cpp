@@ -88,6 +88,7 @@ void PrintUsage(const char* argv0) {
             << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
             << "       " << argv0
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
+            << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] < NUL-separated messages, tools (JSON)\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n"
             << "       " << argv0 << " --model <path.gguf> --format-chat-json < NUL-separated groups of 5: messages,"
             << " tools, variables (JSON), template (empty = the model's own), flags (g = generation prompt, t = thinking)\n";
@@ -149,6 +150,58 @@ int PrintJinjaChatTokens(const std::string& model_path) {
     for (size_t k = 0; k < tokens.size(); ++k) std::cout << (k > 0 ? "," : "") << tokens[k];
     std::cout << "]\n";
   }
+  return 0;
+}
+
+// Answers the conversation on stdin, NUL-separated messages and tools, both JSON. Prints each delta of the reply and
+// then the whole message, one per line.
+int AnswerChat(const std::string& model_path, uint32_t max_tokens) {
+  std::vector<std::string> fields = ReadNulSeparatedStdin();
+  fields.resize(2);
+  auto rt = sdk::AcquireRuntime();
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  if (!model) {
+    std::cerr << "Cannot load " << model_path << "\n";
+    return 1;
+  }
+  ChatFormatParams chat{};
+  chat.messages_json = fields[0];
+  chat.tools_json = fields[1];
+  chat.local_time = 1722042061;
+  std::vector<int32_t> tokens;
+  std::string error;
+  if (xpcom::Failed(sdk::FormatChatExToVector(model.Get(), chat, tokens, &error))) {
+    std::cerr << "Cannot format the chat: " << error << "\n";
+    return 1;
+  }
+  ChatReplyParams params{};
+  params.tools_json = fields[1];
+  params.prompt_tokens = Int32Slice(tokens.data(), tokens.size());
+  auto parser = sdk::CreateReplyParser(model.Get(), params);
+  ContextExParams cparams{};
+  cparams.max_seq_len = static_cast<uint32_t>(tokens.size()) + max_tokens;
+  auto ctx = sdk::CreateContextEx(model.Get(), cparams);
+  if (!parser || !ctx) return 1;
+  GenerationExParams gen{};
+  gen.max_new_tokens = max_tokens;
+  gen.temperature = 0.0f;
+  std::string text;
+  bool ok = true;
+  const xpcom::Result hr = sdk::GenerateExWithCallback(
+      ctx.Get(), tokens, gen,
+      [&](int32_t id, xpcom::StringView) {
+        xpcom::ComPtr<xpcom::IBuffer> delta;
+        ok = ok && xpcom::Succeeded(parser->AddTokens(Int32Slice(&id, 1), delta.Put()));
+        if (delta) std::cout << delta->ToString() << "\n";
+      },
+      text);
+  std::cerr << "Raw text: " << text << "\n";
+  xpcom::ComPtr<xpcom::IBuffer> delta;
+  xpcom::ComPtr<xpcom::IBuffer> message;
+  if (xpcom::Failed(hr) || !ok || xpcom::Failed(parser->Finish(delta.Put(), message.Put()))) return 1;
+  if (delta) std::cout << delta->ToString() << "\n";
+  std::cout << message->ToString() << "\n";
   return 0;
 }
 
@@ -234,6 +287,7 @@ int main(int argc, char** argv) {
   std::string kv_type = "F32";
   bool format_chat = false;
   bool format_chat_json = false;
+  bool answer_chat = false;
   size_t n_last = 0;
   std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
@@ -264,6 +318,8 @@ int main(int argc, char** argv) {
       format_chat = true;
     } else if (arg == "--format-chat-json") {
       format_chat_json = true;
+    } else if (arg == "--answer-chat") {
+      answer_chat = true;
     } else if (arg == "--last" && i + 1 < argc) {
       n_last = static_cast<size_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
@@ -284,8 +340,10 @@ int main(int argc, char** argv) {
     }
   }
 
-  if ((format_chat || format_chat_json) && !model_path.empty()) {
-    const int rc = format_chat ? PrintChatTokens(model_path) : PrintJinjaChatTokens(model_path);
+  if ((format_chat || format_chat_json || answer_chat) && !model_path.empty()) {
+    const int rc = answer_chat   ? AnswerChat(model_path, max_tokens)
+                   : format_chat ? PrintChatTokens(model_path)
+                                 : PrintJinjaChatTokens(model_path);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
   if (prompts_stdin) {

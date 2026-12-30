@@ -43,6 +43,8 @@ class GgufTokenizer {
   std::string TokenToPiece(int32_t token_id, bool render_special = true) const;
 
   bool IsSpecialToken(int32_t token_id) const noexcept;
+  // Ordinary text never becomes one of these.
+  bool IsControlToken(int32_t id) const noexcept;
   bool IsEndOfGeneration(int32_t token_id) const noexcept;
 
   TokenizerKind Kind() const noexcept { return kind_; }
@@ -75,7 +77,6 @@ class GgufTokenizer {
                            std::vector<int32_t>& out) const;
   // Finds a token that ordinary text may become, so never a control token. Returns -1 if there is none.
   int32_t FindTextToken(const std::string& name) const;
-  bool IsControlToken(int32_t id) const noexcept;
 
   TokenizerKind kind_ = TokenizerKind::GreedyFallback;
   PreTokenizer pre_tokenizer_;

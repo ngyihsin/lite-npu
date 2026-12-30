@@ -153,9 +153,40 @@ litenpu::sdk::GenerateExWithCallback(
 
 - **Cache reuse:** send the whole conversation each turn. The part that is already in the KV cache is not evaluated again.
 - **Control tokens:** text such as `<|im_end|>` inside a message stays ordinary text, so it cannot pose as another role. The same holds for tool results, tool definitions and variables. Only text that the template itself writes can become a control token.
-- **Tools and thinking:** `tools_json` takes tool definitions, and messages can contain `tool_calls`, tool results and `reasoning_content`, all as in OpenAI's API. `enable_thinking = 0` (`--no-thinking`) asks a model to answer without reasoning first, if its template supports that. Tool calls in the reply are not parsed yet.
+- **Tools and thinking:** `tools_json` takes tool definitions, and messages can contain `tool_calls`, tool results and `reasoning_content`, all as in OpenAI's API. `enable_thinking = 0` (`--no-thinking`) asks a model to answer without reasoning first, if its template supports that.
 - **Other templates:** `template_source` (`--chat-template-file`) replaces the model's template, and `variables_json` passes more variables to it. The interpreter supports what chat templates use, but not `include`, `import` and `extends`. It limits steps, memory and nesting, so a template from an untrusted file cannot hang or crash the app.
 - **Built-in formats:** `sdk::FormatChatToVector` (`--chat-template chatml`, `llama3`, `llama2` or `zephyr`) does without a Jinja template.
+
+### Tool calls and reasoning in replies
+
+`sdk::CreateReplyParser` makes a parser that splits a reply into `reasoning_content`, `content` and `tool_calls` while it is generated, in the JSON form of OpenAI's API:
+
+```cpp
+litenpu::ChatReplyParams rp{};
+rp.tools_json = tools;  // the same as for the prompt
+rp.prompt_tokens = litenpu::Int32Slice(tokens.data(), tokens.size());
+auto parser = litenpu::sdk::CreateReplyParser(model.Get(), rp);
+litenpu::sdk::GenerateExWithCallback(
+    llm_ctx.Get(), tokens, params,
+    [&](int32_t id, xpcom::StringView) {
+      if (id < 0) return;
+      xpcom::ComPtr<xpcom::IBuffer> delta;  // for example {"content": "Hi"}
+      parser->AddTokens(litenpu::Int32Slice(&id, 1), delta.Put());
+      if (delta) std::cout << delta->ToString() << "\n";
+    },
+    reply);
+xpcom::ComPtr<xpcom::IBuffer> last_delta, message;
+parser->Finish(last_delta.Put(), message.Put());  // {"role": "assistant", "content": ..., "tool_calls": [...]}
+```
+
+Add the message to the conversation, then one with the role `tool` for each result, and generate again.
+
+- **Formats:** Hermes and Qwen, Llama 3 (JSON and Pythonic), Mistral, Gemma 4 and DeepSeek R1, V3 and V3.1. The parser finds out from the chat template which one a model uses; `tool_format` and `reasoning_format` choose one by hand. Calls in other formats stay in the content.
+- **What counts as a call:** if a marker such as `[TOOL_CALLS]` is a control token of the model, only that token counts, not the same text. In formats that use ordinary text, a call must name one of the tools in `tools_json`. The model can still call a tool with any arguments, so check them before you act on them.
+- **Broken calls:** nothing is lost. Text that turns out not to be a call becomes content, and a call that is cut off keeps the arguments it has, which are then not valid JSON.
+- **Stop strings:** the parser sees whole tokens, so its content can include a stop string and what follows it in the same token.
+
+`litenpu_cli --chat` shows reasoning dimmed in a terminal, and between `<think>` tags elsewhere.
 
 ### Smaller KV caches
 
@@ -191,7 +222,7 @@ After a shift, the remaining tokens still carry some influence of the dropped on
 
 If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

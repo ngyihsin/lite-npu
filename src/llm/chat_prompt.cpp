@@ -18,10 +18,10 @@ Json Message(std::string_view role, Json content) {
   return m;
 }
 
-Json Parts(std::string_view text) {
+Json Parts(std::string_view text, std::string_view type = "text") {
   Json part;
-  part.Set("type", Json::String("text"));
-  part.Set("text", Json::String(text));
+  part.Set("type", Json::String(type));
+  part.Set(type, Json::String(text));
   Json parts;
   parts.type = Json::Type::Array;
   parts.array.push_back(std::move(part));
@@ -88,13 +88,60 @@ bool ChatPrompt::Init(std::string_view source, std::string_view bos, std::string
     if (!RenderPrepared(std::move(list), request, out, ignored)) return false;
     const std::string& text = out.Bytes();
     // A list that is printed as it is does not count.
-    return text.find(kProbe) != std::string::npos && text.find("'text'") == std::string::npos &&
-           text.find("\"text\"") == std::string::npos;
+    const size_t at = text.find(kProbe);
+    return at != std::string::npos && text.find("'text'") == std::string::npos &&
+           text.find("\"text\"") == std::string::npos && (at < 2u || (text.compare(at - 2u, 2, " '") != 0 &&
+                                                                       text.compare(at - 2u, 2, " \"") != 0));
   };
   takes_parts_ = shows({Message("user", Parts(kProbe))});
   takes_text_ = shows({Message("user", Json::String(kProbe))}) || !takes_parts_;
   const auto content = [&](std::string_view text) { return takes_text_ ? Json::String(text) : Parts(text); };
   takes_system_ = shows({Message("system", content(kProbe)), Message("user", content("Hi"))});
+
+  // Tries where the reasoning goes in a reply. Many templates only show it in one with tool calls, or in the last one.
+  Json call;
+  ParseJson(R"({"id": "abcdefghi", "type": "function", "function": {"name": "f"}})", call, error);
+  Json arguments;
+  arguments.type = Json::Type::Object;
+  arguments.string = "{}";
+  arguments.has_text = true;
+  call.object.back().second.Set("arguments", arguments);
+  Json calls;
+  calls.type = Json::Type::Array;
+  calls.array.push_back(std::move(call));
+  Json result = Message("tool", content(kProbe));
+  result.Set("tool_call_id", Json::String("abcdefghi"));
+  result.Set("name", Json::String("f"));
+  const auto shows_reply = [&](std::string_view field, std::string_view value, std::string_view text, bool with_calls) {
+    Json reply = Message("assistant", content(text));
+    if (field == "part") {
+      reply.Set("content", Parts(value, "thinking"));
+    } else if (!field.empty()) {
+      reply.Set(field, Json::String(value));
+    }
+    std::vector<Json> messages = {Message("user", content("Hi")), std::move(reply)};
+    if (with_calls) {
+      messages[1].Set("tool_calls", calls);
+      messages.push_back(result);
+      if (value == kProbe) messages[2].Set("content", content("ok"));
+    }
+    return shows(std::move(messages));
+  };
+  for (const std::string_view field : {"reasoning_content", "reasoning", "thinking", "part"}) {
+    const std::string_view word = field == "part" ? std::string_view("thinking") : field;
+    if (source.find(word) == std::string_view::npos) continue;
+    const bool with_calls = shows_reply(field, kProbe, "", true);
+    if (!with_calls && !shows_reply(field, kProbe, "a", false)) continue;
+    if (field == "part") {
+      reasoning_is_part_ = true;
+      break;
+    }
+    if (field != "reasoning_content") reasoning_field_ = field;
+    reasoning_or_content_ = with_calls && !shows_reply(field, kProbe, "a", true);
+    needs_reasoning_ = shows_reply(field, "", "", true) && !shows_reply("", "", "", true);
+    break;
+  }
+  error.clear();
   return true;
 }
 
@@ -130,6 +177,29 @@ bool ChatPrompt::Prepare(Json& messages, std::string& error) const {
         for (auto& [name, value] : part.object) {
           if (name == "text") Trim(value);
         }
+      }
+    }
+    if (role->string == "assistant") {
+      const Json* calls = m.Find("tool_calls");
+      const bool has_calls = calls != nullptr && !calls->array.empty();
+      const std::string field = reasoning_field_.empty() ? "reasoning_content" : reasoning_field_;
+      const Json* found = m.Find("reasoning_content");
+      const std::string reasoning = found != nullptr ? found->string : std::string();
+      const bool has_content = !content.string.empty() || !content.array.empty();
+      if (reasoning_is_part_) {
+        if (!reasoning.empty()) {
+          if (content.IsString()) content = content.string.empty() ? Json{} : Parts(content.string);
+          Json parts = Parts(reasoning, "thinking");
+          for (Json& part : content.array) parts.array.push_back(std::move(part));
+          content = std::move(parts);
+        }
+      } else if (has_calls && has_content && reasoning_or_content_) {
+        for (auto& [name, value] : m.object) {
+          if (name == field) value = Json::String("");
+        }
+      } else if (const Json* own = m.Find(field); own == nullptr ? needs_reasoning_ || !reasoning.empty()
+                                                                 : own->type == Json::Type::Null && needs_reasoning_) {
+        m.Set(field, Json::String(reasoning));
       }
     }
     m.Set("content", std::move(content));

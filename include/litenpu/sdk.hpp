@@ -311,6 +311,88 @@ inline xpcom::Result FormatChatExToVector(IModel* model,
   return hr;
 }
 
+// Creates a parser that splits a reply into reasoning, content and tool calls, through IChatReplyExt.
+inline xpcom::ComPtr<IChatReplyParser> CreateReplyParser(IModel* model,
+                                                         ChatReplyParams params,
+                                                         xpcom::Result* out_result = nullptr) {
+  xpcom::Result hr = xpcom::Result::ErrInvalidPointer;
+  xpcom::ComPtr<IChatReplyParser> parser;
+  if (model != nullptr) {
+    if (auto ext = xpcom::QueryInterface<IChatReplyExt>(model, &hr)) hr = ext->CreateReplyParser(&params, parser.Put());
+  }
+  if (out_result != nullptr) *out_result = hr;
+  return parser;
+}
+
+// Returns a string member of a JSON object such as "content" of a delta, or "" if there is none. It does not look
+// inside other members. The JSON must be valid.
+inline std::string GetJsonString(const std::string& json, const std::string& key) {
+  size_t i = 0;
+  const auto read = [&] {
+    std::string text;
+    const auto hex = [&] {
+      uint32_t code = 0;
+      for (int k = 0; k < 4 && i < json.size(); ++k, ++i) {
+        const char c = json[i];
+        code = code * 16u + static_cast<uint32_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+      }
+      return code;
+    };
+    for (++i; i < json.size() && json[i] != '"';) {
+      if (json[i] != '\\' || i + 1u >= json.size()) {
+        text += json[i++];
+        continue;
+      }
+      const char c = json[i + 1u];
+      i += 2u;
+      if (c != 'u') {
+        text += c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c;
+        continue;
+      }
+      uint32_t code = hex();
+      if (code >= 0xD800u && code < 0xDC00u && json.compare(i, 2, "\\u") == 0) {
+        i += 2u;
+        code = 0x10000u + ((code - 0xD800u) << 10) + ((hex() - 0xDC00u) & 0x3FFu);
+      }
+      const auto put = [&](uint32_t byte) { text += static_cast<char>(static_cast<unsigned char>(byte)); };
+      if (code < 0x80u) {
+        put(code);
+      } else {
+        if (code >= 0x10000u) {
+          put(0xF0u | (code >> 18));
+          put(0x80u | ((code >> 12) & 0x3Fu));
+        } else if (code >= 0x800u) {
+          put(0xE0u | (code >> 12));
+        } else {
+          put(0xC0u | (code >> 6));
+        }
+        if (code >= 0x800u) put(0x80u | ((code >> 6) & 0x3Fu));
+        put(0x80u | (code & 0x3Fu));
+      }
+    }
+    if (i < json.size()) ++i;
+    return text;
+  };
+  int depth = 0;
+  while (i < json.size()) {
+    const char c = json[i];
+    if (c == '"') {
+      const std::string name = read();
+      if (depth != 1) continue;
+      while (i < json.size() && json[i] == ' ') ++i;
+      if (i >= json.size() || json[i] != ':') continue;  // a value
+      ++i;
+      while (i < json.size() && json[i] == ' ') ++i;
+      if (name == key) return i < json.size() && json[i] == '"' ? read() : std::string();
+      continue;
+    }
+    if (c == '{' || c == '[') ++depth;
+    if (c == '}' || c == ']') --depth;
+    ++i;
+  }
+  return {};
+}
+
 // Like GenerateWithCallback, through IGenerationExt. The token ID is -1 in a last call that only delivers
 // text held back for a stop string.
 template <typename Callable>
