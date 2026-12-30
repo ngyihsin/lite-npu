@@ -103,6 +103,8 @@ add_library(litenpu ${_litenpu_lib_type}
   src/qnn/qnn_engine.cpp
   src/llm/gguf.cpp
   src/llm/tokenizer.cpp
+  src/llm/chat_template.cpp
+  src/llm/sampler.cpp
   src/llm/llama_engine.cpp
 )
 add_library(litenpu::litenpu ALIAS litenpu)
@@ -326,6 +328,7 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_abi_and_hexagon tests/test_abi_and_hexagon.cpp)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} ${LITENPU_KERNEL_SOURCES})
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
+  litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   # Opt-in real-model GGUF end-to-end runner (invoked by scripts/verify_real_gguf.py in CI).

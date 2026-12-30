@@ -210,6 +210,49 @@ inline xpcom::Result TokenizeToVector(IModel* model,
   return hr;
 }
 
+// Lays out a conversation as token IDs in the model's own chat format, or in the named one.
+inline xpcom::Result FormatChatToVector(IModel* model,
+                                        const std::vector<ChatMessage>& messages,
+                                        std::vector<int32_t>& out_tokens,
+                                        xpcom::StringView format_name = {},
+                                        bool add_generation_prompt = true) {
+  XPCOM_ENSURE_ARG_POINTER(model);
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto chat = xpcom::QueryInterface<IChatTemplateExt>(model, &hr);
+  if (!chat) return hr;
+  const ChatMessageSlice slice(messages.data(), messages.size());
+  size_t count = 0;
+  hr = chat->FormatChat(slice, format_name, add_generation_prompt, MutableInt32Slice{}, &count);
+  if (hr != xpcom::Result::ErrOutOfRange) return hr;
+  out_tokens.resize(count);
+  return chat->FormatChat(
+      slice, format_name, add_generation_prompt, MutableInt32Slice(out_tokens.data(), count), &count);
+}
+
+// Like GenerateWithCallback, through IGenerationExt. The token ID is -1 in a last call that only delivers
+// text held back for a stop string.
+template <typename Callable>
+xpcom::Result GenerateExWithCallback(IInferenceContext* ctx,
+                                     const std::vector<int32_t>& prompt_tokens,
+                                     GenerationExParams params,
+                                     Callable&& on_token,
+                                     std::string& out_text,
+                                     GenerationStats* out_stats = nullptr) {
+  XPCOM_ENSURE_ARG_POINTER(ctx);
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto gen = xpcom::QueryInterface<IGenerationExt>(ctx, &hr);
+  if (!gen) return hr;
+  auto cb = MakeTokenCallback(std::forward<Callable>(on_token));
+  xpcom::ComPtr<xpcom::IBuffer> text_buf;
+  GenerationStats stats{};
+  hr = gen->GenerateEx(Int32Slice(prompt_tokens.data(), prompt_tokens.size()), &params, cb.Get(), text_buf.Put(),
+                       out_stats != nullptr ? out_stats : &stats);
+  if (xpcom::Succeeded(hr) && text_buf) {
+    out_text = text_buf->ToString();
+  }
+  return hr;
+}
+
 // Header-only convenience helper for streaming text generation using a lambda.
 template <typename Callable>
 xpcom::Result GenerateWithCallback(IInferenceContext* ctx,

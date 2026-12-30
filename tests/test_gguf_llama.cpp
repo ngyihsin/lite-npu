@@ -304,6 +304,14 @@ TEST_CASE(SentencePieceTokenizerAndByteFallback) {
     EXPECT_EQ(toks[2], 16);
     EXPECT_EQ(toks[3], 17 + 0x21);
 
+    // Text after a special token gets a leading space too, as in llama.cpp.
+    std::vector<int32_t> split;
+    ASSERT_TRUE(xpcom::Succeeded(sdk::TokenizeToVector(model.Get(), "Hi</s>there", false, split)));
+    ASSERT_EQ(split.size(), 3u);
+    EXPECT_EQ(split[0], 11);
+    EXPECT_EQ(split[1], 2);
+    EXPECT_EQ(split[2], 16);
+
     // Detokenize without BOS should recover exact "Hi there!" (stripping SPM leading space).
     xpcom::ComPtr<xpcom::IBuffer> decoded;
     ASSERT_TRUE(xpcom::Succeeded(

@@ -30,14 +30,16 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 @contextlib.contextmanager
-def llama_server(llama_dir: Path, model: str, n_ctx: int, env: dict[str, str]) -> Iterator[str]:
+def llama_server(
+    llama_dir: Path, model: str, n_ctx: int, env: dict[str, str], extra_args: list[str] | None = None
+) -> Iterator[str]:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(
             [str(llama_dir / "llama-server"), "-m", model, "--host", "127.0.0.1", "--port", str(port),
-             "-c", str(n_ctx), "-np", "1", "--no-warmup"],
+             "-c", str(n_ctx), "-np", "1", "--no-warmup", *(extra_args or [])],
             stdout=log, stderr=subprocess.STDOUT, env=env,
         )
         try:

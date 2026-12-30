@@ -629,9 +629,9 @@ void GgufTokenizer::EncodeBpeSegment(std::string_view segment, std::vector<int32
       for (unsigned char ch : chunk) {
         full_sym += tables.byte_to_utf8[ch];
       }
-      auto it = token_to_id_.find(full_sym);
-      if (it != token_to_id_.end()) {
-        out.push_back(it->second);
+      const int32_t token = FindTextToken(full_sym);
+      if (token >= 0) {
+        out.push_back(token);
         continue;
       }
     }
@@ -693,16 +693,16 @@ void GgufTokenizer::EncodeBpeSegment(std::string_view segment, std::vector<int32
     for (int i = 0; i >= 0; i = nodes[static_cast<size_t>(i)].next) {
       const SymNode& nd = nodes[static_cast<size_t>(i)];
       if (!nd.alive) continue;
-      auto it = token_to_id_.find(nd.text);
-      if (it != token_to_id_.end()) {
-        out.push_back(it->second);
+      const int32_t token = FindTextToken(nd.text);
+      if (token >= 0) {
+        out.push_back(token);
       } else {
         size_t p = 0;
         while (p < nd.text.size()) {
           const size_t cl = Utf8CharLen(nd.text, p);
-          auto bit = token_to_id_.find(nd.text.substr(p, cl));
-          if (bit != token_to_id_.end()) {
-            out.push_back(bit->second);
+          const int32_t token = FindTextToken(nd.text.substr(p, cl));
+          if (token >= 0) {
+            out.push_back(token);
           } else {
             out.push_back(unk_id_);
           }
@@ -774,9 +774,9 @@ void GgufTokenizer::EncodeSpmSegment(std::string_view segment,
     merged.reserve(lt.size() + rt.size());
     merged += lt;
     merged += rt;
-    auto it = token_to_id_.find(merged);
-    if (it != token_to_id_.end()) {
-      const size_t id = static_cast<size_t>(it->second);
+    const int32_t token = FindTextToken(merged);
+    if (token >= 0) {
+      const size_t id = static_cast<size_t>(token);
       const float sc = (id < scores_.size()) ? scores_[id] : 0.0f;
       pq.push(PairCand{sc, l, r, lt.size() + rt.size()});
     }
@@ -810,9 +810,9 @@ void GgufTokenizer::EncodeSpmSegment(std::string_view segment,
   for (int i = 0; i >= 0; i = nodes[static_cast<size_t>(i)].next) {
     const SymNode& nd = nodes[static_cast<size_t>(i)];
     if (!nd.alive) continue;
-    auto it = token_to_id_.find(nd.text);
-    if (it != token_to_id_.end()) {
-      out.push_back(it->second);
+    const int32_t token = FindTextToken(nd.text);
+    if (token >= 0) {
+      out.push_back(token);
     } else {
       for (unsigned char ch : nd.text) {
         if (byte_token_ids_[ch] >= 0) {
@@ -826,6 +826,7 @@ void GgufTokenizer::EncodeSpmSegment(std::string_view segment,
 }
 
 void GgufTokenizer::EncodeGreedySegment(std::string_view segment,
+                                        bool parse_control,
                                         std::vector<int32_t>& out) const {
   size_t pos = 0;
   const uint32_t vocab_size = static_cast<uint32_t>(vocab_.size());
@@ -835,7 +836,8 @@ void GgufTokenizer::EncodeGreedySegment(std::string_view segment,
     for (size_t id = 0; id < vocab_.size(); ++id) {
       const std::string& tok = vocab_[id];
       if (!tok.empty() && tok.size() > best_len && pos + tok.size() <= segment.size() &&
-          segment.compare(pos, tok.size(), tok) == 0) {
+          segment.compare(pos, tok.size(), tok) == 0 &&
+          (parse_control || !IsControlToken(static_cast<int32_t>(id)))) {
         best_len = tok.size();
         best_id = static_cast<int32_t>(id);
       }
@@ -858,43 +860,69 @@ std::vector<int32_t> GgufTokenizer::Encode(std::string_view text, bool add_bos) 
   if (add_bos && bos_id_ >= 0 && static_cast<size_t>(bos_id_) < vocab_.size()) {
     tokens.push_back(bos_id_);
   }
-  if (text.empty()) return tokens;
+  EncodeText(text, true, tokens);
+  return tokens;
+}
 
-  auto encode_plain = [&](std::string_view seg, bool first_segment) {
+void GgufTokenizer::EncodePlainText(std::string_view text, std::vector<int32_t>& out) const {
+  EncodeText(text, false, out);
+}
+
+int32_t GgufTokenizer::FindTextToken(const std::string& name) const {
+  const auto it = token_to_id_.find(name);
+  return it != token_to_id_.end() && !IsControlToken(it->second) ? it->second : -1;
+}
+
+bool GgufTokenizer::IsControlToken(int32_t id) const noexcept {
+  const size_t i = static_cast<size_t>(id);
+  // Some files mark "<|...|>" control tokens as user-defined.
+  if (i < token_types_.size()) {
+    return token_types_[i] == kTokenTypeControl ||
+           (token_types_[i] == kTokenTypeUserDefined && vocab_[i].compare(0, 2, "<|") == 0);
+  }
+  return id == bos_id_ || id == eos_id_;
+}
+
+int32_t GgufTokenizer::FindToken(std::string_view name) const {
+  const auto it = token_to_id_.find(std::string(name));
+  return it != token_to_id_.end() ? it->second : -1;
+}
+
+void GgufTokenizer::EncodeText(std::string_view text, bool parse_control, std::vector<int32_t>& tokens) const {
+  if (text.empty()) return;
+
+  // SentencePiece text gets a leading space at the start and after every special token.
+  auto encode_plain = [&](std::string_view seg) {
     if (seg.empty()) return;
     switch (kind_) {
       case TokenizerKind::ByteLevelBpe:
         EncodeBpeSegment(seg, tokens);
         break;
       case TokenizerKind::SentencePiece:
-        EncodeSpmSegment(seg, add_space_prefix_ && first_segment, tokens);
+        EncodeSpmSegment(seg, add_space_prefix_, tokens);
         break;
       case TokenizerKind::GreedyFallback:
-        EncodeGreedySegment(seg, tokens);
+        EncodeGreedySegment(seg, parse_control, tokens);
         break;
     }
   };
 
   if (special_tokens_.empty() || kind_ == TokenizerKind::GreedyFallback) {
-    encode_plain(text, true);
-    return tokens;
+    encode_plain(text);
+    return;
   }
 
   size_t pos = 0;
   size_t plain_start = 0;
-  bool first_plain = true;
   while (pos < text.size()) {
     bool matched = false;
     for (const auto& [sp, sp_id] : special_tokens_) {
-      if (pos + sp.size() <= text.size() && text.compare(pos, sp.size(), sp) == 0) {
-        if (pos > plain_start) {
-          encode_plain(text.substr(plain_start, pos - plain_start), first_plain);
-          first_plain = false;
-        }
+      if (pos + sp.size() <= text.size() && text.compare(pos, sp.size(), sp) == 0 &&
+          (parse_control || !IsControlToken(sp_id))) {
+        encode_plain(text.substr(plain_start, pos - plain_start));
         tokens.push_back(sp_id);
         pos += sp.size();
         plain_start = pos;
-        first_plain = false;
         matched = true;
         break;
       }
@@ -903,10 +931,7 @@ std::vector<int32_t> GgufTokenizer::Encode(std::string_view text, bool add_bos) 
       ++pos;
     }
   }
-  if (plain_start < text.size()) {
-    encode_plain(text.substr(plain_start), first_plain);
-  }
-  return tokens;
+  encode_plain(text.substr(plain_start));
 }
 
 std::string GgufTokenizer::TokenToPiece(int32_t token_id, bool render_special) const {

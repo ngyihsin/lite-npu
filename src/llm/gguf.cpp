@@ -984,6 +984,14 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   w.WriteKvI32("tokenizer.ggml.eos_token_id", cfg.eos_token_id);
   ++n_kv;
 
+  if (!cfg.chat_template.empty()) {
+    w.WriteKvString("tokenizer.chat_template", cfg.chat_template);
+    ++n_kv;
+  }
+  if (!cfg.add_space_prefix) {
+    w.WriteKvBool("tokenizer.ggml.add_space_prefix", false);
+    ++n_kv;
+  }
   if (!cfg.tokenizer_model.empty()) {
     w.WriteKvString("tokenizer.ggml.model", cfg.tokenizer_model);
     ++n_kv;

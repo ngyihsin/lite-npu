@@ -87,7 +87,35 @@ void PrintUsage(const char* argv0) {
             << " --model <path.gguf> [--prompt <text>] [--tokens <N>] [--ctx-len <N>]"
             << " [--threads <N>] [--no-parity] [--tokenize-only] [--prompts-stdin] [--json]\n"
             << "       " << argv0
-            << " --model <path.gguf> --logits-out <file> --last <N> [--threads <N>] < token_ids\n";
+            << " --model <path.gguf> --logits-out <file> --last <N> [--threads <N>] < token_ids\n"
+            << "       " << argv0 << " --model <path.gguf> --format-chat < NUL-separated role, text, role, text...\n";
+}
+
+std::vector<std::string> ReadNulSeparatedStdin();
+
+// Prints the token IDs of the conversation on stdin, ready for the model's reply.
+int PrintChatTokens(const std::string& model_path) {
+  const std::vector<std::string> fields = ReadNulSeparatedStdin();
+  std::vector<ChatMessage> messages;
+  for (size_t i = 0; i + 1 < fields.size(); i += 2) {
+    const ChatRole role = fields[i] == "system" ? ChatRole::System
+                          : fields[i] == "user" ? ChatRole::User
+                                                : ChatRole::Assistant;
+    messages.push_back({role, fields[i + 1]});
+  }
+  auto rt = sdk::AcquireRuntime();
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, {}) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  std::vector<int32_t> tokens;
+  const xpcom::Result hr =
+      model ? sdk::FormatChatToVector(model.Get(), messages, tokens) : xpcom::Result::ErrFailure;
+  if (xpcom::Failed(hr)) {
+    std::cerr << "Cannot format the chat: " << xpcom::ResultToString(hr) << "\n";
+    return 1;
+  }
+  for (size_t i = 0; i < tokens.size(); ++i) std::cout << (i > 0 ? "," : "[") << tokens[i];
+  std::cout << "]\n";
+  return 0;
 }
 
 // Evaluates the token IDs on stdin and writes the raw F32 logits after each of the last n_last tokens.
@@ -158,6 +186,7 @@ std::vector<std::string> ReadNulSeparatedStdin() {
 int main(int argc, char** argv) {
   std::string model_path;
   std::string logits_out;
+  bool format_chat = false;
   size_t n_last = 0;
   std::vector<std::string> prompts;
   uint32_t max_tokens = 8;
@@ -182,6 +211,8 @@ int main(int argc, char** argv) {
       num_threads = static_cast<uint32_t>(std::stoul(argv[++i]));
     } else if (arg == "--logits-out" && i + 1 < argc) {
       logits_out = argv[++i];
+    } else if (arg == "--format-chat") {
+      format_chat = true;
     } else if (arg == "--last" && i + 1 < argc) {
       n_last = static_cast<size_t>(std::stoul(argv[++i]));
     } else if (arg == "--no-parity") {
@@ -202,6 +233,10 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (format_chat && !model_path.empty()) {
+    const int rc = PrintChatTokens(model_path);
+    return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
+  }
   if (prompts_stdin) {
     auto stdin_prompts = ReadNulSeparatedStdin();
     prompts.insert(prompts.end(), stdin_prompts.begin(), stdin_prompts.end());

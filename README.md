@@ -55,6 +55,10 @@ ctest --test-dir build --output-on-failure
 # Load a real GGUF v2/v3 Llama / Qwen2 / Qwen3 model file
 ./build/litenpu_cli --model /path/to/model.gguf --prompt "Hello Qualcomm Hexagon" --tokens 32
 
+# Chat with an instruct model (ChatML, Llama 2, Llama 3 or Zephyr format, read from the GGUF file)
+./build/litenpu_cli --model /path/to/model-instruct.gguf --backend cpu --chat \
+  --system "Answer briefly." --temp 0.7 --min-p 0.05 --ctx-len 4096
+
 # Verify a real GGUF model end-to-end (Hexagon/CPU parity + tokenization & greedy parity vs llama.cpp)
 python3 scripts/verify_real_gguf.py \
   --litenpu-runner ./build/test_real_gguf \
@@ -119,6 +123,30 @@ litenpu::sdk::GenerateWithCallback(
 // Release all plugin ComPtrs before unloading backend plugins
 litenpu::ShutdownRuntime();
 ```
+
+### Chat and sampling
+
+`sdk::FormatChatToVector` turns a conversation into token IDs, and `sdk::GenerateExWithCallback` generates the reply:
+
+```cpp
+std::vector<litenpu::ChatMessage> messages = {{litenpu::ChatRole::User, "Hello!"}};
+std::vector<int32_t> tokens;
+litenpu::sdk::FormatChatToVector(model.Get(), messages, tokens);
+
+litenpu::GenerationExParams params{};
+params.temperature = 0.7f;
+params.min_p = 0.05f;
+std::string reply;
+litenpu::sdk::GenerateExWithCallback(
+    llm_ctx.Get(), tokens, params,
+    [](int32_t, xpcom::StringView piece) { std::cout << piece.ToStd() << std::flush; }, reply);
+```
+
+- **Cache reuse:** send the whole conversation each turn. The part that is already in the KV cache is not evaluated again.
+- **Control tokens:** text such as `<|im_end|>` inside a message stays ordinary text, so it cannot pose as another role.
+- **Templates:** the model's Jinja template is not run. Its format is recognized, and unknown ones fail with `ErrNotFound`; pass a format name to choose one yourself. Tool calls are not supported.
+
+These use the `IChatTemplateExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 
