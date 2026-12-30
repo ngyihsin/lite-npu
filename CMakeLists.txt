@@ -61,6 +61,7 @@ endif()
 
 set(LITENPU_QUANT_SOURCES
   src/core/quant.cpp
+  src/core/quant_iq_tables.cpp
 )
 set(LITENPU_KERNEL_SOURCES
   src/core/cpu_kernels.cpp
@@ -233,6 +234,8 @@ install(DIRECTORY include/litenpu
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/xpcom_idl_litenpu_idl/litenpu.hpp"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
 )
+
+install(FILES THIRD_PARTY_NOTICES DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 
 install(EXPORT LiteNPUTargets
   FILE LiteNPUTargets.cmake

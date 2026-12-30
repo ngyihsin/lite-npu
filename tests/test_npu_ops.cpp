@@ -661,7 +661,17 @@ TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
 
 constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,
                                          DataType::Q5_1, DataType::Q4_K, DataType::Q5_K, DataType::Q6_K,
-                                         DataType::Q2_K, DataType::Q3_K, DataType::IQ4_NL, DataType::IQ4_XS};
+                                         DataType::Q2_K, DataType::Q3_K, DataType::IQ4_NL, DataType::IQ4_XS,
+                                         DataType::IQ1_S, DataType::IQ1_M, DataType::IQ2_XXS, DataType::IQ2_XS,
+                                         DataType::IQ2_S, DataType::IQ3_XXS, DataType::IQ3_S};
+
+// IQ1_M spreads the FP16 scale of a block over the high bits of four 16-bit words at the end.
+void SetIq1MScale(uint8_t* block, uint16_t scale) {
+  for (size_t i = 0; i < 4u; ++i) {
+    uint8_t& byte = block[48u + 2u * i + 1u];
+    byte = static_cast<uint8_t>((byte & 0x0F) | (((scale >> (4u * i)) & 15u) << 4));
+  }
+}
 
 TEST_CASE(Int8ActivationKernelsMatchReference) {
   std::mt19937 rng(7);
@@ -683,6 +693,10 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
         uint8_t* p = w.data() + b * block_bytes;
         const bool scale_last = dt == DataType::Q6_K || dt == DataType::Q3_K;
         const size_t at = scale_last ? block_bytes - 2 : dt == DataType::Q2_K ? block_bytes - 4 : 0;
+        if (dt == DataType::IQ1_M) {
+          SetIq1MScale(p, d);
+          continue;
+        }
         std::memcpy(p + at, &d, 2);
         if (dt == DataType::Q2_K) std::memcpy(p + at + 2, &m, 2);
         if (dt == DataType::Q4_1 || dt == DataType::Q5_1 || dt == DataType::Q4_K || dt == DataType::Q5_K) {
@@ -743,19 +757,39 @@ TEST_CASE(ExpandedWeightsMatchGgufPackage) {
     int scale_at;
     int min_at;
     uint32_t hash;
+    size_t blocks = 2;
   };
   const Case cases[] = {
       {DataType::Q2_K, 80, 82, 0x8CC9A8B8u},
       {DataType::Q3_K, 108, -1, 0xA2714732u},
       {DataType::IQ4_NL, 0, -1, 0xBD766F72u},
       {DataType::IQ4_XS, 0, -1, 0x301A3AB2u},
+      // Enough blocks to use nearly every entry of the tables.
+      {DataType::IQ1_S, 0, -1, 0xB6E0B839u, 512},
+      {DataType::IQ1_M, 0, -1, 0xF8F39E9Bu, 512},
+      {DataType::IQ2_XXS, 0, -1, 0xA52606D0u, 512},
+      {DataType::IQ2_XS, 0, -1, 0x1F56AE2Du, 512},
+      {DataType::IQ2_S, 0, -1, 0xF49302C3u, 512},
+      {DataType::IQ3_XXS, 0, -1, 0x99348B53u, 512},
+      {DataType::IQ3_S, 0, -1, 0x49EC12FAu, 512},
   };
   for (const Case& c : cases) {
     const size_t block_bytes = DataTypeBlockBytes(c.dt);
-    const size_t n = 2u * DataTypeBlockSize(c.dt);
-    std::vector<uint8_t> row(2u * block_bytes);
+    const size_t n = c.blocks * DataTypeBlockSize(c.dt);
+    std::vector<uint8_t> row(c.blocks * block_bytes);
     for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<uint8_t>(i * 167u + 13u + (i >> 3) * 59u);
-    for (size_t b = 0; b < 2u; ++b) {
+    if (c.blocks > 2u) {
+      uint32_t state = 1;
+      for (uint8_t& byte : row) {
+        state = state * 1103515245u + 12345u;
+        byte = static_cast<uint8_t>(state >> 16);
+      }
+    }
+    for (size_t b = 0; b < c.blocks; ++b) {
+      if (c.dt == DataType::IQ1_M) {
+        SetIq1MScale(&row[b * block_bytes], 0x2C3B);
+        continue;
+      }
       const uint8_t scale[2] = {0x3B, 0x2C};
       const uint8_t min[2] = {0xA7, 0xB1};
       std::memcpy(&row[b * block_bytes + static_cast<size_t>(c.scale_at)], scale, 2);

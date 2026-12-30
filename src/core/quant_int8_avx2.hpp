@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "core/quant.hpp"
+#include "core/quant_iq.hpp"
 
 namespace litenpu::core {
 namespace {
@@ -204,10 +205,22 @@ inline void Unpack256(const BlockIQ4_XS& b, AvxWeights256& out) noexcept {
   }
 }
 
-// Q2_K, Q3_K and IQ4_XS.
+// The formats of quant_iq.hpp.
+template <typename Block>
+inline void Unpack256(const Block& b, AvxWeights256& out) noexcept {
+  const float d = AvxHalfToFloat(IqScaleBits(b));
+  for (size_t g = 0; g < 8u; ++g) {
+    uint64_t w[4];
+    UnpackIqGroup(b, d, g, w, out.scale + 2u * g);
+    out.w[g] = _mm256_set_epi64x(static_cast<int64_t>(w[3]), static_cast<int64_t>(w[2]), static_cast<int64_t>(w[1]),
+                                 static_cast<int64_t>(w[0]));
+  }
+}
+
+// Q2_K, Q3_K, IQ4_XS and the formats of quant_iq.hpp.
 template <typename Block>
 inline float DotBlocks256(const void* row, const Int8Row& act, size_t k) noexcept {
-  constexpr bool kHasMins = sizeof(Block) == sizeof(BlockQ2_K);
+  constexpr bool kHasMins = std::is_same_v<Block, BlockQ2_K>;
   const auto* blocks = static_cast<const Block*>(row);
   __m256 acc[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
   AvxWeights256 u;
@@ -284,6 +297,16 @@ inline float VecDotInt8Avx2Impl(DataType weight_type, const void* row, const Int
       return DotBlocksIq4Nl(row, act, k);
     case DataType::IQ4_XS:
       return DotBlocks256<BlockIQ4_XS>(row, act, k);
+    case DataType::IQ1_S:
+    case DataType::IQ1_M:
+    case DataType::IQ2_XXS:
+    case DataType::IQ2_XS:
+    case DataType::IQ2_S:
+    case DataType::IQ3_XXS:
+    case DataType::IQ3_S:
+      return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
+        return DotBlocks256<std::remove_const_t<std::remove_pointer_t<decltype(block)>>>(row, act, k);
+      });
     default:
       return 0.0f;
   }
