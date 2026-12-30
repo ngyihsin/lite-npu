@@ -41,7 +41,11 @@ uint32_t KvCells::FindFree(const Sequence& after) const noexcept {
       best_size = i - begin;
     }
   }
-  if (best > 0u && sequences_.size() > 1u) best += best_size / 2u;
+  for (const Sequence& s : sequences_) {
+    if (!s.cells.empty() && size_t{s.cells.back()} + 1u == best) {
+      return static_cast<uint32_t>(best + best_size / 2u);
+    }
+  }
   return static_cast<uint32_t>(best);
 }
 

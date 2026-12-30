@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include <iterator>
 #include <limits>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -239,6 +241,11 @@ void PrintUsage(const char* argv0) {
       << "  --samplers <names>        Which to use and in what order, by default penalties;dry;top_n_sigma;\n"
       << "                            top_k;typ_p;top_p;min_p;xtc;temperature\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
+      << "Embeddings:\n"
+      << "  --embedding               Turn each --prompt (repeatable) into a vector and compare them\n"
+      << "  --pooling <type>          none, mean, cls or last, instead of what the model says\n"
+      << "  --no-normalize            Do not scale the vectors to length 1\n"
+      << "  --embd-output <file>      Write the vectors to this file as JSON\n"
       << "Chat:\n"
       << "  --chat                    Talk to the model; reads messages from standard input\n"
       << "  --system <text>           System message\n"
@@ -246,6 +253,125 @@ void PrintUsage(const char* argv0) {
       << "                            llama2 or zephyr\n"
       << "  --chat-template-file <f>  A Jinja template to use instead of the model's own\n"
       << "  --no-thinking             Ask a model that can reason to answer directly\n";
+}
+
+bool ParsePooling(const std::string& name, litenpu::PoolingType& out) {
+  using litenpu::PoolingType;
+  for (auto [n, type] : {std::pair{"none", PoolingType::None}, std::pair{"mean", PoolingType::Mean},
+                         std::pair{"cls", PoolingType::Cls}, std::pair{"last", PoolingType::Last}}) {
+    if (name == n) {
+      out = type;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Makes a vector for each text, or for each of its tokens without pooling. Shows how similar the texts are, and writes
+// the vectors to a file if it has a name.
+int RunEmbedding(litenpu::IModel* model,
+                 litenpu::ContextExParams cparams,
+                 const std::vector<std::string>& texts,
+                 litenpu::EmbeddingParams params,
+                 const std::string& path) {
+  using namespace litenpu;
+  std::vector<std::vector<std::vector<float>>> vectors(texts.size());
+  std::vector<size_t> lengths(texts.size());
+  for (size_t i = 0; i < texts.size(); ++i) {
+    std::vector<int32_t> tokens;
+    if (xpcom::Failed(sdk::TokenizeText(model, texts[i], tokens)) || tokens.empty()) {
+      std::cerr << "Text " << i + 1 << " has no tokens.\n";
+      return 1;
+    }
+    lengths[i] = tokens.size();
+  }
+  if (cparams.max_seq_len == 0u) {
+    size_t total = 0;
+    for (size_t n : lengths) total += n;
+    cparams.max_seq_len = static_cast<uint32_t>(std::max(*std::max_element(lengths.begin(), lengths.end()),
+                                                         std::min<size_t>(total, 4096u)));
+  }
+  cparams.max_sequences = static_cast<uint32_t>(std::min<size_t>(texts.size(), 64u));
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto ctx = sdk::CreateContextEx(model, cparams, &hr);
+  auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx.Get());
+  ModelInfo info{};
+  if (!embed || xpcom::Failed(model->GetModelInfo(&info))) {
+    std::cerr << "Failed to create context: " << xpcom::ResultToString(hr) << "\n";
+    return 1;
+  }
+  PoolingType pooling = params.pooling;
+  if (pooling == PoolingType::Default) (void)embed->GetDefaultPooling(&pooling);
+  if (pooling == PoolingType::None) {
+    for (size_t i = 0; i < texts.size() && xpcom::Succeeded(hr); ++i) {
+      std::vector<int32_t> tokens;
+      (void)sdk::TokenizeText(model, texts[i], tokens);
+      BatchDesc desc{};
+      desc.n_tokens = static_cast<uint32_t>(tokens.size());
+      desc.token_ids = tokens.data();
+      hr = embed->Embed(&desc, &params);
+      for (uint32_t t = 0; t < desc.n_tokens && xpcom::Succeeded(hr); ++t) {
+        vectors[i].emplace_back(info.n_embd);
+        hr = embed->GetTokenEmbedding(t, MutableFloatSlice(vectors[i].back().data(), info.n_embd));
+      }
+    }
+  } else {
+    std::vector<std::vector<float>> result;
+    hr = sdk::EmbedTexts(ctx.Get(), model, texts, cparams.max_sequences, params, result);
+    for (size_t i = 0; i < result.size(); ++i) vectors[i].push_back(std::move(result[i]));
+  }
+  if (hr == xpcom::Result::ErrOutOfRange) {
+    std::cerr << "A text is too long. Use a larger --ctx-len.\n";
+    return 1;
+  }
+  if (xpcom::Failed(hr)) {
+    std::cerr << "Failed to make embeddings: " << xpcom::ResultToString(hr) << "\n";
+    return 1;
+  }
+
+  std::cout << "=== Embeddings ===\n";
+  for (size_t i = 0; i < texts.size(); ++i) {
+    std::cout << "  " << i + 1 << ": " << lengths[i] << " tokens, " << vectors[i].size() << " x " << info.n_embd << " [";
+    for (size_t k = 0; k < std::min<size_t>(info.n_embd, 4u); ++k) std::cout << vectors[i][0][k] << ", ";
+    std::cout << "...]\n";
+  }
+  if (pooling != PoolingType::None && texts.size() > 1u) {
+    std::cout << "=== Cosine similarity ===\n";
+    const auto dot = [](const std::vector<float>& a, const std::vector<float>& b) {
+      return std::inner_product(a.begin(), a.end(), b.begin(), 0.0);
+    };
+    for (size_t i = 0; i < texts.size(); ++i) {
+      std::cout << "  " << i + 1 << ":";
+      for (size_t j = 0; j < texts.size(); ++j) {
+        const std::vector<float>&a = vectors[i][0], &b = vectors[j][0];
+        char number[32];
+        std::snprintf(number, sizeof(number), " %7.4f", dot(a, b) / std::sqrt(dot(a, a) * dot(b, b)));
+        std::cout << number;
+      }
+      std::cout << "\n";
+    }
+  }
+  if (path.empty()) return 0;
+  std::ofstream out(path, std::ios::binary);
+  out.precision(9);  // enough to read the same floats
+  out << "{\"object\":\"list\",\"data\":[";
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    out << (i > 0u ? "," : "") << "\n{\"object\":\"embedding\",\"index\":" << i << ",\"embedding\":";
+    if (pooling == PoolingType::None) out << "[";
+    for (size_t t = 0; t < vectors[i].size(); ++t) {
+      out << (t > 0u ? ",[" : "[");
+      for (size_t k = 0; k < vectors[i][t].size(); ++k) out << (k > 0u ? "," : "") << vectors[i][t][k];
+      out << "]";
+    }
+    out << (pooling == PoolingType::None ? "]}" : "}");
+  }
+  out << "\n]}\n";
+  out.close();
+  if (!out) {
+    std::cerr << "Cannot write " << path << "\n";
+    return 1;
+  }
+  return 0;
 }
 
 bool ParseUint(const char* s, uint64_t max, uint64_t& out) {
@@ -733,6 +859,10 @@ int main(int argc, char** argv) {
   options.gen.context_keep = 1;
   SamplerParams& sampling = options.sampling.params;
   bool own_breakers = false;
+  bool embedding = false;
+  EmbeddingParams embedding_params{};
+  std::string embedding_output;
+  std::vector<std::string> prompts;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -750,6 +880,14 @@ int main(int argc, char** argv) {
     }
     if (arg == "--mlock") {
       load_params.lock_memory = 1;
+      continue;
+    }
+    if (arg == "--embedding") {
+      embedding = true;
+      continue;
+    }
+    if (arg == "--no-normalize") {
+      embedding_params.normalize = 0;
       continue;
     }
     if (arg == "--context-shift") {
@@ -793,6 +931,11 @@ int main(int argc, char** argv) {
     } else if (arg == "--prompt") {
       text(prompt);
       has_prompt = true;
+      if (ok) prompts.push_back(prompt);
+    } else if (arg == "--pooling") {
+      ok = ok && ParsePooling(value, embedding_params.pooling);
+    } else if (arg == "--embd-output") {
+      text(embedding_output);
     } else if (arg == "--tokens") {
       u32(max_tokens);
     } else if (arg == "--ctx-len") {
@@ -904,7 +1047,7 @@ int main(int argc, char** argv) {
     }
   }
   if (max_tokens == 0) max_tokens = chat ? 512 : 16;
-  if (ctx_len == 0) ctx_len = chat ? 2048 : 256;
+  if (ctx_len == 0 && !embedding) ctx_len = chat ? 2048 : 256;
   if (chat && !has_temp) sampling.temperature = 0.7f;
   options.gen.max_new_tokens = max_tokens;
   const std::vector<xpcom::StringView> stop_views(options.stops.begin(), options.stops.end());
@@ -1006,6 +1149,11 @@ int main(int argc, char** argv) {
     cparams.max_seq_len = ctx_len;
     cparams.k_cache_type = k_type;
     cparams.v_cache_type = v_type;
+
+    if (embedding) {
+      if (prompts.empty()) prompts.push_back(prompt);
+      return RunEmbedding(model.Get(), cparams, prompts, embedding_params, embedding_output);
+    }
 
     auto ctx = sdk::CreateContextEx(model.Get(), cparams, &hr);
     if (hr == xpcom::Result::ErrInvalidArg) {
