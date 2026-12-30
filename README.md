@@ -59,6 +59,9 @@ ctest --test-dir build --output-on-failure
 ./build/litenpu_cli --model /path/to/model-instruct.gguf --backend cpu --chat \
   --system "Answer briefly." --temp 0.7 --min-p 0.05 --ctx-len 4096
 
+# Make a model smaller: convert an F16, BF16 or F32 GGUF file to Q4_K_M (--help lists the types)
+./build/litenpu_quantize /path/to/model-f16.gguf /path/to/model-q4_k_m.gguf Q4_K_M
+
 # Verify a real GGUF model end-to-end (Hexagon/CPU parity + tokenization & greedy parity vs llama.cpp)
 python3 scripts/verify_real_gguf.py \
   --litenpu-runner ./build/test_real_gguf \

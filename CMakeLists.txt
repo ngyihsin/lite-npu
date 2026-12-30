@@ -62,7 +62,13 @@ endif()
 set(LITENPU_QUANT_SOURCES
   src/core/quant.cpp
   src/core/quant_iq_tables.cpp
+  src/core/quant_encode_k.cpp
 )
+
+# Fused multiply-add would make the encoders write slightly different files on different processors.
+if(NOT MSVC)
+  set_property(SOURCE src/core/quant.cpp src/core/quant_encode_k.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 set(LITENPU_KERNEL_SOURCES
   src/core/cpu_kernels.cpp
   src/core/thread_pool.cpp
@@ -103,6 +109,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/core/runtime.cpp
   src/qnn/qnn_engine.cpp
   src/llm/gguf.cpp
+  src/llm/gguf_quantize.cpp
   src/llm/tokenizer.cpp
   src/llm/chat_template.cpp
   src/llm/sampler.cpp
@@ -285,6 +292,20 @@ if(LITENPU_BUILD_EXAMPLES)
 endif()
 
 # ---------------------------------------------------------------------------
+# Offline quantizer (counterpart of llama-quantize)
+# ---------------------------------------------------------------------------
+if(LITENPU_BUILD_EXAMPLES)
+  add_executable(litenpu_quantize examples/litenpu_quantize.cpp)
+  target_include_directories(litenpu_quantize PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(litenpu_quantize PRIVATE litenpu::litenpu)
+  if(MSVC)
+    target_compile_options(litenpu_quantize PRIVATE /W4)
+  else()
+    target_compile_options(litenpu_quantize PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # CTest Unit & Integration Tests
 # ---------------------------------------------------------------------------
 if(LITENPU_BUILD_TESTS)
@@ -332,6 +353,8 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_npu_ops tests/test_npu_ops.cpp ${LITENPU_QUANT_SOURCES} ${LITENPU_KERNEL_SOURCES})
   litenpu_add_test(test_gguf_llama tests/test_gguf_llama.cpp)
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
+  litenpu_add_test(test_quantize tests/test_quantize.cpp ${LITENPU_QUANT_SOURCES})
+  set_tests_properties(test_quantize PROPERTIES TIMEOUT 180)  # slow in debug builds with a sanitizer
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   # Opt-in real-model GGUF end-to-end runner (invoked by scripts/verify_real_gguf.py in CI).

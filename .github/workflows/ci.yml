@@ -127,7 +127,7 @@ jobs:
       - name: Check that the outputs are Android arm64 binaries
         run: |
           set -euo pipefail
-          for f in litenpu_cli liblitenpu.so liblitenpu_hexagon_plugin.so liblitenpu_sample_qhpi_pkg.so; do
+          for f in litenpu_cli litenpu_quantize liblitenpu.so liblitenpu_hexagon_plugin.so liblitenpu_sample_qhpi_pkg.so; do
             file "build/$f" | tee /dev/stderr | grep -q "ARM aarch64"
           done
           file build/litenpu_cli | grep -q "/system/bin/linker64"
@@ -297,6 +297,31 @@ jobs:
               --prompt-file tests/data/long_prompt.txt --positions 16
             rm -rf "$WORK_DIR/f32" "$WORK_DIR/$type.gguf"
           done
+
+      # Both programs must write the same file, byte for byte. Stories15M has rows that are too short for K-quants.
+      - name: Compare litenpu_quantize with llama-quantize
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+          WORK_DIR="${RUNNER_TEMP:-/tmp}/litenpu-quantize"
+          CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
+          mkdir -p "$WORK_DIR"
+          reference() {
+            LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/llama-quantize" "$@" > "$WORK_DIR/log" 2>&1 \
+              || { cat "$WORK_DIR/log"; exit 1; }
+          }
+          for model in stories15M-q4_0 SmolLM2-135M-Q4_K_M; do
+            reference --allow-requantize "$CACHE_DIR/$model.gguf" "$WORK_DIR/f16.gguf" F16
+            for type in F32 BF16 Q8_0 Q6_K Q5_K_M Q5_K_S Q5_1 Q5_0 Q4_K_M Q4_K_S Q4_1 Q4_0 Q3_K_L Q3_K_M Q3_K_S Q2_K; do
+              reference "$WORK_DIR/f16.gguf" "$WORK_DIR/expected.gguf" "$type"
+              ./build/litenpu_quantize "$WORK_DIR/f16.gguf" "$WORK_DIR/actual.gguf" "$type" > "$WORK_DIR/log" \
+                || { cat "$WORK_DIR/log"; exit 1; }
+              cmp "$WORK_DIR/expected.gguf" "$WORK_DIR/actual.gguf"
+              echo "$model $type: same"
+            done
+          done
+          rm -rf "$WORK_DIR"
+
       # One file with four layers in each format, because making a file is slow. These formats need an importance
       # matrix; a small one will do, as both programs run the same weights.
       - name: Verify IQ1, IQ2 and IQ3 weights against llama.cpp

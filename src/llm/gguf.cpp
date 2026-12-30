@@ -710,6 +710,12 @@ bool MappedFile::Lock() const noexcept {
 #endif
 }
 
+uint32_t GgmlTypeOf(DataType dt) noexcept { return ToGgmlType(dt); }
+
+bool IsSupportedArchitecture(const std::string& arch) noexcept {
+  return arch == "llama" || arch == "qwen2" || arch == "qwen3";
+}
+
 bool IsGgufShard(const GgufFile& gguf) {
   const auto* count = gguf.FindMeta("split.count");
   return count != nullptr && count->AsU32() > 1u;
@@ -795,6 +801,8 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
   for (uint64_t i = 0; i < n_kv; ++i) {
     std::string key;
     uint32_t vtype = 0;
+    const size_t start = r.Pos();
+    const auto keep_raw = [&] { out.raw_kvs.push_back({key, xpcom::ByteSlice(bytes.data + start, r.Pos() - start)}); };
     if (!r.ReadString(key) || !r.Read(vtype)) {
       return fail("Failed to read GGUF metadata key/type");
     }
@@ -909,6 +917,7 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
           for (uint64_t j = 0; j < count; ++j) {
             if (!r.SkipValue(elem_type, 1u)) return fail("Failed to skip GGUF array element");
           }
+          keep_raw();
           continue;
         }
         break;
@@ -920,6 +929,7 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
     if (!ok) {
       return fail("Failed to read GGUF metadata value");
     }
+    keep_raw();
     out.metadata[std::move(key)] = std::move(mv);
   }
 
