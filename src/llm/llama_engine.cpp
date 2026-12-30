@@ -1148,6 +1148,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     data->info.eos_token_id = data->tokenizer.EosId();
     data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
     data->info.add_bos_token = data->tokenizer.AddBosByDefault();
+    data->info.add_eos_token = data->tokenizer.AddEosByDefault();
 
     auto require_tensor = [&](const std::string& tname, xpcom::ComPtr<ITensor>& dst) -> xpcom::Result {
       const llm::GgufTensorInfo* ti = gguf.FindTensor(tname);

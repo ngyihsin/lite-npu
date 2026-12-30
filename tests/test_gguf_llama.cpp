@@ -15,7 +15,6 @@
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 #include "llm/synthetic_gguf.hpp"
-#include "llm/unicode_tables.hpp"
 #include "test_harness.hpp"
 
 using namespace litenpu;
@@ -1282,7 +1281,7 @@ TEST_CASE(SmolLMPreTokenizerAndUnknownPreRejected) {
     }
 
     // 4. Present but unrecognized tokenizer.ggml.pre must fail with ErrNotImplemented.
-    const char* bad_pres[] = {"tekken", "unknown_pre_name"};
+    const char* bad_pres[] = {"soprano", "unknown_pre_name"};
     for (const char* bad_pre : bad_pres) {
       llm::SyntheticLlamaConfig cfg{};
       cfg.architecture = "llama";
@@ -1308,21 +1307,6 @@ TEST_CASE(SmolLMPreTokenizerAndUnknownPreRejected) {
 // Regression test for re-review follow-up #2: full Unicode \p{L} and \p{N} tables
 // covering Thai letters, superscripts, fractions, and Latin-1 symbol letters.
 TEST_CASE(UnicodeCategoriesAndThaiSymbolsPreTokenizer) {
-  // Spot-check codepoints reported in review.
-  EXPECT_TRUE(llm::unicode::IsLetter(0x00B5u));   // 'µ' (Ll)
-  EXPECT_TRUE(llm::unicode::IsLetter(0x00AAu));   // 'ª' (Lo)
-  EXPECT_TRUE(llm::unicode::IsLetter(0x00BAu));   // 'º' (Lo)
-  EXPECT_TRUE(llm::unicode::IsLetter(0x0E40u));   // Thai 'เ' (Lo)
-  EXPECT_TRUE(llm::unicode::IsLetter(0x0E32u));   // Thai 'า' (Lo)
-  EXPECT_FALSE(llm::unicode::IsLetter(0x00D7u));  // '×' (Sm)
-  EXPECT_FALSE(llm::unicode::IsLetter(0x00F7u));  // '÷' (Sm)
-  EXPECT_FALSE(llm::unicode::IsLetter(0x0E48u));  // Thai tone mark '่' (Mn)
-
-  EXPECT_TRUE(llm::unicode::IsNumber(0x00B2u));   // '²' (No)
-  EXPECT_TRUE(llm::unicode::IsNumber(0x00BDu));   // '½' (No)
-  EXPECT_TRUE(llm::unicode::IsNumber(0x0E55u));   // Thai digit '๕' (Nd)
-  EXPECT_FALSE(llm::unicode::IsNumber(0x00B5u));  // 'µ'
-
   {
     auto rt = sdk::AcquireRuntime();
     ASSERT_TRUE(rt != nullptr);

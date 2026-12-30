@@ -495,6 +495,7 @@ struct ModelInfo {
   char architecture[32] = {};
   char model_name[64] = {};
   bool add_bos_token = true;
+  bool add_eos_token = false;  // the model expects its end token after text, as many embedding models do
 };
 
 struct ContextParams {
