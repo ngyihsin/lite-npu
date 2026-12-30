@@ -301,10 +301,10 @@ TEST_CASE(ReplyParserChecksItsParameters) {
   p.struct_size = 3;
   EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
   p = {};
-  p.tool_format = static_cast<ChatReplyFormat>(7);
+  p.tool_format = static_cast<ChatReplyFormat>(9);
   EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
   p = {};
-  p.reasoning_format = static_cast<ChatReasoningFormat>(5);
+  p.reasoning_format = static_cast<ChatReasoningFormat>(6);
   EXPECT_EQ(create(p), xpcom::Result::ErrInvalidArg);
   p = {};
   p.tools_json = "{}";

@@ -46,6 +46,70 @@ int CharSize(std::string_view s) {
   return size;
 }
 
+// Types of JSON values, as bits.
+constexpr unsigned kNull = 1, kBool = 2, kNumber = 4, kString = 8, kArray = 16, kObject = 32, kAnyType = 63;
+
+unsigned TypeOf(const Json& value) {
+  switch (value.type) {
+    case Json::Type::Null: return kNull;
+    case Json::Type::Bool: return kBool;
+    case Json::Type::Int:
+    case Json::Type::Float: return kNumber;
+    case Json::Type::String: return kString;
+    case Json::Type::Array: return kArray;
+    case Json::Type::Object: return kObject;
+  }
+  return kAnyType;
+}
+
+// The types that a JSON schema allows. Any, if it does not say so in a simple way.
+unsigned SchemaTypes(const Json* schema, int depth = 0) {
+  if (schema == nullptr || depth > 8) return kAnyType;
+  const auto named = [](const std::string& name) {
+    return name == "null"                          ? kNull
+           : name == "boolean"                     ? kBool
+           : name == "integer" || name == "number" ? kNumber
+           : name == "string"                      ? kString
+           : name == "array"                       ? kArray
+           : name == "object"                      ? kObject
+                                                   : kAnyType;
+  };
+  unsigned types = 0;
+  if (const Json* type = schema->Find("type"); type != nullptr) {
+    if (type->IsString()) return named(type->string);
+    for (const Json& one : type->array) types |= named(one.string);
+  } else if (const Json* values = schema->Find("enum"); values != nullptr) {
+    for (const Json& value : values->array) types |= TypeOf(value);
+  } else if (const Json* value = schema->Find("const"); value != nullptr) {
+    types = TypeOf(*value);
+  } else {
+    for (const char* key : {"anyOf", "oneOf"}) {
+      const Json* options = schema->Find(key);
+      for (size_t i = 0; options != nullptr && i < options->array.size(); ++i) {
+        types |= SchemaTypes(&options->array[i], depth + 1);
+      }
+    }
+  }
+  return types != 0 ? types : kAnyType;
+}
+
+// Turns the text of a value into JSON. What does not fit the types stays a string.
+std::string ValueToJson(std::string_view text, unsigned types) {
+  std::string_view word = text;
+  word.remove_prefix(CountSpaces(word));
+  while (!word.empty() && IsSpace(word.back())) word.remove_suffix(1);
+  // Templates write these the way Python does.
+  if ((types & kBool) != 0 && word == "True") return "true";
+  if ((types & kBool) != 0 && word == "False") return "false";
+  if ((types & kNull) != 0 && word == "None") return "null";
+  Json value;
+  std::string error;
+  if (ParseJson(word, value, error) && ((types & kString) == 0 || (!value.IsString() && (types & TypeOf(value)) != 0))) {
+    return std::string(word);
+  }
+  return JsonToString(Json::String(text));
+}
+
 Json CallJson(const ReplyCall& call, bool whole) {
   Json function;
   if (whole) function.Set("name", Json::String(call.name));
@@ -63,6 +127,9 @@ Json CallJson(const ReplyCall& call, bool whole) {
 
 std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view t) {
   ReasoningFormat reasoning = ReasoningFormat::None;
+  if (Contains(t, "<|channel|>") && Contains(t, "<|message|>") && Contains(t, "<|start|>")) {
+    return {ReplyFormat::Harmony, ReasoningFormat::Harmony};
+  }
   if (Contains(t, "<|channel>") && Contains(t, "<channel|>")) {
     reasoning = ReasoningFormat::Gemma4;
   } else if (Contains(t, "[THINK]")) {
@@ -80,6 +147,8 @@ std::pair<ReplyFormat, ReasoningFormat> DetectReplyFormat(std::string_view t) {
   } else if (Contains(t, "<tool_call>") && Contains(t, "\"name\"") && Contains(t, "\"arguments\"") &&
              !Contains(t, "<function=") && !Contains(t, "<arg_key>")) {
     format = ReplyFormat::Hermes;
+  } else if (Contains(t, "<tool_call>") && Contains(t, "<function=") && Contains(t, "<parameter=")) {
+    format = ReplyFormat::QwenXml;
   } else if ((Contains(t, "\"parameters\": ") && Contains(t, "<|start_header_id|>")) || Contains(t, "[func_name1(")) {
     format = ReplyFormat::Llama;
   }
@@ -385,7 +454,7 @@ class ChatReply::Cursor {
 
 ChatReply::ChatReply(ReplyFormat format,
                      ReasoningFormat reasoning,
-                     std::vector<std::string> tools,
+                     std::vector<ReplyTool> tools,
                      const std::function<bool(const std::string&)>& is_control,
                      uint64_t id_seed)
     : format_(format), tools_(std::move(tools)), id_state_(id_seed) {
@@ -404,8 +473,20 @@ ChatReply::ChatReply(ReplyFormat format,
       reasoning_end_ = AddMarker("<channel|>");
       reasoning_title_ = "thought";
       break;
+    case ReasoningFormat::Harmony:
     case ReasoningFormat::None:
       break;
+  }
+  if (format == ReplyFormat::Harmony || reasoning == ReasoningFormat::Harmony) {
+    harmony_ = true;
+    reasons_ = reasoning == ReasoningFormat::Harmony;
+    reasoning_begin_ = nullptr;
+    start_ = AddMarker("<|start|>");
+    channel_ = AddMarker("<|channel|>");
+    message_ = AddMarker("<|message|>");
+    AddMarker("<|constrain|>");
+    message_end_ = {AddMarker("<|end|>"), AddMarker("<|call|>"), AddMarker("<|return|>"), start_, channel_};
+    state_ = State::HarmonyHeader;
   }
   switch (format) {
     case ReplyFormat::Hermes:
@@ -432,6 +513,12 @@ ChatReply::ChatReply(ReplyFormat format,
       list_end_ = AddMarker("<｜tool▁calls▁end｜>");
       arguments_begin_ = AddMarker("<｜tool▁sep｜>");
       break;
+    case ReplyFormat::QwenXml:
+      function_begin_ = AddMarker("<function=");
+      call_begin_ = {AddMarker("<tool_call>"), function_begin_};
+      call_end_ = AddMarker("</tool_call>");
+      break;
+    case ReplyFormat::Harmony:
     case ReplyFormat::None:
       break;
   }
@@ -444,6 +531,13 @@ ChatReply::Marker* ChatReply::AddMarker(std::string text) {
 }
 
 void ChatReply::SetPrompt(std::string_view end) {
+  if (harmony_) {
+    if (end.size() < message_->text.size() || end.substr(end.size() - message_->text.size()) != message_->text) return;
+    const size_t channel = end.rfind(channel_->text);
+    in_analysis_ = channel != std::string_view::npos && end.substr(channel + channel_->text.size(), 8) == "analysis";
+    state_ = State::HarmonyBody;
+    return;
+  }
   if (reasoning_begin_ == nullptr) return;
   while (!end.empty() && IsSpace(end.back())) end.remove_suffix(1);
   const std::string open = reasoning_begin_->text + reasoning_title_;
@@ -477,7 +571,7 @@ const ChatReply::Span* ChatReply::SpanAt(size_t at) const {
 }
 
 bool ChatReply::Known(const std::string& name) const {
-  return std::find(tools_.begin(), tools_.end(), name) != tools_.end();
+  return std::any_of(tools_.begin(), tools_.end(), [&](const ReplyTool& t) { return t.name == name; });
 }
 
 void ChatReply::Append(std::string_view bytes) {
@@ -537,6 +631,11 @@ void ChatReply::Run() {
       case State::Tail: go = StepTail(); break;
       case State::Whole: go = StepWhole(); break;
       case State::List: go = StepList(); break;
+      case State::Xml: go = StepXml(); break;
+      case State::XmlValue: go = StepXmlValue(); break;
+      case State::HarmonyHeader: go = StepHarmonyHeader(); break;
+      case State::HarmonyBody: go = StepHarmonyBody(); break;
+      case State::HarmonyEnd: go = StepHarmonyEnd(); break;
     }
   }
   // Drops what was processed.
@@ -599,9 +698,16 @@ bool ChatReply::StepReasoning() {
     const Match match = Test(scan_, *reasoning_end_);
     if (match == Match::Partial) break;
     // The control token for a call ends the reasoning too.
-    const bool call = match == Match::No && SpanAt(scan_) != nullptr &&
-                      std::any_of(call_begin_.begin(), call_begin_.end(),
-                                  [&](const Marker* m) { return Test(scan_, *m) == Match::Yes; });
+    bool call = match == Match::No && SpanAt(scan_) != nullptr &&
+                std::any_of(call_begin_.begin(), call_begin_.end(),
+                            [&](const Marker* m) { return Test(scan_, *m) == Match::Yes; });
+    if (!call && match == Match::No && format_ == ReplyFormat::QwenXml) {
+      // So does a whole start of a call. Models often leave out the end of their reasoning.
+      Cursor c(*this, scan_);
+      std::string name;
+      call = c.Take(call_begin_[0]) && c.Spaces() && c.Take(function_begin_) && c.Name(name) && c.Look('>') && Known(name);
+      if (c.more && buffer_.size() - scan_ < kMaxHeader) break;
+    }
     if (match != Match::Yes && !call) {
       if (const Span* span = SpanAt(scan_)) {
         take();
@@ -817,6 +923,10 @@ bool ChatReply::StepHeader() {
       ok = true;
       break;
     }
+    case ReplyFormat::QwenXml:
+      ok = XmlHeader(c);
+      break;
+    case ReplyFormat::Harmony:
     case ReplyFormat::None:
       break;
   }
@@ -1002,13 +1112,223 @@ bool ChatReply::StepList() {
   return true;
 }
 
+// Reads <function=f>. The marker before it is often left out.
+bool ChatReply::XmlHeader(Cursor& c) {
+  if (buffer_.compare(at_, begin_size_, function_begin_->text) != 0 && !c.Take(function_begin_)) return false;
+  std::string name;
+  if (!c.Name(name) || !c.Take('>') || (!begin_is_control_ && !Known(name))) return false;
+  at_ = c.at;
+  BeginCall(std::move(name), {});
+  EmitArguments("{");
+  state_ = State::Xml;
+  return true;
+}
+
+// Between the parameters of a call.
+bool ChatReply::StepXml() {
+  at_ += CountSpaces(std::string_view(buffer_).substr(at_));
+  if (at_ == buffer_.size()) return false;
+  Cursor parameter(*this, at_);
+  if (parameter.Take("<parameter=")) {
+    std::string name;
+    while (!parameter.End() && parameter.Now() != '>' && parameter.Now() != '\n' && name.size() < kMaxHeader) {
+      name += buffer_[parameter.at++];
+    }
+    if (parameter.Take('>')) {
+      at_ = parameter.at;
+      const ReplyCall& call = calls_.back();
+      const auto tool = std::find_if(tools_.begin(), tools_.end(), [&](const ReplyTool& t) { return t.name == call.name; });
+      const Json* properties = tool != tools_.end() ? tool->parameters.Find("properties") : nullptr;
+      value_types_ = SchemaTypes(properties != nullptr ? properties->Find(name) : nullptr);
+      value_begins_ = true;
+      EmitArguments((call.arguments.size() > 1u ? ", " : "") + JsonToString(Json::String(name)) + ": ");
+      state_ = State::XmlValue;
+      return true;
+    }
+  }
+  Cursor end(*this, at_);
+  if (end.Take("</function>")) {
+    at_ = end.at;
+    EmitArguments("}");
+    state_ = State::Tail;
+    return true;
+  }
+  Cursor call_end(*this, at_);
+  if (call_end.Take(call_end_)) {
+    EmitArguments("}");
+    state_ = State::Tail;
+    return true;
+  }
+  if (parameter.more || end.more || call_end.more) return false;
+  AfterCall();  // broken; what follows is content
+  return true;
+}
+
+// Reads a value up to its closing tag. A string is passed on while it arrives.
+bool ChatReply::StepXmlValue() {
+  const bool is_string = value_types_ == kString;
+  if (value_begins_) {
+    if (at_ == buffer_.size()) return false;
+    value_begins_ = false;
+    value_on_own_line_ = buffer_[at_] == '\n';
+    scan_ = at_;
+    if (value_on_own_line_) ++at_;
+    if (is_string) EmitArguments("\"");
+  }
+  constexpr std::string_view kEnd = "\n</parameter>";
+  const std::string_view close = value_on_own_line_ ? kEnd : kEnd.substr(1);
+  const auto take = [&](size_t end) {
+    if (end <= at_) return;
+    const std::string_view text = std::string_view(buffer_).substr(at_, end - at_);
+    if (is_string) {
+      const std::string json = JsonToString(Json::String(text));
+      EmitArguments(std::string_view(json).substr(1, json.size() - 2u));
+      at_ = end;
+    }
+  };
+  for (; scan_ < buffer_.size(); ++scan_) {
+    scan_ = buffer_.find(close[0], scan_);
+    if (scan_ == std::string::npos) {
+      scan_ = buffer_.size();
+      break;
+    }
+    const size_t n = std::min(close.size(), buffer_.size() - scan_);
+    if (buffer_.compare(scan_, n, close.substr(0, n)) != 0) continue;
+    if (n < close.size()) {
+      if (final_) continue;
+      break;
+    }
+    take(scan_);
+    if (is_string) {
+      EmitArguments("\"");
+    } else {
+      const size_t size = scan_ > at_ ? scan_ - at_ : 0u;
+      EmitArguments(ValueToJson(std::string_view(buffer_).substr(at_, size), value_types_));
+    }
+    at_ = scan_ + close.size();
+    state_ = State::Xml;
+    return true;
+  }
+  take(scan_);
+  if (final_ && at_ < buffer_.size()) {
+    EmitArguments(std::string_view(buffer_).substr(at_));
+    at_ = buffer_.size();
+  }
+  return false;
+}
+
+// Reads the start of a Harmony message, such as "assistant<|channel|>commentary to=functions.f <|constrain|>json<|message|>".
+bool ChatReply::StepHarmonyHeader() {
+  const size_t text_at = at_ + CountSpaces(std::string_view(buffer_).substr(at_));
+  // Text that is no header, because a model leaves it out.
+  bool header = text_at == buffer_.size() ? !final_ : Test(text_at, *channel_) != Match::No || Test(text_at, *message_) != Match::No;
+  for (const std::string_view word : {"assistant", "to="}) {
+    const size_t n = std::min(word.size(), buffer_.size() - text_at);
+    header = header || (!final_ && buffer_.compare(text_at, n, word.substr(0, n)) == 0) ||
+             (n == word.size() && buffer_.compare(text_at, n, word) == 0);
+  }
+  for (scan_ = std::max(scan_, at_); header && scan_ < buffer_.size() && scan_ - at_ < kMaxHeader; ++scan_) {
+    const Match match = Test(scan_, *message_);
+    if (match == Match::Partial) return false;
+    if (match == Match::No) continue;
+    const std::string_view text = std::string_view(buffer_).substr(at_, scan_ - at_);
+    const auto word_after = [&](std::string_view key) {
+      const size_t begin = text.rfind(key);
+      if (begin == std::string_view::npos) return std::string();
+      const std::string_view rest = text.substr(begin + key.size());
+      return std::string(rest.substr(0, std::min(rest.find('<'), rest.find_first_of(" \t\r\n"))));
+    };
+    const std::string channel = word_after(channel_->text);
+    std::string recipient = word_after("to=");
+    if (recipient == "assistant") recipient.clear();
+    constexpr std::string_view kFunctions = "functions.";
+    const bool calls = format_ == ReplyFormat::Harmony && recipient.size() > kFunctions.size() &&
+                       recipient.compare(0, kFunctions.size(), kFunctions) == 0 &&
+                       (message_->control || Known(recipient.substr(kFunctions.size())));
+    in_analysis_ = reasons_ && channel == "analysis" && recipient.empty();
+    at_ = scan_ + message_->text.size();
+    scan_ = at_;
+    if (calls) {
+      BeginCall(recipient.substr(kFunctions.size()), {});
+      return true;
+    }
+    if (in_analysis_ && !reasoning_.empty()) reasoning_spaces_ = "\n\n";
+    if (!in_analysis_) {
+      if (!content_.empty()) EmitContent("\n\n");
+      if (!recipient.empty()) EmitContent("to=" + recipient + "\n");  // a call that nobody can take
+    }
+    state_ = State::HarmonyBody;
+    return true;
+  }
+  if (header && !final_ && scan_ - at_ < kMaxHeader) return false;
+  // What follows is content. Goes past a marker, so that it does not start a header again.
+  in_analysis_ = false;
+  if (Test(text_at, *channel_) == Match::Yes) {
+    if (SpanAt(text_at) == nullptr) EmitContent(channel_->text);
+    at_ = text_at + channel_->text.size();
+  }
+  scan_ = at_;
+  state_ = State::HarmonyBody;
+  return true;
+}
+
+bool ChatReply::StepHarmonyBody() {
+  const auto take = [&] {
+    const std::string_view text = std::string_view(buffer_).substr(at_, scan_ - at_);
+    if (in_analysis_) {
+      EmitReasoning(text);
+    } else {
+      EmitContent(text);
+    }
+    at_ = scan_;
+  };
+  for (scan_ = std::max(scan_, at_); scan_ < buffer_.size(); ++scan_) {
+    bool partial = false;
+    for (const Marker* m : message_end_) {
+      const Match match = Test(scan_, *m);
+      partial = partial || match == Match::Partial;
+      if (match != Match::Yes) continue;
+      take();
+      reasoning_spaces_.clear();
+      if (m != start_ && m != channel_) at_ += m->text.size();
+      scan_ = at_;
+      state_ = State::HarmonyEnd;
+      return true;
+    }
+    if (partial) break;
+    if (const Span* span = SpanAt(scan_)) {
+      take();
+      at_ = span->end;
+      scan_ = at_ - 1u;
+    }
+  }
+  take();
+  return false;
+}
+
+// Between Harmony messages.
+bool ChatReply::StepHarmonyEnd() {
+  at_ += CountSpaces(std::string_view(buffer_).substr(at_));
+  scan_ = at_;
+  if (at_ == buffer_.size()) return false;
+  const Match start = Test(at_, *start_);
+  const Match channel = Test(at_, *channel_);
+  if (start == Match::Partial || channel == Match::Partial) return false;
+  if (start == Match::Yes) at_ += start_->text.size();
+  scan_ = at_;
+  in_analysis_ = false;
+  state_ = start == Match::Yes || channel == Match::Yes ? State::HarmonyHeader : State::HarmonyBody;
+  return true;
+}
+
 void ChatReply::AfterCall() {
   leading_ = true;
   drop_leading_ = true;
   in_object_ = false;
   in_list_ = false;
   scan_ = at_;
-  state_ = State::Content;
+  in_analysis_ = false;
+  state_ = harmony_ ? State::HarmonyBody : State::Content;
 }
 
 void ChatReply::EmitContent(std::string_view text) {
