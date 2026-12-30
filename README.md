@@ -257,7 +257,8 @@ params.grammar = grammar.Get();
 ```
 
 - **`ToolChoice::Auto`:** the model can answer or call tools. **`ToolChoice::Required`:** it has to call one, and only reasoning may come before. To force a certain tool, only pass that one. `SamplerParams::single_tool_call` allows no more than one call.
-- **Formats:** Hermes and Qwen, Llama 3 (JSON), Mistral, DeepSeek R1, V3 and V3.1, and gpt-oss. Gemma 4 and the XML of Qwen3-Coder are an error for now.
+- **Formats:** Hermes and Qwen, Llama 3 (JSON), Mistral, DeepSeek R1, V3 and V3.1, Gemma 4, Qwen3-Coder and Qwen3.5 (XML), and gpt-oss.
+- **XML calls** have some limits, because a value is only text there. If a parameter can be a string or something else, a `pattern` or `format` is an error, and some strings are never written: with an integer from 5 to 9 as the other type, no string starts with a digit. Limited strings have no `<`.
 - **Schemas:** the same as [above](#json-schemas), so a keyword that is not supported is an error that names the tool. A tool without `parameters` takes no arguments.
 - **Llama 3 has no marker for calls.** With `Auto`, text becomes a strict call once it says `{"name": "f"` with the name of a tool, also after `"type": "function"`. Pythonic calls such as `[f(x=1)]` are possible but not checked. `Required` always gives JSON.
 - **Cut-off replies:** a call that `max_new_tokens` cuts off is not valid, and with `Required` long reasoning can use up all tokens before the call.

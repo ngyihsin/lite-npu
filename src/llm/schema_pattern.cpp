@@ -82,8 +82,10 @@ struct Error {
 
 class PatternParser {
  public:
-  PatternParser(std::string_view text, const std::function<std::string(const std::string&)>& add_rule)
-      : text_(text), add_rule_(add_rule) {}
+  PatternParser(std::string_view text,
+                const StringStyle& style,
+                const std::function<std::string(const std::string&)>& add_rule)
+      : text_(text), style_(style), add_rule_(add_rule) {}
 
   SchemaPattern Run() {
     std::optional<SchemaPattern> all;
@@ -92,8 +94,8 @@ class PatternParser {
       SchemaPattern one = Sequence(0);
       const bool to_end = Take('$');
       if (to_end && !AtEnd() && Peek() != '|') throw Error{"$ is only supported at the end"};
-      if (!from_start) one.gbnf = "char* " + one.gbnf;
-      if (!to_end) one.gbnf += " char*";
+      if (!from_start) one.gbnf = style_.any + "* " + one.gbnf;
+      if (!to_end) one.gbnf += " " + style_.any + "*";
       if (!from_start || !to_end) one.max_length = kUnlimited;
       Join(all, one);
     } while (Take('|'));
@@ -182,7 +184,7 @@ class PatternParser {
       const uint32_t one = Character();
       set = {{one, one}};
     }
-    const std::string text = CharactersToGbnf(std::move(set));
+    const std::string text = CharactersToGbnf(std::move(set), style_);
     if (text.empty()) throw Error{"a part of it matches no character"};
     return {text[0] == '(' ? add_rule_(text) : text, 1u, 1u};
   }
@@ -337,13 +339,20 @@ class PatternParser {
   }
 
   std::string_view text_;
+  const StringStyle& style_;
   const std::function<std::string(const std::string&)>& add_rule_;
   size_t pos_ = 0;
 };
 
 }  // namespace
 
-std::string CharactersToGbnf(CharacterRanges characters) {
+std::string CharactersToGbnf(CharacterRanges characters, const StringStyle& style) {
+  if (style.raw) {
+    CharacterRanges forbidden = style.forbidden;
+    forbidden.emplace_back(0xD800u, 0xDFFFu);
+    const CharacterRanges left = Without(std::move(characters), std::move(forbidden));
+    return left.empty() ? std::string() : Class(left);
+  }
   Normalize(characters);
   const auto contains = [&](uint32_t c) {
     return std::any_of(characters.begin(), characters.end(),
@@ -380,10 +389,11 @@ std::string LiteralToGbnf(std::string_view text) {
 }
 
 std::string TranslatePattern(std::string_view pattern,
+                             const StringStyle& style,
                              const std::function<std::string(const std::string&)>& add_rule,
                              SchemaPattern& out) {
   try {
-    out = PatternParser(pattern, add_rule).Run();
+    out = PatternParser(pattern, style, add_rule).Run();
     return {};
   } catch (const Error& e) {
     return e.text;

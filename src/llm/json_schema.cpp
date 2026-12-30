@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "llm/json.hpp"
+#include "llm/chat_reply.hpp"
 #include "llm/pre_tokenizer.hpp"
 #include "llm/schema_pattern.hpp"
 
@@ -349,6 +350,12 @@ const std::unordered_map<std::string_view, const char*>& NamedRules() {
       {"pair", R"(string ":" space value)"},
       {"object", R"("{" space (pair ("," space pair)*)? space "}")"},
       {"array", R"("[" space (value ("," space value)*)? space "]")"},
+      // For Gemma 4.
+      {"rawvalue", "rawobject | rawarray | rawstring | number | boolean | null"},
+      {"rawstring", "quote rawtext quote"},
+      {"rawpair", R"([a-zA-Z0-9_.-]{1,64} ":" space rawvalue)"},
+      {"rawobject", R"("{" space (rawpair ("," space rawpair)*)? space "}")"},
+      {"rawarray", R"("[" space (rawvalue ("," space rawvalue)*)? space "]")"},
       // With the right number of days, and without the year 0.
       {"year", R"("000" [1-9] | "00" [1-9] [0-9] | "0" [1-9] [0-9]{2} | [1-9] [0-9]{3})"},
       {"leapyear", R"([0-9]{2} ("0" [48] | [2468] [048] | [13579] [26]) | )"
@@ -372,7 +379,11 @@ const std::unordered_map<std::string_view, const char*>& NamedRules() {
 class SchemaCompiler {
  public:
   SchemaCompiler(const Json& root, const JsonSchemaOptions& options)
-      : root_(root), options_(options), ignore_unsupported_(options.ignore_unsupported) {}
+      : root_(root), options_(options), ignore_unsupported_(options.ignore_unsupported) {
+    raw_.raw = true;
+    raw_.any = "rawchar";
+    raw_.forbidden = options.forbidden;
+  }
 
   std::string Run() {
     static const Json only_object = [] {
@@ -383,7 +394,9 @@ class SchemaCompiler {
     Schemas schemas{&root_};
     const Json* type = root_.Find("type");
     if (options_.only_objects && (type == nullptr || type->string != "object")) schemas.push_back(&only_object);
-    const std::string start = RuleFor(std::move(schemas), &root_);
+    // In XML, the same schema would be written in another way inside a value, so its rule is not one of the others.
+    const std::string start =
+        options_.style == JsonStyle::Xml ? Translate(schemas, true) : RuleFor(std::move(schemas), &root_);
     // Children are translated from a list, so that a long chain of them does not need a deep stack.
     while (!waiting_.empty()) {
       const Waiting next = std::move(waiting_.front());
@@ -945,7 +958,22 @@ class SchemaCompiler {
     return s.types == kAll && !s.has_values && s.mentioned != 0u ? s.mentioned : s.types;
   }
 
-  std::string Translate(const Schemas& schemas) {
+  // Reports what cannot be enforced, and returns the types that are written.
+  uint32_t CheckShape(const Shape& s) {
+    CheckOneOf(s);
+    const uint32_t types = WrittenTypes(s);
+    for (const auto& [where, about] : s.unsupported) {
+      if ((about & types) != 0u) Unsupported(where, "this keyword is not supported");
+    }
+    if (s.unique_items != nullptr && (types & kArray) != 0u && s.max_items > 1u) {
+      Unsupported(s.unique_items, "this keyword is not supported");
+    }
+    return types;
+  }
+
+  bool IsGemma() const { return options_.style == JsonStyle::Gemma4; }
+
+  std::string Translate(const Schemas& schemas, bool as_xml = false) {
     const std::vector<Shape>& shapes = ShapesOf(schemas);
     std::vector<std::string> ways;
     std::unordered_set<std::string> seen;
@@ -953,13 +981,11 @@ class SchemaCompiler {
       if (!way.empty() && seen.insert(way).second) ways.push_back(way);
     };
     for (const Shape& s : shapes) {
-      CheckOneOf(s);
-      const uint32_t types = WrittenTypes(s);
-      for (const auto& [where, about] : s.unsupported) {
-        if ((about & types) != 0u) Unsupported(where, "this keyword is not supported");
-      }
-      if (s.unique_items != nullptr && (types & kArray) != 0u && s.max_items > 1u) {
-        Unsupported(s.unique_items, "this keyword is not supported");
+      const uint32_t types = CheckShape(s);
+      if (as_xml) {
+        if (s.has_values) Fail(schemas[0], "enum and const are not supported for all parameters together");
+        if ((types & kObject) != 0u) add(Object(s, schemas[0], true));
+        continue;
       }
       if (s.has_values) {
         CheckValues(s, schemas[0]);
@@ -967,13 +993,13 @@ class SchemaCompiler {
         continue;
       }
       if (types == kAll && s.mentioned == 0u) {
-        add(Use("value"));
+        add(Use(IsGemma() ? "rawvalue" : "value"));
         continue;
       }
       if ((types & kNull) != 0u) add(Use("null"));
       if ((types & kBoolean) != 0u) add(Use("boolean"));
       if ((types & kNumber) != 0u) add(Number(s, types));
-      if ((types & kString) != 0u) add(String(s));
+      if ((types & kString) != 0u) add(String(s, IsGemma() ? &raw_ : nullptr));
       if ((types & kArray) != 0u) add(Array(s, schemas[0]));
       if ((types & kObject) != 0u) add(Object(s, schemas[0]));
     }
@@ -1012,11 +1038,25 @@ class SchemaCompiler {
       Use("space");
       return AddRule("\"{\" space " + out + (out.empty() ? "" : " space ") + "\"}\"");
     }
+    if (IsGemma() && value.IsString()) return Quoted(value);
     return LiteralToGbnf(value.type == Json::Type::Float ? value.literal : JsonToString(value));
+  }
+
+  std::string Quoted(const Json& text) const {
+    if (text.string.find("<|\"|>") != std::string::npos) Fail(&text, "this contains the marker around strings");
+    return "quote " + LiteralToGbnf(text.string) + " quote";
+  }
+
+  static bool IsNameCharacter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
   }
 
   std::string Key(const std::string& name) {
     Use("space");
+    if (IsGemma()) {
+      const bool plain = !name.empty() && std::all_of(name.begin(), name.end(), IsNameCharacter);
+      return (plain ? LiteralToGbnf(name) : Quoted(Json::String(name))) + " \":\" space ";
+    }
     return LiteralToGbnf(JsonToString(Json::String(name)) + ":") + " space ";
   }
 
@@ -1031,7 +1071,12 @@ class SchemaCompiler {
     return ways.empty() ? ways : AddRule(ways);
   }
 
-  std::string String(const Shape& s) {
+  // Without a style, it is a string of JSON.
+  std::string String(const Shape& s, const StringStyle* raw = nullptr) {
+    const StringStyle json;
+    const StringStyle& style = raw != nullptr ? *raw : json;
+    const std::string quote = raw == nullptr ? "\"\\\"\"" : IsGemma() ? "quote" : "";
+
     std::string inside;
     size_t min = 0;
     size_t max = kUnlimited;
@@ -1061,7 +1106,7 @@ class SchemaCompiler {
       }
       SchemaPattern p;
       const std::string error =
-          TranslatePattern(pattern->string, [this](const std::string& body) { return AddRule(body); }, p);
+          TranslatePattern(pattern->string, style, [this](const std::string& body) { return AddRule(body); }, p);
       if (!error.empty()) {
         Unsupported(pattern, "this pattern is not supported: " + error);
         continue;
@@ -1070,16 +1115,19 @@ class SchemaCompiler {
       inside = AddRule(p.gbnf);
       min = p.min_length;
       max = p.max_length;
-      Use("char");
+      if (raw == nullptr) Use("char");
     }
     if (source != nullptr) {
       if (min < s.min_length || max > s.max_length) {
         Unsupported(source, "minLength or maxLength is not supported together with this pattern or format");
       }
-      return AddRule("\"\\\"\" " + inside + " \"\\\"\"");
+      return AddRule(quote + " " + inside + " " + quote);
     }
-    if (s.min_length == 0u && s.max_length == kUnlimited) return Use("string");
-    return AddRule("\"\\\"\" " + Repeated(Use("char"), s.min_length, s.max_length) + " \"\\\"\"");
+    if (s.min_length == 0u && s.max_length == kUnlimited) {
+      return raw == nullptr ? Use("string") : IsGemma() ? Use("rawstring") : std::string("rawtext");
+    }
+    return AddRule(quote + " " + Repeated(raw == nullptr ? Use("char") : style.any, s.min_length, s.max_length) + " " +
+                   quote);
   }
 
   // min to max of an item, which is a name or in brackets. GBNF has no counters: each repetition takes some space, so
@@ -1158,7 +1206,83 @@ class SchemaCompiler {
     return AddRule("\"[\" space " + rest + " space \"]\"");
   }
 
-  std::string Object(const Shape& s, const Json* where) {
+  // The value of a parameter as a line of text. ChatReply only sees the text, and decides on the type by itself.
+  std::string XmlValue(const Schemas& schemas, unsigned read_types) {
+    std::vector<std::string> ways;
+    const auto add = [&](const std::string& way) {
+      if (!way.empty() && std::find(ways.begin(), ways.end(), way) == ways.end()) ways.push_back(way);
+    };
+    const std::vector<Shape> shapes = ShapesOf(schemas);
+    // Types of which every value is valid. It does not matter if a string is taken for one of them.
+    unsigned harmless = 0;
+    for (const Shape& s : shapes) {
+      if (s.types == kAll && !s.has_values && s.mentioned == 0u && s.unsupported.empty()) harmless = kAnyValue;
+      if (s.has_values) continue;
+      if ((s.types & kNull) != 0u) harmless |= kNullValue;
+      if ((s.types & kBoolean) != 0u) harmless |= kBoolValue;
+      if ((s.types & kNumber) == kNumber && !s.low.set && !s.high.set) harmless |= kNumberValue;
+    }
+    const unsigned harmful = read_types & ~kStringValue & ~harmless;
+    for (const Shape& s : shapes) {
+      const uint32_t types = CheckShape(s);
+      if (s.has_values) {
+        CheckValues(s, schemas[0]);
+        for (const Json* value : s.values) {
+          if (!value->IsString()) {
+            add(ConstantRule(*value));
+          } else if (XmlValueToJson(value->string, read_types) == JsonToString(*value) &&
+                     ("\n" + value->string + "\n").find("\n</parameter>") == std::string::npos) {
+            add(LiteralToGbnf(value->string));
+          }
+        }
+        continue;
+      }
+      if ((types & kNull) != 0u) add(Use("null"));
+      if ((types & kBoolean) != 0u) add(Use("boolean"));
+      if ((types & kNumber) != 0u) add(Number(s, types));
+      if ((types & kArray) != 0u) add(Array(s, schemas[0]));
+      if ((types & kObject) != 0u) add(Object(s, schemas[0]));
+      if ((types & kString) == 0u) continue;
+      if (harmful == 0u) {
+        add(String(s, &raw_));
+        continue;
+      }
+      // The text must not look like the start of another type.
+      const bool plain = s.patterns.empty() && s.formats.empty();
+      if (!plain) {
+        Unsupported(schemas[0], "a pattern or format is not supported for a parameter that can also have another type");
+      }
+      std::string first = "[^<\\x00-\\x20\\x7F-\\xA0";
+      if ((harmful & kNullValue) != 0u) first += "nN";
+      if ((harmful & kBoolValue) != 0u) first += "tfTF";
+      if ((harmful & kNumberValue) != 0u) first += "0-9\\-";
+      if ((harmful & kArrayValue) != 0u) first += "\\[";
+      if ((harmful & kObjectValue) != 0u) first += "{";
+      first += "] ";
+      if (s.min_length == 0u) add("\"\"");
+      if (s.max_length == 0u) continue;
+      const size_t min = s.min_length > 0u ? s.min_length - 1u : 0u;
+      const bool limited = min > 0u || s.max_length != kUnlimited;
+      add(first + (limited ? "(" + Repeated(raw_.any, min, s.max_length == kUnlimited ? kUnlimited : s.max_length - 1u) + ")"
+                           : "rawrest"));
+    }
+    if (ways.empty()) Fail(schemas.empty() ? &root_ : schemas[0], "this model cannot write a valid value for this");
+    std::string out;
+    for (const std::string& way : ways) out += (out.empty() ? "" : " | ") + way;
+    return AddRule(out);
+  }
+
+  std::string Object(const Shape& s, const Json* where, bool as_xml = false) {
+    const std::string comma = as_xml ? "ws " : "\",\" space ";
+    // A property. The key is in GBNF, and the name is only known for those that the schema names.
+    const auto pair = [&](const std::string& key, const std::string* name, const Schemas& schemas) {
+      const Json* at = schemas.empty() ? where : schemas[0];
+      if (as_xml) {
+        const unsigned types = name != nullptr ? XmlValueTypes(root_, *name) : kAnyValue;
+        return "\"<parameter=\" " + key + " \">\\n\" " + XmlValue(schemas, types) + " \"\\n</parameter>\"";
+      }
+      return key + RuleFor(schemas, at);
+    };
     // The properties in the order of the schema. That is also the order in which a model expects them.
     std::vector<std::string> names;
     std::unordered_set<std::string> known;
@@ -1202,7 +1326,10 @@ class SchemaCompiler {
       if (i >= in_order && (ShapesOf(schemas).empty() || (s.no_more_properties && schemas.empty()))) {
         Fail(where, "the property " + names[i].substr(0, 100) + " is required but not allowed");
       }
-      items.push_back({Key(names[i]) + RuleFor(schemas, schemas.empty() ? where : schemas[0]), needed});
+      if (as_xml && (names[i].empty() || names[i].find_first_of(">\n") != std::string::npos)) {
+        Fail(where, "this model cannot write the name " + names[i].substr(0, 100));
+      }
+      items.push_back({pair(as_xml ? LiteralToGbnf(names[i]) : Key(names[i]), &names[i], schemas), needed});
     }
 
     std::string more;
@@ -1212,7 +1339,11 @@ class SchemaCompiler {
         if (part.additional != nullptr) schemas.push_back(part.additional);
       }
       if (!ShapesOf(schemas).empty()) {
-        more = AddRule((names.empty() ? Use("string") : OtherNames(names)) + " \":\" space " + RuleFor(schemas, where));
+        if (as_xml || IsGemma()) {
+          more = AddRule(pair(OtherPlainNames(names) + (as_xml ? "" : " \":\" space "), nullptr, schemas));
+        } else {
+          more = AddRule((names.empty() ? Use("string") : OtherNames(names)) + " \":\" space " + RuleFor(schemas, where));
+        }
       }
     }
     size_t max_more = kUnlimited;
@@ -1233,9 +1364,9 @@ class SchemaCompiler {
     Use("space");
     // after[i] is what can follow from property i on if there was one before, first[i] if there was none.
     const std::string many = more.empty()             ? ""
-                             : max_more == kUnlimited ? " (\",\" space " + more + ")*"
-                                                      : " " + Repeated(AddRule("\",\" space " + more), 0, max_more - 1u);
-    std::string after = more.empty() ? "" : AddRule("(\",\" space " + more + ")*");
+                             : max_more == kUnlimited ? " (" + comma + more + ")*"
+                                                      : " " + Repeated(AddRule(comma + more), 0, max_more - 1u);
+    std::string after = more.empty() ? "" : AddRule("(" + comma + more + ")*");
     std::string first = more.empty() ? "" : more + many;
     bool possible = !more.empty();
     bool empty = may_be_empty;
@@ -1250,14 +1381,44 @@ class SchemaCompiler {
       }
       possible = true;
       if (i == 0u) break;
-      after = AddRule(items[i].required ? "\",\" space " + with
-                                        : "(\",\" space " + items[i].pair + ")?" + (after.empty() ? "" : " " + after));
+      after = AddRule(items[i].required ? comma + with
+                                        : "(" + comma + items[i].pair + ")?" + (after.empty() ? "" : " " + after));
     }
     if (!possible) {
       if (!empty) Fail(where, "no object is valid for this");
-      return AddRule("\"{\" space \"}\"");
+      return as_xml ? std::string("\"\"") : AddRule("\"{\" space \"}\"");
     }
-    return AddRule("\"{\" space (" + first + ")" + (empty ? "?" : "") + " space \"}\"");
+    const std::string inside = "(" + first + ")" + (empty ? "?" : "");
+    return AddRule(as_xml ? inside : "\"{\" space " + inside + " space \"}\"");
+  }
+
+  // The same without quotes, only with letters, digits and _.-
+  std::string OtherPlainNames(const std::vector<std::string>& names) {
+    constexpr std::string_view kCharacters = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz.-";
+    // All starts of names, with whether a name ends there.
+    std::map<std::string, bool> starts{{"", true}};
+    for (const std::string& name : names) {
+      if (!std::all_of(name.begin(), name.end(), IsNameCharacter)) continue;
+      for (size_t i = 1; i < name.size(); ++i) starts.emplace(name.substr(0, i), false);
+      starts[name] = true;
+    }
+    std::map<std::string, std::string> rules;
+    // Longer ones come later, so their rules are made first.
+    for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
+      const auto& [start, is_name] = *it;
+      std::string others;
+      std::string body = is_name ? "" : "\"\" | ";
+      for (const char c : kCharacters) {
+        const auto next = rules.find(start + c);
+        if (next != rules.end()) {
+          body += LiteralToGbnf(std::string(1, c)) + " " + next->second + " | ";
+        } else {
+          others += c == '-' ? "\\-" : std::string(1, c);
+        }
+      }
+      rules[start] = AddRule(body + "[" + others + "] [a-zA-Z0-9_.\\-]*");
+    }
+    return rules[""];
   }
 
   // A string that is none of the names. It follows them through a tree. As long as the text could still become one of
@@ -1310,6 +1471,7 @@ class SchemaCompiler {
   const Json& root_;
   const JsonSchemaOptions& options_;
   const bool ignore_unsupported_;
+  StringStyle raw_;  // of strings that are not JSON
   size_t steps_ = 0;
   std::string out_;
   size_t rule_count_ = 0;

@@ -65,9 +65,8 @@ class Writer {
         root = WithReasoning(DeepSeek(), {ToPhrase("<｜tool▁calls▁begin｜>"), ToPhrase("<｜tool▁call▁begin｜>")});
         break;
       case ReplyFormat::Harmony: root = Harmony(); break;
-      case ReplyFormat::Gemma4:
-      case ReplyFormat::QwenXml:
-        throw Error{"the format in which this model writes tool calls is not supported yet"};
+      case ReplyFormat::Gemma4: root = WithReasoning(Gemma(), {ToPhrase("<|tool_call>")}); break;
+      case ReplyFormat::QwenXml: root = WithReasoning(Xml(), XmlPhrases()); break;
       case ReplyFormat::None: throw Error{"the format in which this model writes tool calls is not known"};
     }
     Rule("root", root);
@@ -79,10 +78,30 @@ class Writer {
 
   // The rules args0, args1 and so on.
   void WriteArguments() {
+    JsonStyle style = JsonStyle::Json;
+    std::vector<std::pair<uint32_t, uint32_t>> forbidden;
+    if (o_.format == ReplyFormat::Gemma4) {
+      style = JsonStyle::Gemma4;
+      const std::string quote = "<|\"|>";
+      Rule("quote", Marker(quote));
+      Rule("rawtext", TextWithout(std::vector<std::string>{quote}));
+      if (!IsControl(quote)) forbidden.emplace_back('<', '<');
+    } else if (o_.format == ReplyFormat::QwenXml) {
+      style = JsonStyle::Xml;
+      const std::string text = TextWithout({ToPhrase("\n</parameter>")});
+      Rule("rawrest", text);
+      // A line end comes before the text, and it is the only way from the first state to the second.
+      Rule("rawtext", text.substr(0, text.size() - 1u) + "1");
+      forbidden.emplace_back('<', '<');
+    }
+    if (style != JsonStyle::Json) Rule("rawchar", forbidden.empty() ? "[^\\x00]" : "[^\\x00<]");
+    if (style != JsonStyle::Json) forbidden.emplace_back(0u, 0u);
     std::set<std::string_view> named;
     for (size_t i = 0; i < tools_.size(); ++i) {
       const std::string n = std::to_string(i);
       JsonSchemaOptions options;
+      options.style = style;
+      options.forbidden = forbidden;
       options.ignore_unsupported = o_.ignore_unsupported;
       options.only_objects = true;
       options.root = "args" + n;
@@ -186,6 +205,7 @@ class Writer {
     Rule("calls", calls);
     Rule("body", o_.required ? "ws calls ws" : TextWithout(phrases) + " (calls ws)?");
     std::string begin;
+    std::string title;
     std::string end;
     if (o_.reasoning == ReasoningFormat::Think) {
       begin = "<think>";
@@ -193,14 +213,28 @@ class Writer {
     } else if (o_.reasoning == ReasoningFormat::MistralThink) {
       begin = "[THINK]";
       end = "[/THINK]";
+    } else if (o_.reasoning == ReasoningFormat::Gemma4) {
+      begin = "<|channel>";
+      title = " \"thought\\n\"";
+      end = "<channel|>";
     } else if (o_.reasoning != ReasoningFormat::None) {
       throw Error{"this way to mark reasoning is not supported together with the format of the tool calls"};
     }
     if (begin.empty()) return "body";
+    phrases.clear();
+    if (!IsControl(end)) phrases.push_back(ToPhrase(end));
+    std::string after = Marker(end) + " body";
+    if (o_.format == ReplyFormat::QwenXml) {
+      // A call can end the reasoning, and ChatReply takes it as one.
+      after = "(" + after + " | marked ws)";
+      const std::string marker = "<tool_call>";
+      for (const ReplyTool& tool : tools_) {
+        if (!IsControl(marker)) phrases.push_back(ToPhrase(marker + "\t<function=" + tool.name + ">"));
+      }
+    }
     // Reasoning may be cut off, but not if a call has to follow.
-    Rule("thought", TextWithout(std::vector<std::string>{end}) + " " +
-                        (o_.required ? Marker(end) + " body" : "(" + Marker(end) + " body)?"));
-    return o_.start == ChatReply::Start::Reasoning ? "thought" : "ws " + Marker(begin) + " thought | body";
+    Rule("thought", TextWithout(phrases) + " " + (o_.required ? after : "(" + after + ")?"));
+    return o_.start == ChatReply::Start::Reasoning ? "thought" : "ws " + Marker(begin) + title + " thought | body";
   }
 
   // {"name": "f", "arguments": {...}} without the brace at the end.
@@ -218,6 +252,30 @@ class Writer {
 
   std::string Hermes() {
     return Several(Marker("<tool_call>") + " ws " + Object("arguments") + " \"}\" ws " + Marker("</tool_call>"), "ws");
+  }
+
+  // <|tool_call>call:f{x:1}<tool_call|>
+  std::string Gemma() {
+    return Several(Marker("<|tool_call>") + " \"call:\" " +
+                       EachTool([&](const std::string& name, const std::string& arguments) {
+                         return PlainName(name) + " " + arguments;
+                       }) + " ws " + Marker("<tool_call|>"),
+                   "ws");
+  }
+
+  // Models often leave out the marker before the first call.
+  std::string Xml() {
+    Rule("function", EachTool([&](const std::string& name, const std::string& arguments) {
+           return "\"<function=\" " + PlainName(name) + " \">\" ws " + arguments + " ws \"</function>\"";
+         }));
+    Rule("marked", Several(Marker("<tool_call>") + " ws function ws " + Marker("</tool_call>"), "ws"));
+    return std::string("marked | function (ws ") + Marker("</tool_call>") + (o_.parallel ? " (ws marked)?" : "") + ")?";
+  }
+
+  std::vector<Phrase> XmlPhrases() const {
+    std::vector<Phrase> out{ToPhrase("<tool_call>")};
+    for (const ReplyTool& tool : tools_) out.push_back(ToPhrase("<function=" + tool.name + ">"));
+    return out;
   }
 
   std::string Llama() {
@@ -280,10 +338,11 @@ class Writer {
     Rule("header", channel + (o_.required ? R"( ("analysis" | "commentary") )" : R"( ("analysis" | "commentary" | "final") )") +
                        message);
     Rule("commentary", channel + " \"commentary\"");
+    // Something has to be between the name and json.
+    const std::string constrain = Marker("<|constrain|>") + " \" \"?";
     Rule("call", EachTool([&](const std::string& name, const std::string& arguments) {
            const std::string to = "\" to=functions.\" " + PlainName(name);
-           return "(commentary " + to + " | " + to + " commentary) (\" \"? (" + Marker("<|constrain|>") + " \" \"?)? \"json\")? " +
-                  message + " " + arguments;
+           return "(commentary " + to + " | " + to + " commentary) ((\" \" (" + constrain + ")? | " + constrain + ") \"json\")? " + message + " " + arguments;
          }));
     Rule("messages", "call | header text " + (o_.required ? next + " messages" : "(" + next + " messages)?"));
     if (o_.start != ChatReply::Start::Message) return "messages";

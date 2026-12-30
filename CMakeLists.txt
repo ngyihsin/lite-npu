@@ -407,6 +407,7 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_json_schema PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_tool_grammar tests/test_tool_grammar.cpp src/llm/json.cpp)
   target_link_libraries(test_tool_grammar PRIVATE litenpu_gguf_tools)
+  set_tests_properties(test_tool_grammar PROPERTIES TIMEOUT 180)  # slow with a sanitizer
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp
