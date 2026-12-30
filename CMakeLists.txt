@@ -124,6 +124,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/jinja.cpp
   src/llm/json.cpp
   src/llm/sampler.cpp
+  src/llm/sampler_chain.cpp
   src/llm/llama_engine.cpp
 )
 add_library(litenpu::litenpu ALIAS litenpu)
@@ -394,6 +395,8 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_gguf_llama PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
   target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
+  litenpu_add_test(test_samplers tests/test_samplers.cpp)
+  target_link_libraries(test_samplers PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp

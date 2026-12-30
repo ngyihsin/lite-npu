@@ -26,6 +26,9 @@ interface IChatTemplateExt;
 interface IChatTemplateExExt;
 interface IChatReplyParser;
 interface IChatReplyExt;
+interface ISampler;
+interface ISamplerChain;
+interface ISamplerFactoryExt;
 interface IGenerationExt;
 interface IModelContextExt;
 interface IKvCacheExt;
@@ -260,6 +263,9 @@ interface IGenerationExt : ISupports {
   /// part of the KV cache that matches the start of prompt_tokens and evaluates only the rest.
   /// Text that may be the start of a stop string reaches the callback late. If some is still held back at
   /// the end, it arrives in one last call with token_id -1.
+  /// If params->sampler is set, it picks the tokens. It is only borrowed for the call. GenerateEx calls its Reset,
+  /// then Accept for every token of the prompt, also those reused from the KV cache, and then for each picked token.
+  /// Fails with ErrNotFound if the sampler selects no token.
   Result GenerateEx(in Int32Slice prompt_tokens, in GenerationExParams* params, in ITokenStreamCallback* callback, out IBuffer* out_text, out GenerationStats out_stats);
 
   /// How many prompt tokens the last GenerateEx call took from the KV cache.
@@ -354,4 +360,37 @@ interface IChatReplyParser : ISupports {
 interface IChatReplyExt : ISupports {
   /// Creates a parser for one reply. Fails with ErrInvalidArg for a format that does not exist or bad JSON.
   Result CreateReplyParser(in ChatReplyParams* params, out IChatReplyParser* out_parser) const;
+};
+
+/// One step in picking the next token. Applications can implement it too. Not safe for use by several threads at once.
+[uuid("8f10a100-1111-4000-8000-00000000001e")]
+interface ISampler : ISupports {
+  /// Changes the logits, reorders or drops candidates, or selects one by setting candidates->selected. Fails with
+  /// ErrNotFound if it has to select a token and none is left.
+  Result Apply(in TokenCandidates* candidates);
+
+  /// Tells the sampler which token was used. Samplers that look at earlier tokens only know those they accepted.
+  Result Accept(in int32 token_id);
+
+  /// Forgets the accepted tokens, and starts the random numbers again from the seed.
+  Result Reset();
+};
+
+/// Applies samplers in the order they were added, until one selects a token. Accept and Reset go to all of them.
+[uuid("8f10a100-1111-4000-8000-00000000001f")]
+interface ISamplerChain : ISampler {
+  /// Adds a sampler at the end and keeps a reference to it. Fails with ErrInvalidArg for another chain.
+  Result Add(in ISampler* sampler);
+  readonly attribute uint32 SamplerCount;
+  Result GetSamplerAt(in uint32 index, out ISampler* out_sampler) const;
+};
+
+/// Extension interface queried via QueryInterface on IModel.
+[uuid("8f10a100-1111-4000-8000-000000000020")]
+interface ISamplerFactoryExt : ISupports {
+  /// Creates an empty chain.
+  Result CreateChain(out ISamplerChain* out_chain) const;
+
+  /// Fails with ErrInvalidArg for bad parameters. out_error then gets the reason; it may be null.
+  Result CreateSampler(in SamplerParams* params, out ISampler* out_sampler, out IBuffer* out_error) const;
 };

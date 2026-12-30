@@ -157,6 +157,29 @@ litenpu::sdk::GenerateExWithCallback(
 - **Other templates:** `template_source` (`--chat-template-file`) replaces the model's template, and `variables_json` passes more variables to it. The interpreter supports what chat templates use, but not `include`, `import` and `extends`. It limits steps, memory and nesting, so a template from an untrusted file cannot hang or crash the app.
 - **Built-in formats:** `sdk::FormatChatToVector` (`--chat-template chatml`, `llama3`, `llama2` or `zephyr`) does without a Jinja template.
 
+### Samplers
+
+A chain of samplers picks each token instead of the options above:
+
+```cpp
+litenpu::SamplerParams dry{}, min_p{}, temperature{}, last{};
+dry.kind = litenpu::SamplerKind::Dry;
+dry.dry_multiplier = 0.8f;
+min_p.kind = litenpu::SamplerKind::MinP;
+temperature.kind = litenpu::SamplerKind::Temperature;
+last.kind = litenpu::SamplerKind::Distribution;  // draws the token
+std::string error;
+auto chain = litenpu::sdk::CreateSamplerChain(model.Get(), {dry, min_p, temperature, last}, nullptr, &error);
+params.sampler = chain.Get();  // keep the chain until GenerateEx returns
+```
+
+- **Kinds:** penalties, DRY, top-n-sigma, top-k, typical-p, top-p, min-p, XTC, temperature (also dynamic) and logit bias change the candidates. Greedy, distribution and Mirostat 1 and 2 select one. They work like those of `llama.cpp`.
+- **Your own:** implement `ISampler` and add it to a chain, or use it alone.
+- **State:** `GenerateEx` resets the sampler, then lets it accept the whole prompt and each new token. So the same seed and prompt give the same reply.
+- **Your own loop:** `ISampler::Apply` also works on the logits from `IInferenceContext::GetLogits`. Then call `Accept` for the token you use.
+
+`litenpu_cli` has an option for each, such as `--dry-multiplier 0.8`, `--xtc-probability 0.5`, `--mirostat 2` or `--logit-bias 42-inf`. `--samplers "top_k;temperature"` sets which are used and in what order. The default order is that of `llama.cpp`.
+
 ### Tool calls and reasoning in replies
 
 `sdk::CreateReplyParser` makes a parser that splits a reply into `reasoning_content`, `content` and `tool_calls` while it is generated, in the JSON form of OpenAI's API:
@@ -223,7 +246,7 @@ After a shift, the remaining tokens still carry some influence of the dropped on
 
 If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

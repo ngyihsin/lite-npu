@@ -324,6 +324,29 @@ inline xpcom::ComPtr<IChatReplyParser> CreateReplyParser(IModel* model,
   return parser;
 }
 
+// Creates a chain with these samplers, through ISamplerFactoryExt. The last one should select a token.
+inline xpcom::ComPtr<ISamplerChain> CreateSamplerChain(IModel* model,
+                                                       const std::vector<SamplerParams>& samplers,
+                                                       xpcom::Result* out_result = nullptr,
+                                                       std::string* out_error = nullptr) {
+  xpcom::Result hr = xpcom::Result::ErrInvalidPointer;
+  xpcom::ComPtr<ISamplerChain> chain;
+  xpcom::ComPtr<xpcom::IBuffer> error;
+  xpcom::ComPtr<ISamplerFactoryExt> factory;
+  if (model != nullptr) factory = xpcom::QueryInterface<ISamplerFactoryExt>(model, &hr);
+  if (factory) hr = factory->CreateChain(chain.Put());
+  for (SamplerParams params : samplers) {
+    if (!chain || xpcom::Failed(hr)) break;
+    xpcom::ComPtr<ISampler> sampler;
+    hr = factory->CreateSampler(&params, sampler.Put(), error.Put());
+    if (xpcom::Succeeded(hr)) hr = chain->Add(sampler.Get());
+  }
+  if (out_error != nullptr) *out_error = error ? error->ToString() : std::string();
+  if (out_result != nullptr) *out_result = hr;
+  if (xpcom::Failed(hr)) chain.Reset();
+  return chain;
+}
+
 // Returns a string member of a JSON object such as "content" of a delta, or "" if there is none. It does not look
 // inside other members. The JSON must be valid.
 inline std::string GetJsonString(const std::string& json, const std::string& key) {
