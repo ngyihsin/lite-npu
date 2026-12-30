@@ -127,6 +127,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/sampler_chain.cpp
   src/llm/grammar.cpp
   src/llm/json_schema.cpp
+  src/llm/tool_grammar.cpp
   src/llm/schema_pattern.cpp
   src/llm/llama_engine.cpp
 )
@@ -404,6 +405,8 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_grammar PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_json_schema tests/test_json_schema.cpp)
   target_link_libraries(test_json_schema PRIVATE litenpu_gguf_tools)
+  litenpu_add_test(test_tool_grammar tests/test_tool_grammar.cpp src/llm/json.cpp)
+  target_link_libraries(test_tool_grammar PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp

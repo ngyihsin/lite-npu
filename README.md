@@ -239,12 +239,28 @@ parser->Finish(last_delta.Put(), message.Put());  // {"role": "assistant", "cont
 Add the message to the conversation, then one with the role `tool` for each result, and generate again.
 
 - **Formats:** Hermes and Qwen, Llama 3 (JSON and Pythonic), Mistral, Gemma 4, DeepSeek R1, V3 and V3.1, Qwen3-Coder and Qwen3.5 (XML), and gpt-oss (Harmony). The parser finds out from the chat template which one a model uses; `tool_format` and `reasoning_format` choose one by hand. Calls in other formats stay in the content.
-- **What counts as a call:** if a marker such as `[TOOL_CALLS]` is a control token of the model, only that token counts, not the same text. In formats that use ordinary text, a call must name one of the tools in `tools_json`. The model can still call a tool with any arguments, so check them before you act on them.
+- **What counts as a call:** if a marker such as `[TOOL_CALLS]` is a control token of the model, only that token counts, not the same text. In formats that use ordinary text, a call must name one of the tools in `tools_json`. The model can still call a tool with any arguments, unless you use [strict tool calls](#strict-tool-calls).
 - **Types in XML calls:** Qwen3-Coder writes values as plain text, so their types come from the JSON schema in `tools_json`. A value that does not fit its type is passed on as a string.
 - **Broken calls:** nothing is lost. Text that turns out not to be a call becomes content, and a call that is cut off keeps the arguments it has, which are then not valid JSON.
 - **Stop strings:** the parser sees whole tokens, so its content can include a stop string and what follows it in the same token.
 
 `litenpu_cli --chat` shows reasoning dimmed in a terminal, and between `<think>` tags elsewhere.
+
+### Strict tool calls
+
+A grammar can make sure that each call names one of the tools and that its arguments are valid for the JSON schema of the tool:
+
+```cpp
+// rp is the same as for CreateReplyParser, with the tools and the prompt
+auto grammar = litenpu::sdk::CreateToolGrammar(model.Get(), rp, litenpu::ToolChoice::Auto, nullptr, &error);
+params.grammar = grammar.Get();
+```
+
+- **`ToolChoice::Auto`:** the model can answer or call tools. **`ToolChoice::Required`:** it has to call one, and only reasoning may come before. To force a certain tool, only pass that one. `SamplerParams::single_tool_call` allows no more than one call.
+- **Formats:** Hermes and Qwen, Llama 3 (JSON), Mistral, DeepSeek R1, V3 and V3.1, and gpt-oss. Gemma 4 and the XML of Qwen3-Coder are an error for now.
+- **Schemas:** the same as [above](#json-schemas), so a keyword that is not supported is an error that names the tool. A tool without `parameters` takes no arguments.
+- **Llama 3 has no marker for calls.** With `Auto`, text becomes a strict call once it says `{"name": "f"` with the name of a tool, also after `"type": "function"`. Pythonic calls such as `[f(x=1)]` are possible but not checked. `Required` always gives JSON.
+- **Cut-off replies:** a call that `max_new_tokens` cuts off is not valid, and with `Required` long reasoning can use up all tokens before the call.
 
 ### Smaller KV caches
 

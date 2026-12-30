@@ -21,6 +21,7 @@
 #include "llm/chat_template.hpp"
 #include "llm/sampler.hpp"
 #include "llm/sampler_chain.hpp"
+#include "llm/tool_grammar.hpp"
 #include "llm/tokenizer.hpp"
 #include "xpcom/implements.hpp"
 #include "xpcom/slice.hpp"
@@ -1167,7 +1168,23 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
       }
       return data_->grammar_vocab;
     };
-    return llm::CreateSampler(data_->tokenizer, data_->info.vocab_size, grammar_vocab, params, out_sampler, out_error);
+    const auto tool_grammar = [this](const SamplerParams& p, std::string& out_gbnf) {
+      std::vector<llm::ReplyTool> tools;
+      std::string error;
+      const auto reply = MakeReply(*p.tool_calls, tools, error);
+      if (!reply) return error;
+      llm::ToolGrammarOptions options;
+      options.format = reply->format;
+      options.reasoning = reply->reasoning;
+      options.start = reply->parser.StartsWith();
+      options.required = p.tool_choice == ToolChoice::Required;
+      options.parallel = p.single_tool_call == 0u;
+      options.ignore_unsupported = p.ignore_unsupported_schema_keywords != 0u;
+      options.control_token = [this](const std::string& text) { return ControlToken(text); };
+      return llm::ToolCallsToGbnf(tools, options, out_gbnf);
+    };
+    return llm::CreateSampler(data_->tokenizer, data_->info.vocab_size, grammar_vocab, tool_grammar, params, out_sampler,
+                              out_error);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateReplyParser(ChatReplyParams* params,
@@ -1175,62 +1192,12 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
     XPCOM_ENSURE_ARG_POINTER(out_parser);
     *out_parser = nullptr;
     XPCOM_ENSURE_ARG_POINTER(params);
-    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
-    ChatReplyParams p{};
-    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
-    if (p.tool_format > ChatReplyFormat::Harmony || p.reasoning_format > ChatReasoningFormat::Harmony ||
-        (p.prompt_tokens.data == nullptr && p.prompt_tokens.length != 0)) {
-      return xpcom::Result::ErrInvalidArg;
-    }
-    for (size_t i = 0; i < p.prompt_tokens.length; ++i) {
-      const int32_t id = p.prompt_tokens.data[i];
-      if (id < 0 || static_cast<size_t>(id) >= data_->tokenizer.VocabSize()) return xpcom::Result::ErrInvalidArg;
-    }
     try {
-      std::vector<llm::ReplyTool> known;
-      if (!p.tools_json.Empty()) {
-        llm::Json tools;
-        std::string error;
-        if (!llm::ParseJson(p.tools_json.ToStd(), tools, error) || !tools.IsArray()) return xpcom::Result::ErrInvalidArg;
-        for (const llm::Json& tool : tools.array) {
-          const llm::Json* function = tool.Find("function");
-          const llm::Json& source = function != nullptr ? *function : tool;
-          const llm::Json* name = source.Find("name");
-          const llm::Json* parameters = source.Find("parameters");
-          if (name != nullptr && name->IsString()) {
-            known.push_back({name->string, parameters != nullptr ? *parameters : llm::Json{}});
-          }
-        }
-      }
-      const bool with_tools = !known.empty() && !data_->jinja_with_tools.source.empty();
-      const std::string_view own = with_tools ? data_->jinja_with_tools.source : data_->jinja.source;
-      const std::string_view source = p.template_source.Empty() ? own : p.template_source.ToStd();
-      auto [format, reasoning] = llm::DetectReplyFormat(source);
-      if (p.tool_format != ChatReplyFormat::Auto) {
-        format = static_cast<llm::ReplyFormat>(static_cast<uint32_t>(p.tool_format) - 1u);
-      } else if (known.empty()) {
-        format = llm::ReplyFormat::None;
-      }
-      if (p.reasoning_format != ChatReasoningFormat::Auto) {
-        reasoning = static_cast<llm::ReasoningFormat>(static_cast<uint32_t>(p.reasoning_format) - 1u);
-      }
-
-      const llm::GgufTokenizer& tokenizer = data_->tokenizer;
-      const auto is_control = [&](const std::string& text) {
-        const int32_t id = tokenizer.FindToken(text);
-        return id >= 0 && tokenizer.IsControlToken(id);
-      };
-      // Makes the IDs of tool calls differ between replies.
-      static std::atomic<uint64_t> count{std::random_device{}()};
-      const uint64_t seed = (count.fetch_add(1) << 32) ^
-                            static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-      llm::ChatReply reply(format, reasoning, std::move(known), is_control, seed);
-      constexpr size_t kEnd = 32;  // enough for any marker, even if each token is a single byte
-      const size_t skip = p.prompt_tokens.length > kEnd ? p.prompt_tokens.length - kEnd : 0;
-      std::string end;
-      for (size_t i = skip; i < p.prompt_tokens.length; ++i) end += tokenizer.TokenToPiece(p.prompt_tokens.data[i], true);
-      reply.SetPrompt(end);
-      auto parser = xpcom::MakeCom<ChatReplyParserImpl>(data_, std::move(reply));
+      std::vector<llm::ReplyTool> tools;
+      std::string error;
+      auto reply = MakeReply(*params, tools, error);
+      if (!reply) return xpcom::Result::ErrInvalidArg;
+      auto parser = xpcom::MakeCom<ChatReplyParserImpl>(data_, std::move(reply->parser));
       return parser->QueryInterface(xpcom::InterfaceId<IChatReplyParser>(), reinterpret_cast<void**>(out_parser));
     } catch (const std::bad_alloc&) {
       return xpcom::Result::ErrOutOfMemory;
@@ -1288,6 +1255,84 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
   }
 
  private:
+  // The ID, or -1 if the model has no control token with this name.
+  int32_t ControlToken(const std::string& text) const {
+    const int32_t id = data_->tokenizer.FindToken(text);
+    return id >= 0 && data_->tokenizer.IsControlToken(id) ? id : -1;
+  }
+
+  struct Reply {
+    llm::ReplyFormat format;
+    llm::ReasoningFormat reasoning;
+    llm::ChatReply parser;
+  };
+
+  // Gives nothing and sets out_error if the parameters are wrong.
+  std::optional<Reply> MakeReply(const ChatReplyParams& params,
+                                 std::vector<llm::ReplyTool>& out_tools,
+                                 std::string& out_error) const {
+    ChatReplyParams p{};
+    if (params.struct_size < sizeof(uint32_t)) {
+      out_error = "struct_size is not set";
+      return std::nullopt;
+    }
+    std::memcpy(&p, &params, std::min<size_t>(params.struct_size, sizeof(p)));
+    if (p.tool_format > ChatReplyFormat::Harmony || p.reasoning_format > ChatReasoningFormat::Harmony) {
+      out_error = "this format does not exist";
+      return std::nullopt;
+    }
+    const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+    bool tokens_are_right = p.prompt_tokens.data != nullptr || p.prompt_tokens.length == 0;
+    for (size_t i = 0; tokens_are_right && i < p.prompt_tokens.length; ++i) {
+      const int32_t id = p.prompt_tokens.data[i];
+      tokens_are_right = id >= 0 && static_cast<size_t>(id) < tokenizer.VocabSize();
+    }
+    if (!tokens_are_right) {
+      out_error = "prompt_tokens has no data or a token that is not in the vocabulary";
+      return std::nullopt;
+    }
+    if (!p.tools_json.Empty()) {
+      llm::Json tools;
+      if (!llm::ParseJson(p.tools_json.ToStd(), tools, out_error) || !tools.IsArray()) {
+        out_error = "tools_json is not a list in JSON" + (out_error.empty() ? "" : ": " + out_error);
+        return std::nullopt;
+      }
+      for (const llm::Json& tool : tools.array) {
+        const llm::Json* function = tool.Find("function");
+        const llm::Json& source = function != nullptr ? *function : tool;
+        const llm::Json* name = source.Find("name");
+        const llm::Json* parameters = source.Find("parameters");
+        if (name != nullptr && name->IsString()) {
+          out_tools.push_back({name->string, parameters != nullptr ? *parameters : llm::Json{}});
+        }
+      }
+    }
+    const bool with_tools = !out_tools.empty() && !data_->jinja_with_tools.source.empty();
+    const std::string_view own = with_tools ? data_->jinja_with_tools.source : data_->jinja.source;
+    const std::string_view source = p.template_source.Empty() ? own : p.template_source.ToStd();
+    auto [format, reasoning] = llm::DetectReplyFormat(source);
+    if (p.tool_format != ChatReplyFormat::Auto) {
+      format = static_cast<llm::ReplyFormat>(static_cast<uint32_t>(p.tool_format) - 1u);
+    } else if (out_tools.empty()) {
+      format = llm::ReplyFormat::None;
+    }
+    if (p.reasoning_format != ChatReasoningFormat::Auto) {
+      reasoning = static_cast<llm::ReasoningFormat>(static_cast<uint32_t>(p.reasoning_format) - 1u);
+    }
+    // Makes the IDs of tool calls differ between replies.
+    static std::atomic<uint64_t> count{std::random_device{}()};
+    const uint64_t seed = (count.fetch_add(1) << 32) ^
+                          static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    llm::ChatReply parser(format, reasoning, out_tools,
+                          [this](const std::string& text) { return ControlToken(text) >= 0; }, seed);
+    constexpr size_t kEnd = 32;  // enough for any marker, even if each token is a single byte
+    const size_t skip = p.prompt_tokens.length > kEnd ? p.prompt_tokens.length - kEnd : 0;
+    std::string end;
+    for (size_t i = skip; i < p.prompt_tokens.length; ++i) end += tokenizer.TokenToPiece(p.prompt_tokens.data[i], true);
+    parser.SetPrompt(end);
+    return Reply{format, reasoning, std::move(parser)};
+  }
+
   xpcom::Result RenderChat(const ChatFormatParams& p,
                            std::vector<int32_t>& tokens,
                            std::string& text,

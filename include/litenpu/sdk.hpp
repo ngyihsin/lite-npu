@@ -370,6 +370,21 @@ inline xpcom::ComPtr<ISampler> CreateJsonGrammar(IModel* model,
   return CreateGrammar(model, params, out_result, out_error);
 }
 
+// Makes all tool calls in a reply valid. reply_params is the same as for CreateReplyParser, with the tools and the
+// prompt. With Required, the reply is a tool call.
+inline xpcom::ComPtr<ISampler> CreateToolGrammar(IModel* model,
+                                                 const ChatReplyParams& reply_params,
+                                                 ToolChoice tool_choice = ToolChoice::Auto,
+                                                 xpcom::Result* out_result = nullptr,
+                                                 std::string* out_error = nullptr,
+                                                 bool ignore_unsupported = false) {
+  SamplerParams params{};
+  params.tool_calls = &reply_params;
+  params.tool_choice = tool_choice;
+  params.ignore_unsupported_schema_keywords = ignore_unsupported ? 1u : 0u;
+  return CreateGrammar(model, params, out_result, out_error);
+}
+
 // Creates a chain with these samplers, through ISamplerFactoryExt. The last one should select a token.
 inline xpcom::ComPtr<ISamplerChain> CreateSamplerChain(IModel* model,
                                                        const std::vector<SamplerParams>& samplers,
