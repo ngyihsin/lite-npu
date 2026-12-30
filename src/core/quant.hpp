@@ -90,6 +90,12 @@ struct BlockIQ4_NL {
   uint8_t qs[kQuantBlockSize / 2];
 };
 
+// GGML MXFP4 block (32 weights, 17 bytes): 4-bit floating-point weights, as indexes into kMxfp4Levels.
+struct BlockMXFP4 {
+  uint8_t e;  // exponent of the scale, see Mxfp4Scale
+  uint8_t qs[kQuantBlockSize / 2];
+};
+
 // GGML IQ4_XS super-block (256 weights, 136 bytes): eight groups of 32 indexes into kIq4Levels.
 struct BlockIQ4_XS {
   uint16_t d;         // FP16 super-block scale
@@ -112,6 +118,7 @@ static_assert(sizeof(BlockQ5_K) == 176, "BlockQ5_K must be 176 bytes");
 static_assert(sizeof(BlockQ6_K) == 210, "BlockQ6_K must be 210 bytes");
 static_assert(sizeof(BlockQ2_K) == 84, "BlockQ2_K must be 84 bytes");
 static_assert(sizeof(BlockQ3_K) == 110, "BlockQ3_K must be 110 bytes");
+static_assert(sizeof(BlockMXFP4) == 17, "BlockMXFP4 must be 17 bytes");
 static_assert(sizeof(BlockIQ4_NL) == 18, "BlockIQ4_NL must be 18 bytes");
 static_assert(sizeof(BlockIQ4_XS) == 136, "BlockIQ4_XS must be 136 bytes");
 
@@ -137,7 +144,7 @@ void QuantizeF32ToQ6_K(const float* src, BlockQ6_K* dst, size_t n_elems) noexcep
 void DequantizeRowToF32(DataType dt, const void* src, float* dst, size_t n_elems) noexcept;
 
 // Encodes a single row from F32. Returns false, and writes nothing, for types that can only be read: I32, Q2_K,
-// Q3_K and the IQ formats.
+// Q3_K, MXFP4 and the IQ and TQ formats.
 bool QuantizeRowFromF32(DataType dt, const float* src, void* dst, size_t n_elems) noexcept;
 
 // Exact scalar reference implementation of VecDotToF32 (also used for tail blocks & parity tests).
@@ -222,6 +229,17 @@ static inline int Q3KScale(const BlockQ3_K& b, size_t i) noexcept {
   const int lo = (b.scales[i % 8u] >> (i < 8u ? 0u : 4u)) & 0x0F;
   const int hi = (b.scales[8u + i % 4u] >> (2u * (i / 4u))) & 3;
   return (lo | (hi << 4)) - 32;
+}
+
+// The weight levels of MXFP4, doubled to make them whole.
+constexpr int8_t kMxfp4Levels[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// The scale for kMxfp4Levels: 2^(e - 128).
+static inline float Mxfp4Scale(const BlockMXFP4& b) noexcept {
+  const uint32_t bits = b.e < 2u ? 0x00200000u << b.e : (b.e - 1u) << 23;
+  float scale = 0.0f;
+  std::memcpy(&scale, &bits, sizeof(scale));
+  return scale;
 }
 
 // The 6-bit signed scale of 32 weights (group g of 8) in an IQ4_XS block.

@@ -108,6 +108,9 @@ enum class DataType : uint32_t {
   IQ2_S = HTP_TYPE_IQ2_S,
   IQ3_XXS = HTP_TYPE_IQ3_XXS,
   IQ3_S = HTP_TYPE_IQ3_S,
+  TQ1_0 = HTP_TYPE_TQ1_0,
+  TQ2_0 = HTP_TYPE_TQ2_0,
+  MXFP4 = HTP_TYPE_MXFP4,
 };
 
 constexpr size_t DataTypeBlockSize(DataType dt) noexcept {
@@ -118,6 +121,7 @@ constexpr size_t DataTypeBlockSize(DataType dt) noexcept {
     case DataType::Q5_0:
     case DataType::Q5_1:
     case DataType::IQ4_NL:
+    case DataType::MXFP4:
       return 32u;
     case DataType::Q4_K:
     case DataType::Q5_K:
@@ -132,6 +136,8 @@ constexpr size_t DataTypeBlockSize(DataType dt) noexcept {
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       return 256u;
     default:
       return 1u;
@@ -184,6 +190,12 @@ constexpr size_t DataTypeBlockBytes(DataType dt) noexcept {
       return 98u;
     case DataType::IQ3_S:
       return 110u;
+    case DataType::TQ1_0:
+      return 54u;
+    case DataType::TQ2_0:
+      return 66u;
+    case DataType::MXFP4:
+      return 17u;
   }
   return 0u;
 }
@@ -236,6 +248,12 @@ constexpr const char* DataTypeName(DataType dt) noexcept {
       return "IQ3_XXS";
     case DataType::IQ3_S:
       return "IQ3_S";
+    case DataType::TQ1_0:
+      return "TQ1_0";
+    case DataType::TQ2_0:
+      return "TQ2_0";
+    case DataType::MXFP4:
+      return "MXFP4";
   }
   return "UNKNOWN";
 }

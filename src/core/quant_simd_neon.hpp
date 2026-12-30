@@ -100,18 +100,21 @@ inline float VecDotBlocks256Neon(DataType dt, const void* row, const float* x, s
   return vaddvq_f32(acc) + (done < k ? VecDotToF32Scalar(dt, blocks + full, x + done, k - done) : 0.0f);
 }
 
-inline float VecDotIq4NlNeon(const BlockIQ4_NL* blocks, const float* x, size_t k) noexcept {
+// IQ4_NL and MXFP4.
+template <typename Block>
+inline float VecDotLookup32Neon(DataType dt, const void* row, const float* x, size_t k) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
   const size_t full = k / kQuantBlockSize;
   float32x4_t acc = vdupq_n_f32(0.0f);
   for (size_t b = 0; b < full; ++b) {
-    const int8x16x2_t w = NeonIq4Lookup(blocks[b].qs);
+    const int8x16x2_t w = NeonLookup32(blocks[b]);
     const float* xb = x + b * kQuantBlockSize;
     acc = vfmaq_n_f32(acc, vaddq_f32(DotS8x16Neon(w.val[0], xb), DotS8x16Neon(w.val[1], xb + 16)),
-                      Fp16ToFp32(blocks[b].d));
+                      NeonScale32(blocks[b]));
   }
   const size_t done = full * kQuantBlockSize;
   return vaddvq_f32(acc) +
-         (done < k ? VecDotToF32Scalar(DataType::IQ4_NL, blocks + full, x + done, k - done) : 0.0f);
+         (done < k ? VecDotToF32Scalar(dt, blocks + full, x + done, k - done) : 0.0f);
 }
 
 inline float VecDotToF32Neon(DataType weight_type,
@@ -456,12 +459,16 @@ inline float VecDotToF32Neon(DataType weight_type,
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
         using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
         return VecDotBlocks256Neon<Block>(weight_type, weight_row, act_row, k_elems);
       });
     case DataType::IQ4_NL:
-      return VecDotIq4NlNeon(static_cast<const BlockIQ4_NL*>(weight_row), act_row, k_elems);
+      return VecDotLookup32Neon<BlockIQ4_NL>(weight_type, weight_row, act_row, k_elems);
+    case DataType::MXFP4:
+      return VecDotLookup32Neon<BlockMXFP4>(weight_type, weight_row, act_row, k_elems);
     case DataType::I32:
       return VecDotToF32Scalar(weight_type, weight_row, act_row, k_elems);
   }

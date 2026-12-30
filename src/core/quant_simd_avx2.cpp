@@ -403,19 +403,22 @@ float VecDotBlocks256Avx2(DataType dt, const void* row, const float* x, size_t k
   return Hsum256(acc) + (done < k ? VecDotToF32Scalar(dt, blocks + full_blocks, x + done, k - done) : 0.0f);
 }
 
-float VecDotIq4NlAvx2(const BlockIQ4_NL* blocks, const float* x, size_t k) noexcept {
+// IQ4_NL and MXFP4.
+template <typename Block>
+float VecDotLookup32Avx2(DataType dt, const void* row, const float* x, size_t k) noexcept {
+  const auto* blocks = static_cast<const Block*>(row);
   const size_t full_blocks = k / kQuantBlockSize;
   __m256 acc = _mm256_setzero_ps();
   for (size_t b = 0; b < full_blocks; ++b) {
-    const __m256i w = Iq4Lookup(blocks[b].qs);
+    const __m256i w = Lookup32(blocks[b]);
     const float* xb = x + b * kQuantBlockSize;
     const __m256 sum = _mm256_add_ps(DotS8x16(_mm256_castsi256_si128(w), xb),
                                      DotS8x16(_mm256_extracti128_si256(w, 1), xb + 16));
-    acc = _mm256_fmadd_ps(_mm256_set1_ps(Fp16ToFp32Fast(blocks[b].d)), sum, acc);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(Scale32(blocks[b])), sum, acc);
   }
   const size_t done = full_blocks * kQuantBlockSize;
   return Hsum256(acc) +
-         (done < k ? VecDotToF32Scalar(DataType::IQ4_NL, blocks + full_blocks, x + done, k - done) : 0.0f);
+         (done < k ? VecDotToF32Scalar(dt, blocks + full_blocks, x + done, k - done) : 0.0f);
 }
 
 float VecDotQ6_KAvx2(const BlockQ6_K* blocks, const float* x, size_t k) noexcept {
@@ -511,12 +514,16 @@ float VecDotToF32Avx2(DataType weight_type,
     case DataType::IQ2_S:
     case DataType::IQ3_XXS:
     case DataType::IQ3_S:
+    case DataType::TQ1_0:
+    case DataType::TQ2_0:
       return VisitIqBlock(weight_type, 0.0f, [&](auto* block) {
         using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
         return VecDotBlocks256Avx2<Block>(weight_type, weight_row, act_row, k_elems);
       });
     case DataType::IQ4_NL:
-      return VecDotIq4NlAvx2(static_cast<const BlockIQ4_NL*>(weight_row), act_row, k_elems);
+      return VecDotLookup32Avx2<BlockIQ4_NL>(weight_type, weight_row, act_row, k_elems);
+    case DataType::MXFP4:
+      return VecDotLookup32Avx2<BlockMXFP4>(weight_type, weight_row, act_row, k_elems);
     case DataType::I32:
       return 0.0f;
   }

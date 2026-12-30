@@ -1,7 +1,7 @@
 #pragma once
 
 // The GGML formats IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. Weights are stored as indexes into fixed
-// tables of groups of 8 or 4 weights. Every format becomes whole numbers with one scale for each 16 weights.
+// tables of groups of 8 or 4 weights. Also TQ1_0 and TQ2_0, whose weights are -1, 0 or 1. Every format becomes whole numbers with one scale for each 16 weights.
 
 #include <cstring>
 #include <type_traits>
@@ -55,6 +55,17 @@ struct BlockIQ3_S {
   uint8_t signs[32];
   uint8_t scales[4];
 };
+
+struct BlockTQ1_0 {
+  uint8_t qs[48];  // 5 weights per byte, as digits in base 3
+  uint8_t qh[4];   // the last 16 weights, 4 per byte
+  uint16_t d;
+};
+
+struct BlockTQ2_0 {
+  uint8_t qs[64];
+  uint16_t d;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockIQ1_S) == 50, "BlockIQ1_S must be 50 bytes");
@@ -64,6 +75,9 @@ static_assert(sizeof(BlockIQ2_XS) == 74, "BlockIQ2_XS must be 74 bytes");
 static_assert(sizeof(BlockIQ2_S) == 82, "BlockIQ2_S must be 82 bytes");
 static_assert(sizeof(BlockIQ3_XXS) == 98, "BlockIQ3_XXS must be 98 bytes");
 static_assert(sizeof(BlockIQ3_S) == 110, "BlockIQ3_S must be 110 bytes");
+
+static_assert(sizeof(BlockTQ1_0) == 54, "BlockTQ1_0 must be 54 bytes");
+static_assert(sizeof(BlockTQ2_0) == 66, "BlockTQ2_0 must be 66 bytes");
 
 // One byte per weight. The IQ1 values are multiplied by 8, because the format adds or subtracts 1/8.
 struct IqTables {
@@ -193,7 +207,43 @@ inline void UnpackIqGroup(const BlockIQ3_S& b, float d, size_t g, uint64_t w[4],
   scale[0] = scale[1] = d * static_cast<float>(1u + 2u * ((b.scales[g / 2u] >> (4u * (g % 2u))) & 15u));
 }
 
-// Calls fn with a null pointer to the block type of an IQ format, or returns otherwise for another type.
+// Weights from digit n (0 = first) of count bytes. A byte holds the digits as a fraction of 256, so multiplying by 3^n
+// brings digit n to the top.
+template <size_t count>
+inline void UnpackBase3(const uint8_t* qs, uint32_t n, int8_t* w) noexcept {
+  constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
+  for (size_t i = 0; i < count; ++i) {
+    const auto q = static_cast<uint8_t>(qs[i] * kPow3[n]);
+    w[i] = static_cast<int8_t>(((q * 3) >> 8) - 1);
+  }
+}
+
+inline void UnpackIqGroup(const BlockTQ1_0& b, float d, size_t g, uint64_t w[4], float scale[2]) noexcept {
+  const auto n = static_cast<uint32_t>(g);
+  int8_t v[32];
+  if (g < 5u) {
+    UnpackBase3<32>(b.qs, n, v);
+  } else if (g < 7u) {
+    UnpackBase3<16>(b.qs + 32, 2u * (n - 5u), v);
+    UnpackBase3<16>(b.qs + 32, 2u * (n - 5u) + 1u, v + 16);
+  } else {
+    UnpackBase3<16>(b.qs + 32, 4, v);
+    for (uint32_t i = 0; i < 4u; ++i) UnpackBase3<4>(b.qh, i, v + 16u + 4u * i);
+  }
+  std::memcpy(w, v, sizeof(v));
+  scale[0] = scale[1] = d;
+}
+
+inline void UnpackIqGroup(const BlockTQ2_0& b, float d, size_t g, uint64_t w[4], float scale[2]) noexcept {
+  int8_t v[32];
+  for (size_t i = 0; i < 32u; ++i) {
+    v[i] = static_cast<int8_t>(((b.qs[(g / 4u) * 32u + i] >> (2u * (g % 4u))) & 3) - 1);
+  }
+  std::memcpy(w, v, sizeof(v));
+  scale[0] = scale[1] = d;
+}
+
+// Calls fn with a null pointer to the block type of a format in this file, or returns otherwise.
 template <typename Result, typename Fn>
 inline Result VisitIqBlock(DataType dt, Result otherwise, Fn&& fn) noexcept {
   switch (dt) {
@@ -211,6 +261,10 @@ inline Result VisitIqBlock(DataType dt, Result otherwise, Fn&& fn) noexcept {
       return fn(static_cast<const BlockIQ3_XXS*>(nullptr));
     case DataType::IQ3_S:
       return fn(static_cast<const BlockIQ3_S*>(nullptr));
+    case DataType::TQ1_0:
+      return fn(static_cast<const BlockTQ1_0*>(nullptr));
+    case DataType::TQ2_0:
+      return fn(static_cast<const BlockTQ2_0*>(nullptr));
     default:
       return otherwise;
   }
