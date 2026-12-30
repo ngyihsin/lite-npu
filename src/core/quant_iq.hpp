@@ -91,6 +91,9 @@ struct IqTables {
 };
 const IqTables& GetIqTables() noexcept;
 
+// No weight in these formats is larger than this.
+constexpr int kIqMaxWeight = 62;
+
 // Internal linkage, because this header is also used in files built for newer CPUs.
 namespace {
 

@@ -674,13 +674,69 @@ void SetIq1MScale(uint8_t* block, uint16_t scale) {
   }
 }
 
+// Gives a block of random bytes a sane scale, and an offset of -2 * scale if the format stores one.
+void SetBlockScale(DataType dt, uint8_t* p, size_t block_bytes, float scale) {
+  const uint16_t d = core::Fp32ToFp16(scale);
+  const uint16_t m = core::Fp32ToFp16(-2.0f * scale);
+  if (dt == DataType::IQ1_M) {
+    SetIq1MScale(p, d);
+    return;
+  }
+  if (dt == DataType::MXFP4) {
+    p[0] = static_cast<uint8_t>(118u + p[0] % 8u);  // around 1/100
+    return;
+  }
+  const bool scale_last = dt == DataType::Q6_K || dt == DataType::Q3_K || dt == DataType::TQ1_0 || dt == DataType::TQ2_0;
+  const size_t at = scale_last ? block_bytes - 2 : dt == DataType::Q2_K ? block_bytes - 4 : 0;
+  std::memcpy(p + at, &d, 2);
+  if (dt == DataType::Q2_K) std::memcpy(p + at + 2, &m, 2);
+  if (dt == DataType::Q4_1 || dt == DataType::Q5_1 || dt == DataType::Q4_K || dt == DataType::Q5_K) {
+    std::memcpy(p + 2, &m, 2);
+  }
+}
+
+// Checks that panels give the same bits as single rows, and calls check(token, fast result, reference) for 8 tokens made from x: token t is x shifted by t and, if t is odd, negated.
+template <typename Check>
+void ForEachPanelToken(DataType dt, const std::vector<uint8_t>& w, const std::vector<float>& x, size_t n_tokens, Check check) {
+  const size_t k = x.size();
+  constexpr size_t kTokens = core::kInt8PanelRows;
+  std::vector<std::vector<int8_t>> qs(kTokens, std::vector<int8_t>(k));
+  std::vector<std::vector<float>> scales(kTokens, std::vector<float>(k / 32)), sums = scales;
+  std::vector<core::Int8Row> rows;
+  for (size_t t = 0; t < n_tokens; ++t) {
+    std::vector<float> row(k);
+    for (size_t i = 0; i < k; ++i) row[i] = x[(i + t) % k] * (t % 2u ? -1.0f : 1.0f);
+    core::QuantizeInt8Row(row.data(), k, qs[t].data(), scales[t].data(), sums[t].data());
+    rows.push_back({qs[t].data(), scales[t].data(), sums[t].data()});
+  }
+  std::vector<int8_t> panel_qs(k * kTokens, 99);
+  std::vector<float> panel_scales(k / 32 * kTokens, 99.0f), panel_sums(k / 32 * kTokens, 99.0f);
+  std::vector<float> panel_half_sums(k / 16 * kTokens, 99.0f);
+  core::PackInt8Panel(rows.data(), n_tokens, k, panel_qs.data(), panel_scales.data(), panel_sums.data(),
+                      panel_half_sums.data());
+  const core::Int8Panel panel{panel_qs.data(), panel_scales.data(), panel_sums.data(), panel_half_sums.data()};
+  const auto run = [&](auto panel_kernel, auto row_kernel) {
+    float result[core::kInt8PanelRows];
+    panel_kernel(dt, w.data(), panel, k, result);
+    for (size_t t = 0; t < kTokens; ++t) {
+      EXPECT_EQ(result[t], t < n_tokens ? row_kernel(dt, w.data(), rows[t], k) : 0.0f);
+      check(t, result[t], t < n_tokens ? core::VecDotInt8Scalar(dt, w.data(), rows[t], k) : 0.0f);
+    }
+  };
+  run(core::VecDotInt8PanelScalar, core::VecDotInt8Scalar);
+  run(core::VecDotInt8Panel, core::VecDotInt8);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  run(core::VecDotInt8PanelNeon, core::VecDotInt8Neon);
+#endif
+}
+
 TEST_CASE(Int8ActivationKernelsMatchReference) {
   std::mt19937 rng(7);
   std::uniform_int_distribution<int> byte(0, 255);
   std::normal_distribution<float> normal;
   for (DataType dt : kInt8WeightTypes) {
     const size_t block = DataTypeBlockSize(dt);
-    for (size_t blocks : {1u, 2u, 3u, 7u}) {
+    for (size_t blocks : {1u, 2u, 3u, 7u, 8u, 11u}) {
       const size_t k = block * blocks;
       const size_t row_bytes = static_cast<size_t>(ComputeRowBytes(dt, k));
       // Random bytes reach every weight, scale and min code, including -128. Only the FP16 fields need
@@ -689,24 +745,7 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
       for (auto& b : w) b = static_cast<uint8_t>(byte(rng));
       const size_t block_bytes = row_bytes / blocks;
       for (size_t b = 0; b < blocks; ++b) {
-        const uint16_t d = core::Fp32ToFp16(0.01f * static_cast<float>(b + 1));
-        const uint16_t m = core::Fp32ToFp16(-0.02f * static_cast<float>(b + 1));
-        uint8_t* p = w.data() + b * block_bytes;
-        const bool scale_last = dt == DataType::Q6_K || dt == DataType::Q3_K || dt == DataType::TQ1_0 || dt == DataType::TQ2_0;
-        const size_t at = scale_last ? block_bytes - 2 : dt == DataType::Q2_K ? block_bytes - 4 : 0;
-        if (dt == DataType::IQ1_M) {
-          SetIq1MScale(p, d);
-          continue;
-        }
-        if (dt == DataType::MXFP4) {
-          p[0] = static_cast<uint8_t>(118u + p[0] % 8u);  // around 1/100
-          continue;
-        }
-        std::memcpy(p + at, &d, 2);
-        if (dt == DataType::Q2_K) std::memcpy(p + at + 2, &m, 2);
-        if (dt == DataType::Q4_1 || dt == DataType::Q5_1 || dt == DataType::Q4_K || dt == DataType::Q5_K) {
-          std::memcpy(p + 2, &m, 2);
-        }
+        SetBlockScale(dt, w.data() + b * block_bytes, block_bytes, 0.01f * static_cast<float>(b + 1));
       }
       std::vector<float> x(k);
       for (size_t i = 0; i < k; ++i) x[i] = normal(rng) * std::pow(10.0f, static_cast<float>(i / 32 % 5) - 2.0f);
@@ -751,6 +790,41 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
 #if defined(__aarch64__) || defined(_M_ARM64)
       EXPECT_NEAR(core::VecDotInt8Neon(dt, w.data(), act, k), ref, tol);
 #endif
+
+      double largest = 0.0;
+      for (float v : x) largest = std::max(largest, std::fabs(static_cast<double>(v)));
+      double size = 1e-3;
+      for (float v : wf) size += std::fabs(static_cast<double>(v)) * largest;
+      for (size_t tokens : {8u, 5u}) {
+        ForEachPanelToken(dt, w, x, tokens, [&](size_t, float got, float expected) {
+          EXPECT_NEAR(got, expected, size * 2e-6);
+        });
+      }
+    }
+  }
+}
+
+TEST_CASE(Int8PanelKernelsCannotOverflow) {
+  // Every weight and every activation at its largest, which is where sums of 16-bit products are closest to overflow.
+  for (DataType dt : kInt8WeightTypes) {
+    const size_t k = DataTypeBlockSize(dt);
+    std::vector<uint8_t> w(static_cast<size_t>(ComputeRowBytes(dt, k)));
+    const auto fill = [&](int byte) {
+      std::fill(w.begin(), w.end(), static_cast<uint8_t>(byte));
+      SetBlockScale(dt, w.data(), w.size(), 0.01f);
+    };
+    double size = 0.0;
+    std::vector<float> values(k);
+    for (int byte = 0; byte < 256; ++byte) {
+      fill(byte);
+      core::DequantizeRowToF32(dt, w.data(), values.data(), k);
+      for (float v : values) size = std::max(size, std::fabs(static_cast<double>(v)) * 2.0 * static_cast<double>(k));
+    }
+    for (int byte = 0; byte < 256; ++byte) {
+      fill(byte);
+      ForEachPanelToken(dt, w, std::vector<float>(k, 2.0f), 8, [&](size_t, float got, float expected) {
+        EXPECT_NEAR(got, expected, size * 2e-6);
+      });
     }
   }
 }
@@ -934,13 +1008,27 @@ TEST_CASE(Int8ActivationRoundingHandlesExtremeValues) {
       EXPECT_TRUE(std::isnan(scales[b]));
       EXPECT_TRUE(std::isnan(sums[b]));
     }
-    // A bad activation must not vanish from the result, whatever the weights are.
+    // A bad activation must not vanish from the result, whatever the weights are. In a panel it stays in its token.
     for (DataType dt : {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1}) {
       std::vector<float> wf(32, 0.5f);
       std::vector<uint8_t> w(static_cast<size_t>(ComputeRowBytes(dt, 32)));
       ASSERT_TRUE(core::QuantizeRowFromF32(dt, wf.data(), w.data(), 32));
       EXPECT_TRUE(std::isnan(core::VecDotInt8(dt, w.data(), {&qs[96], &scales[3], &sums[3]}, 32)));
       EXPECT_TRUE(std::isnan(core::VecDotInt8Scalar(dt, w.data(), {&qs[96], &scales[3], &sums[3]}, 32)));
+
+      const core::Int8Row rows[3] = {{qs.data(), scales.data(), sums.data()},
+                                     {&qs[96], &scales[3], &sums[3]},
+                                     {&qs[32], &scales[1], &sums[1]}};
+      std::vector<int8_t> panel_qs(32 * 8);
+      std::vector<float> panel_scales(8), panel_sums(8), panel_half_sums(16);
+      core::PackInt8Panel(rows, 3, 32, panel_qs.data(), panel_scales.data(), panel_sums.data(),
+                          panel_half_sums.data());
+      const core::Int8Panel panel{panel_qs.data(), panel_scales.data(), panel_sums.data(), panel_half_sums.data()};
+      float out[8];
+      for (auto kernel : {core::VecDotInt8PanelScalar, core::VecDotInt8Panel}) {
+        kernel(dt, w.data(), panel, 32, out);
+        for (size_t t = 0; t < 8u; ++t) EXPECT_EQ(std::isnan(out[t]), t == 1u);
+      }
     }
   }
 }
@@ -957,11 +1045,12 @@ TEST_CASE(Int8ActivationsApplyOnlyToWholeQuantizedBlocks) {
 }
 
 TEST_CASE(MulMatInt8ActivationBuffers) {
-  // Up to 8192 activations use stack buffers, more use the heap. Cover both sides and both split modes.
+  // One token at a time, panels, and both: up to 3 tokens after the last full panel of 8 are handled one at a time.
+  // Few tokens use stack buffers, others the heap. N covers both split modes.
   core::ThreadPool pool(4);
   constexpr uint32_t K = 256;
   for (uint32_t N : {3u, 40u}) {
-    for (uint32_t M : {1u, 32u, 33u}) {
+    for (uint32_t M : {1u, 3u, 4u, 8u, 11u, 13u, 32u, 33u, 200u}) {
       std::vector<float> wf(static_cast<size_t>(K) * N), x(static_cast<size_t>(K) * M);
       for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::sin(static_cast<float>(i) * 0.37f);
       for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.8f;
@@ -993,6 +1082,14 @@ TEST_CASE(MulMatInt8ActivationBuffers) {
           const float expected = ExpectedMulMatDot(DataType::Q4_K, &w[n * rb], &x[static_cast<size_t>(m) * K], K);
           EXPECT_NEAR(y[static_cast<size_t>(m) * N + n], expected, 1e-4);
         }
+        // The other tokens must not change the result, not even in the last bit.
+        std::vector<float> alone(N);
+        core::KernelTensorView one_x{}, one_y{};
+        fill(one_x, DataType::F32, &x[static_cast<size_t>(m) * K], K, 1);
+        fill(one_y, DataType::F32, alone.data(), N, 1);
+        const core::KernelTensorView one[] = {tw, one_x};
+        EXPECT_EQ(core::ExecuteHtpOp(op, one, 2, &one_y, 1, nullptr), HTP_STATUS_OK);
+        EXPECT_TRUE(std::equal(alone.begin(), alone.end(), y.begin() + static_cast<std::ptrdiff_t>(size_t{m} * N)));
       }
     }
   }

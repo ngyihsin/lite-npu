@@ -200,7 +200,34 @@ void QuantizeInt8Row(const float* src, size_t k_elems, int8_t* qs, float* scales
 // dot(weight_row, act) for the weight types and lengths accepted by UseInt8Activations.
 float VecDotInt8(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
 
-// Implementations behind QuantizeInt8Row and VecDotInt8, exposed for tests.
+// The rounded activations of kInt8PanelRows tokens, stored so that one weight can be multiplied with all of them at
+// once: 4 values of token 0, the same 4 of token 1 and so on, then the next 4 values of token 0.
+constexpr size_t kInt8PanelRows = 8;
+struct Int8Panel {
+  const int8_t* qs;        // k * kInt8PanelRows values
+  const float* scales;     // for each 32 values: one scale per token
+  const float* sums;       // for each 32 values: scale * (sum of the 32 qs) per token
+  const float* half_sums;  // for each 16 values: the same for 16
+};
+
+// Fills the four arrays of a panel. Tokens after n_rows become zeros.
+void PackInt8Panel(const Int8Row* rows, size_t n_rows, size_t k_elems, int8_t* qs, float* scales, float* sums,
+                   float* half_sums) noexcept;
+
+// VecDotInt8 for every token of a panel, several times faster because the weights are only unpacked once. The results
+// are bit-identical: rounding activations magnifies even the smallest difference from layer to layer.
+void VecDotInt8Panel(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                     float out[kInt8PanelRows]) noexcept;
+
+// Implementations behind the functions above, exposed for tests.
+void VecDotInt8PanelScalar(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                           float out[kInt8PanelRows]) noexcept;
+void VecDotInt8PanelAvx2(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                         float out[kInt8PanelRows]) noexcept;
+void VecDotInt8PanelNeon(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                         float out[kInt8PanelRows]) noexcept;
+void VecDotInt8PanelNeonDotProd(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                                float out[kInt8PanelRows]) noexcept;
 void QuantizeInt8RowScalar(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept;
 float VecDotInt8Scalar(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
 void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept;

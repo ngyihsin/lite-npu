@@ -386,13 +386,14 @@ float VecDotBlocks256Avx2(DataType dt, const void* row, const float* x, size_t k
   const auto* blocks = static_cast<const Block*>(row);
   const size_t full_blocks = k / kQuantKBlockSize;
   __m256 acc = _mm256_setzero_ps();
+  constexpr size_t kHalvesPerScale = std::is_same_v<Block, BlockIQ4_XS> ? 2u : 1u;
   AvxWeights256 u;
   for (size_t b = 0; b < full_blocks; ++b) {
     Unpack256(blocks[b], u);
     for (size_t i = 0; i < 16u; ++i) {
       const float* xi = x + b * kQuantKBlockSize + i * 16u;
       const __m128i w = (i % 2u == 0) ? _mm256_castsi256_si128(u.w[i / 2u]) : _mm256_extracti128_si256(u.w[i / 2u], 1);
-      acc = _mm256_fmadd_ps(_mm256_set1_ps(u.scale[i]), DotS8x16(w, xi), acc);
+      acc = _mm256_fmadd_ps(_mm256_set1_ps(u.scale[i / kHalvesPerScale]), DotS8x16(w, xi), acc);
       if constexpr (std::is_same_v<Block, BlockQ2_K>) {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(u.min[i]), _mm256_add_ps(_mm256_loadu_ps(xi), _mm256_loadu_ps(xi + 8)),
                               acc);
@@ -410,11 +411,14 @@ float VecDotLookup32Avx2(DataType dt, const void* row, const float* x, size_t k)
   const size_t full_blocks = k / kQuantBlockSize;
   __m256 acc = _mm256_setzero_ps();
   for (size_t b = 0; b < full_blocks; ++b) {
-    const __m256i w = Lookup32(blocks[b]);
+    __m256i w;
+    float scale = 0.0f;
+    float min = 0.0f;  // not used by these formats
+    Unpack32(blocks[b], w, scale, min);
     const float* xb = x + b * kQuantBlockSize;
     const __m256 sum = _mm256_add_ps(DotS8x16(_mm256_castsi256_si128(w), xb),
                                      DotS8x16(_mm256_extracti128_si256(w, 1), xb + 16));
-    acc = _mm256_fmadd_ps(_mm256_set1_ps(Scale32(blocks[b])), sum, acc);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(scale), sum, acc);
   }
   const size_t done = full_blocks * kQuantBlockSize;
   return Hsum256(acc) +
@@ -581,6 +585,11 @@ float VecDotInt8Avx2(DataType weight_type, const void* weight_row, const Int8Row
   return VecDotInt8Avx2Impl(weight_type, weight_row, act, k_elems);
 }
 
+void VecDotInt8PanelAvx2(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                         float out[kInt8PanelRows]) noexcept {
+  VecDotInt8PanelAvx2Impl(weight_type, weight_row, act, k_elems, out);
+}
+
 }  // namespace litenpu::core
 
 #else
@@ -605,6 +614,11 @@ void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* sc
 
 float VecDotInt8Avx2(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept {
   return VecDotInt8Scalar(weight_type, weight_row, act, k_elems);
+}
+
+void VecDotInt8PanelAvx2(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
+                         float out[kInt8PanelRows]) noexcept {
+  VecDotInt8PanelScalar(weight_type, weight_row, act, k_elems, out);
 }
 
 }  // namespace litenpu::core
