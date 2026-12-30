@@ -534,7 +534,7 @@ void ChatReply::SetPrompt(std::string_view end) {
   if (harmony_) {
     if (end.size() < message_->text.size() || end.substr(end.size() - message_->text.size()) != message_->text) return;
     const size_t channel = end.rfind(channel_->text);
-    in_analysis_ = channel != std::string_view::npos && end.substr(channel + channel_->text.size(), 8) == "analysis";
+    in_analysis_ = reasons_ && channel != std::string_view::npos && end.substr(channel + channel_->text.size(), 8) == "analysis";
     state_ = State::HarmonyBody;
     return;
   }
