@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Checks how much accuracy lite-npu's default int8 activations cost on a real GGUF model.
+"""Checks how much accuracy int8 activations and smaller KV caches cost on a real GGUF model.
 
 lite-npu and llama.cpp both evaluate the same tokens with the quantized model. Each is compared with
 llama.cpp running the same weights expanded to F32, which rounds nothing. The error is the mean absolute
 difference in log-probability over the reference's five most likely tokens at each position, and
-lite-npu's error must not be larger than llama.cpp's own.
+lite-npu's error must not be larger than llama.cpp's own. --kv-types repeats this with both programs
+using a smaller KV cache.
 """
 
 import argparse
@@ -80,10 +81,13 @@ def llama_logprobs(url: str, ids: list[int], n_last: int, n_probs: int) -> list[
     return rows
 
 
-def litenpu_logprobs(runner: str, model: str, ids: list[int], wanted: list[list[int]]) -> list[dict[int, float]]:
+def litenpu_logprobs(
+    runner: str, model: str, ids: list[int], wanted: list[list[int]], kv_type: str = "F32"
+) -> list[dict[int, float]]:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "logits.bin"
-        run_cmd([runner, "--model", model, "--logits-out", str(path), "--last", str(len(wanted))],
+        run_cmd([runner, "--model", model, "--logits-out", str(path), "--last", str(len(wanted)),
+                 "--kv-type", kv_type],
                 stdin_bytes=" ".join(map(str, ids)).encode())
         logits = array.array("f", path.read_bytes())
     n_vocab, rest = divmod(len(logits), len(wanted))
@@ -123,6 +127,8 @@ def main() -> int:
     parser.add_argument("--prompt-file", type=Path, required=True, help="UTF-8 text to evaluate")
     parser.add_argument("--reference-f32-dir", type=Path, required=True, help="Where to write or reuse the F32 model")
     parser.add_argument("--positions", type=int, default=40, help="How many of the last positions to compare")
+    parser.add_argument("--kv-types", nargs="*", default=[], choices=["F16", "Q8_0", "Q4_0"],
+                        help="Also compare with these KV cache types")
     args = parser.parse_args()
 
     llama_dir = args.llama_dir.resolve()
@@ -140,15 +146,19 @@ def main() -> int:
     n_ctx = len(ids) + 16
     with llama_server(llama_dir, f32_model, n_ctx, env) as url:
         ref = llama_logprobs(url, ids, args.positions, TOP_N)
-    with llama_server(llama_dir, args.model, n_ctx, env) as url:
-        # Ask for more candidates, so that the reference's top tokens are still among them.
-        llama = llama_logprobs(url, ids, args.positions, 100)
-    lite = litenpu_logprobs(args.litenpu_runner, args.model, ids, [list(r) for r in ref])
+    # The first round uses each program's default KV cache type: F32 in lite-npu, F16 in llama.cpp.
+    for kv_type in ["", *args.kv_types]:
+        cache_args = ["-ctk", kv_type.lower(), "-ctv", kv_type.lower(), "-fa", "on"] if kv_type else []
+        with llama_server(llama_dir, args.model, n_ctx, env, cache_args) as url:
+            # Ask for more candidates, so that the reference's top tokens are still among them.
+            llama = llama_logprobs(url, ids, args.positions, 100)
+        lite = litenpu_logprobs(args.litenpu_runner, args.model, ids, [list(r) for r in ref], kv_type or "F32")
 
-    llama_error = compare("llama.cpp, quantized", llama, ref)
-    lite_error = compare("lite-npu, quantized", lite, ref)
-    if lite_error > llama_error:
-        raise AssertionError(f"lite-npu's error {lite_error:.4f} is larger than llama.cpp's {llama_error:.4f}")
+        label = f"{kv_type} cache" if kv_type else "quantized"
+        llama_error = compare(f"llama.cpp, {label}", llama, ref)
+        lite_error = compare(f"lite-npu, {label}", lite, ref)
+        if lite_error > llama_error:
+            raise AssertionError(f"{label}: lite-npu's error {lite_error:.4f} is larger than llama.cpp's {llama_error:.4f}")
     print("  PASS: lite-npu is at least as accurate as llama.cpp")
     return 0
 

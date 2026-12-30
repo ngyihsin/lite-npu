@@ -90,7 +90,8 @@ void WriteLlama2(ChatWriter& w,
       if (i == first && !system.empty()) {
         w.Text("<<SYS>>\n").Text(system).Text("\n<</SYS>>\n\n");
         // The template trims the system and user text as one, so the space between them stays.
-        text = raw.substr(0, raw.find_last_not_of(kWhitespace) + 1u);
+        const size_t last = raw.find_last_not_of(kWhitespace);
+        text = (last == std::string_view::npos) ? std::string_view{} : raw.substr(0, last + 1u);
       }
       w.Text(text).Text(" [/INST]");
     } else {

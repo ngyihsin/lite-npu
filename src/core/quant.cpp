@@ -1277,6 +1277,34 @@ bool Int8ActivationsEnabled() noexcept {
   return kEnabled;
 }
 
+void VecScaleAddScalar(DataType row_type, const void* row, float weight, float keep, float* acc,
+                       size_t n_elems) noexcept {
+  constexpr size_t kChunk = kQuantKBlockSize;  // whole blocks of every type
+  float values[kChunk];
+  const auto* bytes = static_cast<const uint8_t*>(row);
+  for (size_t begin = 0; begin < n_elems; begin += kChunk) {
+    const size_t n = std::min(kChunk, n_elems - begin);
+    DequantizeRowToF32(row_type, bytes, values, n);
+    for (size_t i = 0; i < n; ++i) acc[begin + i] = acc[begin + i] * keep + values[i] * weight;
+    bytes += ComputeRowBytes(row_type, kChunk);
+  }
+}
+
+void VecScaleAdd(DataType row_type, const void* row, float weight, float keep, float* acc, size_t n_elems) noexcept {
+  switch (ActiveSimdKind()) {
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+    case SimdKind::Avx2FmaF16c:
+      return VecScaleAddAvx2(row_type, row, weight, keep, acc, n_elems);
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    case SimdKind::Arm64Neon:
+      return detail::VecScaleAddNeon(row_type, row, weight, keep, acc, n_elems);
+#endif
+    default:
+      return VecScaleAddScalar(row_type, row, weight, keep, acc, n_elems);
+  }
+}
+
 bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept {
   switch (weight_type) {
     case DataType::Q8_0:

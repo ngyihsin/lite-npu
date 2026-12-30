@@ -510,6 +510,140 @@ TEST_CASE(SimdVsScalarDotParity) {
   }
 }
 
+constexpr DataType kKvTypes[] = {DataType::F32, DataType::F16, DataType::Q8_0, DataType::Q4_0};
+
+TEST_CASE(ScaleAddMatchesExpandedValues) {
+  for (DataType dt : {DataType::F32, DataType::F16, DataType::BF16, DataType::Q8_0, DataType::Q4_0,
+                      DataType::Q5_1, DataType::Q6_K}) {
+    for (size_t k : {32u, 48u, 64u, 128u, 300u, 512u}) {
+      std::vector<float> v(k), expanded(k), acc(k + 1, 7.0f);
+      for (size_t i = 0; i < k; ++i) v[i] = std::sin(static_cast<float>(i) * 0.37f) * 2.0f - 0.1f;
+      std::vector<uint8_t> row(static_cast<size_t>(ComputeRowBytes(dt, k)));
+      ASSERT_TRUE(core::QuantizeRowFromF32(dt, v.data(), row.data(), k));
+      core::DequantizeRowToF32(dt, row.data(), expanded.data(), k);
+      for (size_t i = 0; i < k; ++i) acc[i] = static_cast<float>(i % 7) - 3.0f;
+      auto scalar = acc;
+      core::VecScaleAdd(dt, row.data(), 0.7f, 0.3f, acc.data(), k);
+      core::VecScaleAddScalar(dt, row.data(), 0.7f, 0.3f, scalar.data(), k);
+      for (size_t i = 0; i < k; ++i) {
+        const float want = (static_cast<float>(i % 7) - 3.0f) * 0.3f + expanded[i] * 0.7f;
+        EXPECT_NEAR(acc[i], want, 1e-5);
+        EXPECT_NEAR(scalar[i], want, 1e-5);
+      }
+      EXPECT_EQ(acc[k], 7.0f);  // nothing written past the end
+    }
+  }
+}
+
+// SetRows and FlashAttention through every pair of cache types, compared with attention computed directly
+// from the values the cache really holds.
+TEST_CASE(AttentionWithSmallKvCacheTypes) {
+  constexpr uint32_t kDim = 64, kHeads = 4, kKvHeads = 2, kLen = 9, kTok = 3;
+  const auto view = [](DataType dt, void* data, uint32_t heads, uint32_t len) {
+    return core::KernelTensorView::FromDesc(data, TensorDesc::Make3D(dt, kDim, heads, len));
+  };
+  const auto wave = [](size_t n, float f) {
+    std::vector<float> x(n);
+    for (size_t i = 0; i < n; ++i) x[i] = std::sin(static_cast<float>(i) * f) * (1.0f + static_cast<float>(i % 5));
+    return x;
+  };
+  auto k = wave(kDim * kKvHeads * kLen, 0.71f);
+  auto v = wave(kDim * kKvHeads * kLen, 0.43f);
+  auto q = wave(kDim * kHeads * kTok, 0.29f);
+
+  for (DataType kt : kKvTypes) {
+    for (DataType vt : kKvTypes) {
+      std::vector<uint8_t> kc(static_cast<size_t>(ComputeRowBytes(kt, kDim)) * kKvHeads * (kLen + 1), 0);
+      std::vector<uint8_t> vc(static_cast<size_t>(ComputeRowBytes(vt, kDim)) * kKvHeads * (kLen + 1), 0);
+      const auto kv = view(kt, kc.data(), kKvHeads, kLen + 1);
+      const auto vv = view(vt, vc.data(), kKvHeads, kLen + 1);
+      const auto set = [&](const core::KernelTensorView& cache, std::vector<float>& src) {
+        HtpOpDesc op{};
+        op.opcode = HTP_OP_SET_ROWS;
+        op.params[0] = 0;
+        const core::KernelTensorView srcs[] = {cache, view(DataType::F32, src.data(), kKvHeads, kLen)};
+        return core::ExecuteHtpOp(op, srcs, 2, nullptr, 0, nullptr);
+      };
+      ASSERT_EQ(set(kv, k), HTP_STATUS_OK);
+      ASSERT_EQ(set(vv, v), HTP_STATUS_OK);
+
+      std::vector<float> out(kDim * kHeads * kTok);
+      HtpOpDesc op{};
+      op.opcode = HTP_OP_FLASH_ATTN;
+      op.params[0] = kLen - kTok;
+      op.params[1] = kLen;
+      op.params[2] = core::PackFloatParam(0.0f);
+      op.params[3] = 1;
+      const core::KernelTensorView srcs[] = {view(DataType::F32, q.data(), kHeads, kTok), kv, vv};
+      const core::KernelTensorView dsts[] = {view(DataType::F32, out.data(), kHeads, kTok)};
+      ASSERT_EQ(core::ExecuteHtpOp(op, srcs, 3, dsts, 1, nullptr), HTP_STATUS_OK);
+
+      std::vector<float> kf(k.size()), vf(v.size());
+      for (size_t r = 0; r < kKvHeads * kLen; ++r) {
+        core::DequantizeRowToF32(kt, kc.data() + r * kv.nb[1], kf.data() + r * kDim, kDim);
+        core::DequantizeRowToF32(vt, vc.data() + r * vv.nb[1], vf.data() + r * kDim, kDim);
+      }
+      const double tolerance = (vt == DataType::Q4_0) ? 0.7 : (vt == DataType::F32) ? 0.0 : 0.05;
+      for (size_t i = 0; i < v.size(); ++i) EXPECT_NEAR(vf[i], v[i], tolerance);  // the cache holds the input
+      for (uint32_t t = 0; t < kTok; ++t) {
+        for (uint32_t h = 0; h < kHeads; ++h) {
+          const uint32_t visible = kLen - kTok + t + 1;
+          std::vector<double> w(visible);
+          double top = -1e300, sum = 0.0;
+          for (uint32_t p = 0; p < visible; ++p) {
+            for (uint32_t d = 0; d < kDim; ++d) {
+              w[p] += static_cast<double>(q[(t * kHeads + h) * kDim + d]) * kf[(p * kKvHeads + h / 2) * kDim + d];
+            }
+            w[p] /= std::sqrt(static_cast<double>(kDim));
+            top = std::max(top, w[p]);
+          }
+          for (double& x : w) sum += (x = std::exp(x - top));
+          for (uint32_t d = 0; d < kDim; ++d) {
+            double want = 0.0;
+            for (uint32_t p = 0; p < visible; ++p) want += w[p] / sum * vf[(p * kKvHeads + h / 2) * kDim + d];
+            EXPECT_NEAR(out[(t * kHeads + h) * kDim + d], want, 2e-4);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE(KvCacheKernelsRejectTypesThatDoNotFit) {
+  std::vector<float> mem(4096, 0.0f);
+  const auto view = [&](DataType dt, uint32_t dim, uint32_t len, size_t offset) {
+    return core::KernelTensorView::FromDesc(mem.data() + offset, TensorDesc::Make3D(dt, dim, 2, len));
+  };
+  const auto set_rows = [&](DataType to, DataType from, uint32_t dim) {
+    HtpOpDesc op{};
+    op.opcode = HTP_OP_SET_ROWS;
+    const core::KernelTensorView srcs[] = {view(to, dim, 4, 0), view(from, dim, 1, 2048)};
+    return core::ExecuteHtpOp(op, srcs, 2, nullptr, 0, nullptr);
+  };
+  EXPECT_EQ(set_rows(DataType::Q8_0, DataType::F32, 64), HTP_STATUS_OK);
+  EXPECT_EQ(set_rows(DataType::Q8_0, DataType::Q8_0, 64), HTP_STATUS_OK);
+  EXPECT_EQ(set_rows(DataType::F32, DataType::Q4_0, 64), HTP_STATUS_OK);
+  EXPECT_EQ(set_rows(DataType::F16, DataType::F32, 48), HTP_STATUS_OK);
+  EXPECT_EQ(set_rows(DataType::Q8_0, DataType::F32, 48), HTP_STATUS_INVAL_PARAMS);
+  EXPECT_EQ(set_rows(DataType::F32, DataType::Q4_0, 48), HTP_STATUS_INVAL_PARAMS);
+  EXPECT_EQ(set_rows(DataType::Q8_0, DataType::F16, 64), HTP_STATUS_NO_SUPPORT);
+  EXPECT_EQ(set_rows(DataType::I32, DataType::F32, 64), HTP_STATUS_NO_SUPPORT);
+
+  const auto attend = [&](DataType k, DataType v, uint32_t dim) {
+    HtpOpDesc op{};
+    op.opcode = HTP_OP_FLASH_ATTN;
+    op.params[1] = 1;
+    const core::KernelTensorView srcs[] = {view(DataType::F32, dim, 1, 0), view(k, dim, 4, 1024),
+                                           view(v, dim, 4, 2048)};
+    const core::KernelTensorView dsts[] = {view(DataType::F32, dim, 1, 3072)};
+    return core::ExecuteHtpOp(op, srcs, 3, dsts, 1, nullptr);
+  };
+  EXPECT_EQ(attend(DataType::Q8_0, DataType::F16, 64), HTP_STATUS_OK);
+  EXPECT_EQ(attend(DataType::Q8_0, DataType::F32, 48), HTP_STATUS_INVAL_PARAMS);
+  EXPECT_EQ(attend(DataType::F32, DataType::Q4_0, 48), HTP_STATUS_INVAL_PARAMS);
+  EXPECT_EQ(attend(DataType::I32, DataType::F32, 64), HTP_STATUS_INVAL_PARAMS);
+}
+
 constexpr DataType kInt8WeightTypes[] = {DataType::Q8_0, DataType::Q4_0, DataType::Q4_1, DataType::Q5_0,
                                          DataType::Q5_1, DataType::Q4_K, DataType::Q5_K, DataType::Q6_K};
 

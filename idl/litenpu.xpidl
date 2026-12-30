@@ -24,6 +24,7 @@ interface IQnnBackend;
 interface IRoPEFreqExt;
 interface IChatTemplateExt;
 interface IGenerationExt;
+interface IModelContextExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -256,4 +257,12 @@ interface IGenerationExt : ISupports {
 
   /// How many prompt tokens the last GenerateEx call took from the KV cache.
   readonly attribute uint32 ReusedTokenCount;
+};
+
+/// Extension interface queried via QueryInterface on IModel.
+[uuid("8f10a100-1111-4000-8000-000000000017")]
+interface IModelContextExt : ISupports {
+  /// Like IModel::CreateContext, with a choice of KV cache types. Fails with ErrInvalidArg if the cache does
+  /// not support a type, or the model's head size does not fit it.
+  Result CreateContextEx(in ContextExParams* params, out IInferenceContext* out_context);
 };

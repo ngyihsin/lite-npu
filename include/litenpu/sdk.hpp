@@ -210,6 +210,20 @@ inline xpcom::Result TokenizeToVector(IModel* model,
   return hr;
 }
 
+// Creates a context with the given KV cache types and other options, or returns null.
+inline xpcom::ComPtr<IInferenceContext> CreateContextEx(IModel* model,
+                                                        ContextExParams params,
+                                                        xpcom::Result* out_result = nullptr) {
+  xpcom::ComPtr<IInferenceContext> ctx;
+  xpcom::Result hr = xpcom::Result::ErrInvalidPointer;
+  if (model != nullptr) {
+    auto ext = xpcom::QueryInterface<IModelContextExt>(model, &hr);
+    if (ext) hr = ext->CreateContextEx(&params, ctx.Put());
+  }
+  if (out_result != nullptr) *out_result = hr;
+  return ctx;
+}
+
 // Lays out a conversation as token IDs in the model's own chat format, or in the named one.
 inline xpcom::Result FormatChatToVector(IModel* model,
                                         const std::vector<ChatMessage>& messages,

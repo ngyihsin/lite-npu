@@ -1419,4 +1419,85 @@ TEST_CASE(UnicodeCategoriesAndThaiSymbolsPreTokenizer) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
+TEST_CASE(SmallKvCachesStayCloseToF32) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    EXPECT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      auto dev = sdk::CreateDevice(rt.Get(), backend);
+      ASSERT_TRUE(dev != nullptr);
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_embd = 128;  // head size 32
+      cfg.weight_type = DataType::F32;
+      const auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+      auto model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+      ASSERT_TRUE(model != nullptr);
+
+      const std::vector<int32_t> tokens = {1, 5, 9, 13, 4, 8, 22, 31};
+      const auto eval = [&](DataType k, DataType v) {
+        ContextExParams p{};
+        p.max_seq_len = 16;
+        p.k_cache_type = k;
+        p.v_cache_type = v;
+        auto ctx = sdk::CreateContextEx(model.Get(), p);
+        std::vector<float> logits(cfg.vocab_size);
+        EXPECT_TRUE(ctx != nullptr);
+        if (!ctx) return logits;
+        EXPECT_EQ(ctx->EvalTokens(Int32Slice(tokens.data(), 5)), xpcom::Result::Ok);
+        EXPECT_EQ(ctx->EvalTokens(Int32Slice(tokens.data() + 5, 3)), xpcom::Result::Ok);
+        EXPECT_EQ(ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())), xpcom::Result::Ok);
+        return logits;
+      };
+      const auto ref = eval(DataType::F32, DataType::F32);
+      const auto diff = [&](DataType k, DataType v) {
+        const auto got = eval(k, v);
+        double worst = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) worst = std::max(worst, std::fabs(double{got[i]} - ref[i]));
+        return worst;
+      };
+      const double f16 = diff(DataType::F16, DataType::F16);
+      const double q8 = diff(DataType::Q8_0, DataType::Q8_0);
+      const double q4 = diff(DataType::Q4_0, DataType::Q4_0);
+      // Each type is really used (some error), and a smaller type costs more accuracy.
+      EXPECT_TRUE(f16 > 0.0 && f16 < 0.01);
+      EXPECT_TRUE(q8 > f16 && q8 < 0.1);
+      EXPECT_TRUE(q4 > q8 && q4 < 2.0);
+      EXPECT_TRUE(diff(DataType::Q8_0, DataType::F16) < 0.1);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(CreateContextExChecksItsArguments) {
+  {
+    auto rt = sdk::AcquireRuntime();
+    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.n_embd = 192;  // head size 48, like stories15M
+    const auto gguf = llm::BuildSyntheticLlamaGguf(cfg);
+    auto model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
+    ASSERT_TRUE(model != nullptr);
+    const auto create = [&](DataType k, DataType v, uint32_t struct_size = sizeof(ContextExParams)) {
+      ContextExParams p{};
+      p.struct_size = struct_size;
+      p.k_cache_type = k;
+      p.v_cache_type = v;
+      xpcom::Result hr = xpcom::Result::Ok;
+      auto ctx = sdk::CreateContextEx(model.Get(), p, &hr);
+      EXPECT_EQ(ctx != nullptr, hr == xpcom::Result::Ok);
+      return hr;
+    };
+    EXPECT_EQ(create(DataType::F16, DataType::F32), xpcom::Result::Ok);
+    EXPECT_EQ(create(DataType::Q8_0, DataType::F32), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(create(DataType::F32, DataType::Q4_0), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(create(DataType::BF16, DataType::F32), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(create(DataType::F32, DataType::I32), xpcom::Result::ErrInvalidArg);
+    EXPECT_EQ(create(DataType::F32, DataType::F32, 0), xpcom::Result::ErrInvalidArg);
+    // Fields beyond the caller's struct_size are ignored.
+    EXPECT_EQ(create(DataType::I32, DataType::I32, offsetof(ContextExParams, k_cache_type)), xpcom::Result::Ok);
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
 int main() { return litenpu_test::RunAll("test_gguf_llama"); }
