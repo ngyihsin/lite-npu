@@ -1,5 +1,7 @@
 #include "llm/gguf.hpp"
 
+#include "llm/architecture.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -599,11 +601,12 @@ bool MappedFile::Lock() const noexcept {
 uint32_t GgmlTypeOf(DataType dt) noexcept { return ToGgmlType(dt); }
 
 bool IsSupportedArchitecture(const std::string& arch) noexcept {
-  return arch == "llama" || arch == "qwen2" || arch == "qwen3" || IsEncoderArchitecture(arch);
+  return FindArchitecture(arch) != nullptr;
 }
 
 bool IsEncoderArchitecture(const std::string& arch) noexcept {
-  return arch == "bert" || arch == "nomic-bert";
+  const Architecture* a = FindArchitecture(arch);
+  return a != nullptr && a->encoder;
 }
 
 bool IsGgufShard(const GgufFile& gguf) {
@@ -795,6 +798,14 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
           std::vector<int32_t> arr(static_cast<size_t>(count));
           for (uint64_t j = 0; j < count; ++j) {
             if (!r.Read(arr[static_cast<size_t>(j)])) return fail("Failed to read int32 array");
+          }
+          mv.value = std::move(arr);
+        } else if (elem_type == GGUF_TYPE_BOOL) {
+          std::vector<int32_t> arr(static_cast<size_t>(count));
+          for (int32_t& flag : arr) {
+            uint8_t byte = 0;
+            if (!r.Read(byte)) return fail("Failed to read bool array");
+            flag = byte != 0u ? 1 : 0;
           }
           mv.value = std::move(arr);
         } else if (elem_type == GGUF_TYPE_FLOAT32) {

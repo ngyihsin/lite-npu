@@ -404,6 +404,19 @@ HtpStatus ExecLayerNorm(const KernelTensorView& x, float eps, const KernelTensor
   return HTP_STATUS_OK;
 }
 
+HtpStatus ExecTanh(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool) {
+  if (!IsContiguousF32(x) || !IsContiguousF32(out) || !SameShape(x, out) || x.data == nullptr ||
+      out.data == nullptr) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* px = static_cast<const float*>(x.data);
+  auto* po = static_cast<float*>(out.data);
+  ParallelFor(pool, ElementCount(out), MinChunkItems(5.0), [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) po[i] = std::tanh(px[i]);
+  });
+  return HTP_STATUS_OK;
+}
+
 // The approximation with tanh, which is what llama.cpp uses for BERT.
 HtpStatus ExecGelu(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool) {
   if (!IsContiguousF32(x) || !IsContiguousF32(out) || !SameShape(x, out) || x.data == nullptr ||
@@ -765,6 +778,7 @@ void Attend(const KernelTensorView& q,
             const KernelTensorView& k_cache,
             const KernelTensorView& v_cache,
             float scale,
+            float soft_cap,  // 0 = none
             double seen,
             const KernelTensorView& out,
             ThreadPool* pool,
@@ -811,7 +825,8 @@ void Attend(const KernelTensorView& q,
         for (int64_t t = begin; t < end; ++t) {
           const uint8_t* k_vec = k_head_base + static_cast<size_t>(t) * k_cache.nb[2];
           const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
-          const float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
+          float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
+          if (soft_cap > 0.0f) score = soft_cap * std::tanh(score / soft_cap);
           const float new_max = std::max(row_max, score);
           const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
           const float p = std::exp(score - new_max);
@@ -844,6 +859,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
                              float scale,
                              uint32_t causal,
                              int32_t window,  // positions seen, counting the query's own; 0 = all
+                             float soft_cap,
                              const KernelTensorView& out,
                              ThreadPool* pool) {
   if (!AttentionFits(q, k_cache, v_cache, out) || window < 0) return HTP_STATUS_INVAL_PARAMS;
@@ -855,7 +871,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
     return HTP_STATUS_INVAL_PARAMS;
   }
   const double seen = window > 0 ? std::min(kv_len, window) : kv_len;
-  Attend(q, k_cache, v_cache, scale, seen, out, pool, [&](uint32_t m, auto&& visit) {
+  Attend(q, k_cache, v_cache, scale, soft_cap, seen, out, pool, [&](uint32_t m, auto&& visit) {
     const int64_t q_pos = int64_t{start_pos} + m;  // 64 bits, so that no start_pos or window overflows
     const int64_t end = (causal != 0) ? std::min<int64_t>(kv_len, q_pos + 1) : kv_len;
     visit((window > 0) ? std::max<int64_t>(0, q_pos - window + 1) : 0, end);
@@ -871,6 +887,7 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
                                  const KernelTensorView& runs,
                                  const KernelTensorView& rows,
                                  float scale,
+                                 float soft_cap,
                                  const KernelTensorView& out,
                                  ThreadPool* pool) {
   const uint32_t n_tok = q.ne[2];
@@ -900,7 +917,7 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
     }
     seen += row[2];
   }
-  Attend(q, k_cache, v_cache, scale, seen / std::max(n_tok, 1u), out, pool, [&](uint32_t m, auto&& visit) {
+  Attend(q, k_cache, v_cache, scale, soft_cap, seen / std::max(n_tok, 1u), out, pool, [&](uint32_t m, auto&& visit) {
     const int32_t* row = row_list + 3u * m;
     int64_t skip = row[1];
     int64_t left = row[2];
@@ -961,6 +978,9 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_UNARY_GELU:
         if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecGelu(srcs[0], dsts[0], pool);
+      case HTP_OP_UNARY_TANH:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecTanh(srcs[0], dsts[0], pool);
       case HTP_OP_GLU_SWIGLU:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecSwiGlu(srcs[0], srcs[1], dsts[0], pool);
@@ -991,12 +1011,13 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                                   UnpackFloatParam(op.params[2]),
                                   static_cast<uint32_t>(op.params[3]),
                                   op.params[4],
+                                  UnpackFloatParam(op.params[5]),
                                   dsts[0],
                                   pool);
       case HTP_OP_FLASH_ATTN_RUNS:
         if (n_srcs < 5 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
-        return ExecFlashAttentionRuns(
-            srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], UnpackFloatParam(op.params[0]), dsts[0], pool);
+        return ExecFlashAttentionRuns(srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], UnpackFloatParam(op.params[0]),
+                                      UnpackFloatParam(op.params[1]), dsts[0], pool);
       case HTP_OP_ROPE_POS:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecRoPE(srcs[0],

@@ -69,7 +69,7 @@ struct GgufMetadataValue {
   bool AsBool(bool def = false) const noexcept;
   const std::string* AsString() const noexcept;
   const std::vector<std::string>* AsStringArray() const noexcept;
-  const std::vector<int32_t>* AsI32Array() const noexcept;
+  const std::vector<int32_t>* AsI32Array() const noexcept;  // of int32, uint32 or bool
   const std::vector<float>* AsF32Array() const noexcept;
   const std::vector<uint8_t>* AsByteArray() const noexcept;  // of uint8 or int8
 };

@@ -447,6 +447,16 @@ struct FlashAttnExParams {
   float scale = 0.0f;  // 0 = 1/sqrt(head_dim)
   uint32_t causal = 1;
   uint32_t window = 0;  // each token sees only the last window positions, counting its own; 0 = no limit
+  // Scores become soft_cap * tanh(score / soft_cap); 0 = no cap. Only for graphs that have IDecoderGraphExt, since
+  // others ignore this field.
+  float soft_cap = 0.0f;
+};
+
+// For IDecoderGraphExt::FlashAttentionRunsEx, in the same way.
+struct FlashAttnRunsParams {
+  uint32_t struct_size = sizeof(FlashAttnRunsParams);
+  float scale = 0.0f;     // 0 = 1/sqrt(head_dim)
+  float soft_cap = 0.0f;  // 0 = no cap
 };
 
 struct GraphProfileStats {
