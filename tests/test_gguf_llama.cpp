@@ -762,7 +762,7 @@ TEST_CASE(UnsupportedArchitectureAndRopeScalingRejected) {
       EXPECT_EQ(hr, xpcom::Result::ErrNotImplemented);
     }
 
-    const char* bad_scaling[] = {"yarn", "longrope"};
+    const char* bad_scaling[] = {"su", "longrope"};
     for (const char* st : bad_scaling) {
       llm::SyntheticLlamaConfig cfg{};
       cfg.architecture = "llama";

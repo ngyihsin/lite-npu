@@ -24,6 +24,18 @@ struct Architecture {
   bool gated_ffn = true;                     // activation(gate * x) * (up * x), otherwise activation(up * x)
   bool joint_gate = false;                   // the matrix for up starts with the rows of the gate
 
+  // Mixture of experts: for each token, a router chooses some of the FFNs of a layer.
+  enum class Experts : uint8_t { None, Optional /* the file says whether it has them */, Required };
+  Experts experts = Experts::None;
+  bool normalized_experts = false;       // their weights are divided by their sum
+  bool softmax_after_selection = false;  // over the scores of the chosen experts, not of all
+  bool shared_expert = false;            // one more FFN that works on every token, with a gate of its own
+  bool clamped_glu = false;              // quick_gelu(min(gate * x, 7)) * (clamp(up * x, -7, 7) + 1)
+
+  bool whole_qk_norm = false;  // the norms of Q and K are over all heads together
+  bool attention_sinks = false;
+  const char* ffn_norm = "ffn_norm";
+
   // The FFN reads the input of the layer, not the output of the attention...
   bool parallel = false;     // ...if the file does not say otherwise
   bool shared_norm = false;  // ...after the same norm as the attention, and always

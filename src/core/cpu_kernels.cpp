@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 #include "core/quant.hpp"
@@ -452,6 +453,34 @@ HtpStatus ExecGeluErf(const KernelTensorView& x, const KernelTensorView& out, Th
   return HTP_STATUS_OK;
 }
 
+template <typename Function>
+HtpStatus ExecElementwise(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool, Function function) {
+  if (!IsContiguousF32(x) || !IsContiguousF32(out) || !SameShape(x, out) || x.data == nullptr ||
+      out.data == nullptr) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* px = static_cast<const float*>(x.data);
+  auto* po = static_cast<float*>(out.data);
+  ParallelFor(pool, ElementCount(out), MinChunkItems(5.0), [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) po[i] = function(px[i]);
+  });
+  return HTP_STATUS_OK;
+}
+
+HtpStatus ExecSigmoid(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool) {
+  return ExecElementwise(x, out, pool, [](float v) { return 1.0f / (1.0f + std::exp(-v)); });
+}
+
+HtpStatus ExecQuickGelu(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool) {
+  return ExecElementwise(x, out, pool, [](float v) { return v / (1.0f + std::exp(-1.702f * v)); });
+}
+
+HtpStatus ExecClamp(
+    const KernelTensorView& x, float lowest, float highest, const KernelTensorView& out, ThreadPool* pool) {
+  if (!(lowest <= highest)) return HTP_STATUS_INVAL_PARAMS;
+  return ExecElementwise(x, out, pool, [=](float v) { return std::min(std::max(v, lowest), highest); });
+}
+
 HtpStatus ExecSwiGlu(const KernelTensorView& gate,
                      const KernelTensorView& up,
                      const KernelTensorView& out,
@@ -612,6 +641,150 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
       }
     });
   }
+  return HTP_STATUS_OK;
+}
+
+HtpStatus ExecSelectExperts(const KernelTensorView& scores,
+                            ExpertGating gating,
+                            bool normalize,
+                            float scale,
+                            const KernelTensorView& ids,
+                            const KernelTensorView& weights) {
+  const uint32_t n_experts = scores.ne[0];
+  const uint32_t n_selected = ids.ne[0];
+  const uint32_t n_tokens = scores.ne[1];
+  if (!IsContiguousF32(scores) || !IsContiguousF32(weights) || !SameShape(ids, weights) || scores.data == nullptr ||
+      ids.data == nullptr || weights.data == nullptr || ids.dtype != DataType::I32 || n_selected == 0u ||
+      n_selected > n_experts || ids.ne[1] != n_tokens || ElementCount(ids) != size_t{n_selected} * n_tokens ||
+      ElementCount(scores) != size_t{n_experts} * n_tokens) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  std::vector<int32_t> order(n_experts);
+  for (uint32_t t = 0; t < n_tokens; ++t) {
+    const float* score = static_cast<const float*>(scores.data) + size_t{t} * n_experts;
+    int32_t* id = static_cast<int32_t*>(ids.data) + size_t{t} * n_selected;
+    float* weight = static_cast<float*>(weights.data) + size_t{t} * n_selected;
+    // All kinds of gating keep the order, so that the scores can be compared themselves. NaN counts as the lowest.
+    const auto key = [&](int32_t i) {
+      return std::isnan(score[i]) ? -std::numeric_limits<float>::infinity() : score[i];
+    };
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + n_selected, order.end(), [&](int32_t a, int32_t b) {
+      return key(a) != key(b) ? key(a) > key(b) : a < b;
+    });
+    std::copy_n(order.begin(), n_selected, id);
+    if (gating == ExpertGating::Sigmoid) {
+      for (uint32_t i = 0; i < n_selected; ++i) weight[i] = 1.0f / (1.0f + std::exp(-score[id[i]]));
+    } else {
+      const float highest = score[id[0]];
+      double sum = 0.0;
+      for (uint32_t i = 0; i < (gating == ExpertGating::Softmax ? n_experts : n_selected); ++i) {
+        sum += double{std::exp(score[order[i]] - highest)};
+      }
+      for (uint32_t i = 0; i < n_selected; ++i) weight[i] = static_cast<float>(std::exp(score[id[i]] - highest) / sum);
+    }
+    float factor = scale;
+    if (normalize) {
+      constexpr float kSmallestSum = 6.103515625e-5f;  // as in llama.cpp
+      factor /= std::max(std::accumulate(weight, weight + n_selected, 0.0f), kSmallestSum);
+    }
+    for (uint32_t i = 0; i < n_selected; ++i) weight[i] *= factor;
+  }
+  return HTP_STATUS_OK;
+}
+
+// Collects the tokens of each expert, so that they are multiplied together as in ExecMulMat.
+HtpStatus ExecMulMatId(const KernelTensorView& w,
+                       const KernelTensorView& x,
+                       const KernelTensorView& ids,
+                       const KernelTensorView& out,
+                       ThreadPool* pool) {
+  const uint32_t n_in = w.ne[0];
+  const uint32_t n_out = w.ne[1];
+  const uint32_t n_experts = w.ne[2];
+  const uint32_t n_selected = ids.ne[0];
+  const uint32_t n_tokens = ids.ne[1];
+  const size_t n_jobs = size_t{n_selected} * n_tokens;
+  if (w.data == nullptr || x.data == nullptr || ids.data == nullptr || out.data == nullptr || !IsContiguousF32(x) ||
+      !IsContiguousF32(out) || ids.dtype != DataType::I32 || x.ne[0] != n_in || out.ne[0] != n_out ||
+      (x.ne[1] != 1u && x.ne[1] != n_selected) || x.ne[2] != n_tokens || out.ne[1] != n_selected ||
+      out.ne[2] != n_tokens || ElementCount(ids) != n_jobs || w.ne[3] != 1u || x.ne[3] != 1u || out.ne[3] != 1u) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* id = static_cast<const int32_t*>(ids.data);
+  // starts[e] is where the jobs of expert e start in the list of all jobs.
+  std::vector<size_t> starts(size_t{n_experts} + 1u);
+  for (size_t j = 0; j < n_jobs; ++j) {
+    if (id[j] < 0 || static_cast<uint32_t>(id[j]) >= n_experts) return HTP_STATUS_INVAL_PARAMS;
+    ++starts[static_cast<size_t>(id[j]) + 1u];
+  }
+  std::partial_sum(starts.begin(), starts.end(), starts.begin());
+  std::vector<size_t> jobs(n_jobs);
+  std::vector<size_t> next(starts.begin(), starts.end() - 1);
+  for (size_t j = 0; j < n_jobs; ++j) jobs[next[static_cast<size_t>(id[j])]++] = j;
+
+  const auto* x_base = static_cast<const float*>(x.data);
+  auto* out_base = static_cast<float*>(out.data);
+  const auto input_of = [&](size_t job) { return x_base + (x.ne[1] == 1u ? job / n_selected : job) * n_in; };
+  std::vector<float> inputs;
+  std::vector<float> outputs;
+  for (uint32_t e = 0; e < n_experts; ++e) {
+    const size_t* first = jobs.data() + starts[e];
+    const size_t count = starts[e + 1u] - starts[e];
+    if (count == 0u) continue;
+    KernelTensorView matrix = w;
+    matrix.data = MutBytePtr(w) + size_t{e} * w.nb[2];
+    matrix.ne[2] = 1u;
+    KernelTensorView in{};
+    in.ne[0] = n_in;
+    in.ne[1] = static_cast<uint32_t>(count);
+    KernelTensorView result = in;
+    result.ne[0] = n_out;
+    if (count == 1u) {
+      in.data = const_cast<float*>(input_of(first[0]));
+      result.data = out_base + first[0] * n_out;
+    } else {
+      inputs.resize(count * n_in);
+      outputs.resize(count * n_out);
+      for (size_t i = 0; i < count; ++i) std::copy_n(input_of(first[i]), n_in, inputs.data() + i * n_in);
+      in.data = inputs.data();
+      result.data = outputs.data();
+    }
+    const HtpStatus status = ExecMulMat(matrix, in, result, pool);
+    if (status != HTP_STATUS_OK) return status;
+    if (count == 1u) continue;
+    for (size_t i = 0; i < count; ++i) std::copy_n(outputs.data() + i * n_out, n_out, out_base + first[i] * n_out);
+  }
+  return HTP_STATUS_OK;
+}
+
+HtpStatus ExecSumExperts(const KernelTensorView& x,
+                         const KernelTensorView& weights,
+                         const KernelTensorView& out,
+                         ThreadPool* pool) {
+  const size_t n = x.ne[0];
+  const size_t n_selected = x.ne[1];
+  const size_t n_tokens = x.ne[2];
+  if (!IsContiguousF32(x) || !IsContiguousF32(weights) || !IsContiguousF32(out) || x.data == nullptr ||
+      weights.data == nullptr || out.data == nullptr || x.ne[3] != 1u || weights.ne[0] != n_selected ||
+      weights.ne[1] != n_tokens || ElementCount(weights) != n_selected * n_tokens || out.ne[0] != n ||
+      out.ne[1] != n_tokens || ElementCount(out) != n * n_tokens) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* px = static_cast<const float*>(x.data);
+  const auto* pw = static_cast<const float*>(weights.data);
+  auto* po = static_cast<float*>(out.data);
+  ParallelFor(pool, n_tokens, MinChunkItems(0.2 * static_cast<double>(n * n_selected)), [&](size_t begin, size_t end) {
+    for (size_t t = begin; t < end; ++t) {
+      float* sum = po + t * n;
+      std::fill_n(sum, n, 0.0f);
+      for (size_t i = 0; i < n_selected; ++i) {
+        const float weight = pw[t * n_selected + i];
+        const float* expert = px + (t * n_selected + i) * n;
+        for (size_t c = 0; c < n; ++c) sum[c] += weight * expert[c];
+      }
+    }
+  });
   return HTP_STATUS_OK;
 }
 
@@ -788,6 +961,11 @@ bool AttentionFits(const KernelTensorView& q,
          k_cache.dtype != DataType::I32 && v_cache.dtype != DataType::I32;
 }
 
+// The scores that take part in the softmax of each head, if there are any.
+bool SinksFit(const KernelTensorView* sinks, const KernelTensorView& q) {
+  return sinks == nullptr || (sinks->data != nullptr && IsContiguousF32(*sinks) && ElementCount(*sinks) == q.ne[1]);
+}
+
 // Attention for all tokens and heads. for_each_range(token, visit) calls visit(begin, end) for the cache rows that the
 // token sees, in the order in which they are added up. seen is about how many these are.
 template <typename ForEachRange>
@@ -796,6 +974,7 @@ void Attend(const KernelTensorView& q,
             const KernelTensorView& v_cache,
             float scale,
             float soft_cap,  // 0 = none
+            const KernelTensorView* sinks,
             double seen,
             const KernelTensorView& out,
             ThreadPool* pool,
@@ -860,7 +1039,13 @@ void Attend(const KernelTensorView& q,
         }
       });
 
-      const float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+      float inv_sum = (row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
+      if (sinks != nullptr && row_sum > 0.0f) {
+        const float sink = static_cast<const float*>(sinks->data)[h];
+        const float new_max = std::max(row_max, sink);
+        const float alpha = std::exp(row_max - new_max);
+        inv_sum = alpha / (row_sum * alpha + std::exp(sink - new_max));
+      }
       for (uint32_t d = 0; d < head_dim; ++d) {
         out_vec[d] = acc[d] * inv_sum;
       }
@@ -877,9 +1062,10 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
                              uint32_t causal,
                              int32_t window,  // positions seen, counting the query's own; 0 = all
                              float soft_cap,
+                             const KernelTensorView* sinks,
                              const KernelTensorView& out,
                              ThreadPool* pool) {
-  if (!AttentionFits(q, k_cache, v_cache, out) || window < 0) return HTP_STATUS_INVAL_PARAMS;
+  if (!AttentionFits(q, k_cache, v_cache, out) || !SinksFit(sinks, q) || window < 0) return HTP_STATUS_INVAL_PARAMS;
   if (kv_len <= 0) {
     kv_len = static_cast<int32_t>(k_cache.ne[2]);
   }
@@ -888,7 +1074,7 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
     return HTP_STATUS_INVAL_PARAMS;
   }
   const double seen = window > 0 ? std::min(kv_len, window) : kv_len;
-  Attend(q, k_cache, v_cache, scale, soft_cap, seen, out, pool, [&](uint32_t m, auto&& visit) {
+  Attend(q, k_cache, v_cache, scale, soft_cap, sinks, seen, out, pool, [&](uint32_t m, auto&& visit) {
     const int64_t q_pos = int64_t{start_pos} + m;  // 64 bits, so that no start_pos or window overflows
     const int64_t end = (causal != 0) ? std::min<int64_t>(kv_len, q_pos + 1) : kv_len;
     visit((window > 0) ? std::max<int64_t>(0, q_pos - window + 1) : 0, end);
@@ -905,10 +1091,11 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
                                  const KernelTensorView& rows,
                                  float scale,
                                  float soft_cap,
+                                 const KernelTensorView* sinks,
                                  const KernelTensorView& out,
                                  ThreadPool* pool) {
   const uint32_t n_tok = q.ne[2];
-  if (!AttentionFits(q, k_cache, v_cache, out) || runs.data == nullptr || rows.data == nullptr ||
+  if (!AttentionFits(q, k_cache, v_cache, out) || !SinksFit(sinks, q) || runs.data == nullptr || rows.data == nullptr ||
       runs.dtype != DataType::I32 || rows.dtype != DataType::I32 || runs.ne[0] != 2u || rows.ne[0] != 3u ||
       runs.nb[1] != 2u * sizeof(int32_t) || rows.nb[1] != 3u * sizeof(int32_t) || rows.ne[1] != n_tok) {
     return HTP_STATUS_INVAL_PARAMS;
@@ -934,7 +1121,7 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
     }
     seen += row[2];
   }
-  Attend(q, k_cache, v_cache, scale, soft_cap, seen / std::max(n_tok, 1u), out, pool, [&](uint32_t m, auto&& visit) {
+  Attend(q, k_cache, v_cache, scale, soft_cap, sinks, seen / std::max(n_tok, 1u), out, pool, [&](uint32_t m, auto&& visit) {
     const int32_t* row = row_list + 3u * m;
     int64_t skip = row[1];
     int64_t left = row[2];
@@ -1001,6 +1188,25 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_UNARY_GELU_ERF:
         if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecGeluErf(srcs[0], dsts[0], pool);
+      case HTP_OP_UNARY_SIGMOID:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSigmoid(srcs[0], dsts[0], pool);
+      case HTP_OP_UNARY_QUICK_GELU:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecQuickGelu(srcs[0], dsts[0], pool);
+      case HTP_OP_CLAMP:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecClamp(srcs[0], UnpackFloatParam(op.params[0]), UnpackFloatParam(op.params[1]), dsts[0], pool);
+      case HTP_OP_SELECT_EXPERTS:
+        if (n_srcs < 1 || n_dsts < 2) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSelectExperts(srcs[0], static_cast<ExpertGating>(op.params[0]), op.params[1] != 0,
+                                 UnpackFloatParam(op.params[2]), dsts[0], dsts[1]);
+      case HTP_OP_MUL_MAT_ID:
+        if (n_srcs < 3 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecMulMatId(srcs[0], srcs[1], srcs[2], dsts[0], pool);
+      case HTP_OP_SUM_EXPERTS:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSumExperts(srcs[0], srcs[1], dsts[0], pool);
       case HTP_OP_GLU_SWIGLU:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecSwiGlu(srcs[0], srcs[1], dsts[0], pool);
@@ -1032,12 +1238,13 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
                                   static_cast<uint32_t>(op.params[3]),
                                   op.params[4],
                                   UnpackFloatParam(op.params[5]),
+                                  n_srcs >= 4 ? &srcs[3] : nullptr,
                                   dsts[0],
                                   pool);
       case HTP_OP_FLASH_ATTN_RUNS:
         if (n_srcs < 5 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecFlashAttentionRuns(srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], UnpackFloatParam(op.params[0]),
-                                      UnpackFloatParam(op.params[1]), dsts[0], pool);
+                                      UnpackFloatParam(op.params[1]), n_srcs >= 6 ? &srcs[5] : nullptr, dsts[0], pool);
       case HTP_OP_ROPE_POS:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecRoPE(srcs[0],

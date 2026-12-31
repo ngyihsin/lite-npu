@@ -97,6 +97,7 @@ struct ImatrixEntry {
   std::string name;
   std::vector<float> sums;
   float count = 1.0f;
+  std::vector<float> more_counts = {};  // of the other experts
 };
 
 template <typename T>
@@ -154,7 +155,9 @@ std::vector<uint8_t> GgufImatrix(const std::vector<ImatrixEntry>& entries, uint3
   };
   for (const auto& e : entries) {
     tensor(e.name + ".in_sum2", e.sums);
-    tensor(e.name + ".counts", {e.count});
+    std::vector<float> counts = {e.count};
+    counts.insert(counts.end(), e.more_counts.begin(), e.more_counts.end());
+    tensor(e.name + ".counts", counts);
   }
   out.resize((out.size() + 31u) / 32u * 32u);
   out.insert(out.end(), data.begin(), data.end());
@@ -309,6 +312,100 @@ TEST_CASE(FalconHasItsOwnMix) {
     EXPECT_EQ(q.TypeOf("blk.4.attn_qkv.weight"), c.qkv);
     EXPECT_EQ(q.TypeOf("blk.4.attn_output.weight"), c.attn_output);
   }
+}
+
+TEST_CASE(EightExpertsHaveTheirOwnMix) {
+  const TempFolder folder("litenpu_test_quantize_experts_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  const struct {
+    uint32_t experts;
+    const char* mix;
+    DataType attn_v, attn_k, attn_output, down;  // of layer 1
+  } cases[] = {
+      {8, "Q4_K_M", DataType::Q8_0, DataType::Q8_0, DataType::Q5_1, DataType::Q5_0},
+      {8, "Q2_K", DataType::Q8_0, DataType::Q8_0, DataType::Q5_1, DataType::Q4_0},
+      {8, "Q3_K_L", DataType::Q8_0, DataType::Q8_0, DataType::Q4_0, DataType::Q5_1},
+      {8, "IQ4_NL", DataType::Q8_0, DataType::Q8_0, DataType::Q5_1, DataType::IQ4_NL},
+      {8, "Q5_K_S", DataType::Q8_0, DataType::Q8_0, DataType::Q5_1, DataType::Q5_1},
+      {8, "Q6_K", DataType::Q8_0, DataType::Q8_0, DataType::Q8_0, DataType::Q8_0},
+      {8, "Q4_0", DataType::Q8_0, DataType::Q8_0, DataType::Q4_0, DataType::Q4_0},
+      {4, "Q2_K", DataType::Q4_0, DataType::Q4_0, DataType::Q4_0, DataType::Q4_0},
+      {4, "Q4_K_M", DataType::Q5_0, DataType::Q5_0, DataType::Q5_0, DataType::Q5_0},
+  };
+  for (const auto& c : cases) {
+    llm::SyntheticLlamaConfig cfg = WideModel(8);
+    cfg.n_embd = cfg.n_ff = 32;  // so that the types are those for short rows
+    cfg.n_experts = c.experts;
+    cfg.n_experts_used = 2;
+    WriteFile(in, llm::BuildSyntheticLlamaGguf(cfg));
+    Parsed q;
+    ASSERT_TRUE(llm::QuantizeGguf(Options(in, out, c.mix), nullptr) && Parse(out, q));
+    EXPECT_EQ(q.TypeOf("blk.1.attn_v.weight"), c.attn_v);
+    EXPECT_EQ(q.TypeOf("blk.1.attn_k.weight"), c.attn_k);
+    EXPECT_EQ(q.TypeOf("blk.1.attn_output.weight"), c.attn_output);
+    EXPECT_EQ(q.TypeOf("blk.1.ffn_down_exps.weight"), c.down);
+    EXPECT_EQ(q.TypeOf("blk.1.ffn_gate_inp.weight"), DataType::F32);
+    EXPECT_EQ(q.Find("blk.1.ffn_down_exps.weight")->ne[2], uint64_t{c.experts});
+  }
+}
+
+// Each expert is converted as it would be alone, with its own part of the matrix.
+TEST_CASE(EachExpertHasItsOwnImportance) {
+  const TempFolder folder("litenpu_test_quantize_experts_imatrix_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  const std::string matrix = folder.File("m.gguf");
+  llm::SyntheticLlamaConfig cfg = WideModel(1);
+  cfg.n_experts = 3;
+  cfg.n_experts_used = 1;
+  WriteFile(in, llm::BuildSyntheticLlamaGguf(cfg));
+  Parsed source;
+  ASSERT_TRUE(Parse(in, source));
+  const std::string name = "blk.0.ffn_up_exps.weight";
+  std::vector<ImatrixEntry> entries;
+  for (const auto& t : source.gguf.tensors) {
+    if (t.ne[1] == 1u || t.name == "token_embd.weight") continue;
+    ImatrixEntry e{t.name, std::vector<float>(static_cast<size_t>(t.ne[0] * t.ne[2]), 4.0f), 4.0f, {}};
+    if (t.ne[2] == 3u) {
+      e.more_counts = {2.0f, 0.0f};  // the last expert was never used
+      for (size_t i = 0; i < 512u; i += i < 256u ? 8u : 5u) e.sums[i] = 4000.0f;
+    }
+    entries.push_back(e);
+  }
+  WriteFile(matrix, GgufImatrix(entries, 12, "text.txt"));
+  llm::QuantizeOptions options = Options(in, out, "Q4_K_S");
+  options.imatrix = matrix;
+  Parsed q;
+  ASSERT_TRUE(llm::QuantizeGguf(options, nullptr) && Parse(out, q));
+  const auto& before = *source.Find(name);
+  const auto& after = *q.Find(name);
+  ASSERT_TRUE(after.dtype == DataType::Q4_K && after.ne[2] == 3u);
+  const size_t row_bytes = static_cast<size_t>(ComputeRowBytes(after.dtype, 256));
+  std::vector<uint8_t> row(row_bytes);
+  for (size_t r = 0; r < 3u * 256u; ++r) {
+    const size_t expert = r / 256u;
+    std::vector<float> importance(256, expert == 0u ? 1.0f : expert == 1u ? 2.0f : 1.0f);
+    for (size_t i = 0; expert < 2u && i < 512u; i += i < 256u ? 8u : 5u) {
+      if (i / 256u == expert) importance[i % 256u] = expert == 0u ? 1000.0f : 2000.0f;
+    }
+    std::vector<float> values(256);
+    std::memcpy(values.data(), before.data_ptr + r * 1024u, 1024u);
+    ASSERT_TRUE(core::QuantizeRowWithImportance(after.dtype, values.data(), importance.data(), row.data(), 256));
+    ASSERT_TRUE(std::memcmp(row.data(), after.data_ptr + r * row_bytes, row_bytes) == 0);
+  }
+
+  // A matrix with the columns of only one expert belongs to another model.
+  for (ImatrixEntry& e : entries) {
+    if (e.name == name) {
+      e.sums.resize(256);
+      e.more_counts.clear();
+    }
+  }
+  WriteFile(matrix, GgufImatrix(entries, 12, "text.txt"));
+  std::string error;
+  EXPECT_TRUE(!llm::QuantizeGguf(options, &error));
+  EXPECT_TRUE(error.find("another model") != std::string::npos);
 }
 
 TEST_CASE(ImportanceMatrixHoldsMeans) {

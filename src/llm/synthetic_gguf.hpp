@@ -55,6 +55,11 @@ struct SyntheticLlamaConfig {
   std::vector<float> long_rope_factors;
   uint32_t original_context_length = 0;  // 0 = omit
   float rope_attention_factor = 0.0f;    // 0 = omit
+  float yarn_beta_fast = 0.0f;           // 0 = omit
+  float yarn_beta_slow = 0.0f;           // 0 = omit
+  uint32_t n_experts = 0;                // 0 = one FFN in each layer
+  uint32_t n_experts_used = 0;
+  uint32_t n_ff_experts = 0;             // 0 = n_ff
   bool random_norms = false;            // otherwise all norm weights are 1
   int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
   bool causal = true;

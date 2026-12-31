@@ -15,6 +15,8 @@ constexpr Architecture Named(const char* name) {
 constexpr Architecture Llama() {
   Architecture a = Named("llama");
   a.has_window = true;  // Mistral
+  a.experts = Architecture::Experts::Optional;  // Mixtral
+  a.normalized_experts = true;
   return a;
 }
 
@@ -22,6 +24,42 @@ constexpr Architecture Llama() {
 constexpr Architecture Qwen(const char* name) {
   Architecture a = Named(name);
   a.neox_rope = true;
+  return a;
+}
+
+constexpr Architecture Qwen2Moe() {
+  Architecture a = Qwen("qwen2moe");
+  a.experts = Architecture::Experts::Required;
+  a.shared_expert = true;
+  return a;
+}
+
+constexpr Architecture Qwen3Moe() {
+  Architecture a = Qwen("qwen3moe");
+  a.experts = Architecture::Experts::Required;
+  a.normalized_experts = true;
+  return a;
+}
+
+constexpr Architecture Olmoe() {
+  Architecture a = Named("olmoe");
+  a.neox_rope = true;
+  a.experts = Architecture::Experts::Required;
+  a.whole_qk_norm = true;
+  return a;
+}
+
+constexpr Architecture GptOss() {
+  Architecture a = Named("gpt-oss");
+  a.neox_rope = true;
+  a.biases = true;
+  a.experts = Architecture::Experts::Required;
+  a.softmax_after_selection = true;
+  a.clamped_glu = true;
+  a.attention_sinks = true;
+  a.ffn_norm = "post_attention_norm";
+  a.has_window = true;
+  a.window_pattern = 2;
   return a;
 }
 
@@ -123,8 +161,9 @@ constexpr Architecture Cohere2() {
 }
 
 constexpr std::array kArchitectures = {
-    Llama(), Qwen("qwen2"), Qwen("qwen3"), Gemma(), Gemma2(), Gemma3(), Phi3(), StarCoder2(), GptNeoX(), Falcon(), CommandR(), Cohere2(),
-    Encoder("bert"), Encoder("nomic-bert"),
+    Llama(),   Qwen("qwen2"), Qwen("qwen3"), Qwen2Moe(), Qwen3Moe(),      Olmoe(),  GptOss(),
+    Gemma(),   Gemma2(),      Gemma3(),      Phi3(),     StarCoder2(),    GptNeoX(), Falcon(),
+    CommandR(), Cohere2(),    Encoder("bert"), Encoder("nomic-bert"),
 };
 
 }  // namespace
