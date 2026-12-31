@@ -14,6 +14,9 @@ enum class Activation : uint8_t { SiLU, Gelu /* approximated with tanh */, GeluE
 struct Architecture {
   const char* name = "";  // general.architecture
   bool encoder = false;   // each token sees the whole text; only for embeddings
+  // In encoders: norms before the attention and the FFN, as in decoders, and a joint_gate. A window is then half before
+  // the token and half after it.
+  bool pre_norms = false;
   Recurrence recurrence = Recurrence::None;  // if there is one, only the norms below apply
   bool neox_rope = false;
   bool scaled_embeddings = false;  // by sqrt(n_embd)
@@ -56,6 +59,7 @@ struct Architecture {
   bool has_window = false;       // false = ignore the window in the file
   uint32_t default_window = 0;   // 0 = none, unless the file has one
   uint32_t window_pattern = 0;
+  bool window_after_full = false;  // the first one of them sees everything, not the last one
   float window_rope_base = 0.0f;  // the layers with a window have their own RoPE; 0 = the same as the others
   bool window_rope_in_file = true;  // the file can set that base
   bool rope_in_window_only = false;  // the other layers do not know the positions
