@@ -8,6 +8,7 @@ Texts in one batch must also give exactly the same vectors as one after another.
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -42,34 +43,27 @@ def embed_with_litenpu(args, texts, pooling, normalize):
             return [item["embedding"] for item in json.load(f)["data"]]
 
 
-def embed_with_llama(args, pooling):
+@contextlib.contextmanager
+def llama_server(args, options):
+    """Runs llama-server with the reference model and yields its address."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    command = [os.path.join(args.llama_dir, "llama-server"), "-m", args.reference_model or args.model, "--embedding", "--port", str(port),
-               "-c", "2048", "-np", "1", "--no-webui"]
-    if pooling:
-        command += ["--pooling", pooling]
+        base = f"http://127.0.0.1:{s.getsockname()[1]}"
+    command = [os.path.join(args.llama_dir, "llama-server"), "-m", args.reference_model or args.model,
+               "--port", base.rsplit(":", 1)[1], "-c", "2048", "-np", "1", "--no-webui", *options]
     env = dict(os.environ, LD_LIBRARY_PATH=args.llama_dir)
     with tempfile.TemporaryFile() as log:
         server = subprocess.Popen(command, stdout=log, stderr=log, env=env)
         try:
             for _ in range(240):
                 try:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5).close()
+                    urllib.request.urlopen(f"{base}/health", timeout=5).close()
                     break
                 except OSError:
                     if server.poll() is not None:
                         break
                     time.sleep(0.5)
-            result = []
-            for text in TEXTS:
-                body = json.dumps({"content": text, "embd_normalize": -1}).encode()
-                request = urllib.request.Request(f"http://127.0.0.1:{port}/embedding", body,
-                                                 {"Content-Type": "application/json"})
-                with urllib.request.urlopen(request, timeout=120) as reply:
-                    result.append(json.load(reply)[0]["embedding"])
-            return result
+            yield base
         except OSError:
             log.seek(0)
             print(log.read().decode(errors="replace")[-3000:])
@@ -80,6 +74,17 @@ def embed_with_llama(args, pooling):
                 server.wait(10)
             except subprocess.TimeoutExpired:
                 server.kill()
+
+
+def embed_with_llama(args, pooling):
+    result = []
+    with llama_server(args, ["--embedding"] + (["--pooling", pooling] if pooling else [])) as base:
+        for text in TEXTS:
+            body = json.dumps({"content": text, "embd_normalize": -1}).encode()
+            request = urllib.request.Request(f"{base}/embedding", body, {"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=120) as reply:
+                result.append(json.load(reply)[0]["embedding"])
+    return result
 
 
 def length(v):

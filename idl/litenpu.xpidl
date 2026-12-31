@@ -39,6 +39,7 @@ interface IBatchEvalExt;
 interface IBatchGraphExt;
 interface IEmbeddingExt;
 interface IEncoderGraphExt;
+interface IRerankExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -473,6 +474,8 @@ interface IEmbeddingExt : ISupports {
 
   /// The vector of a text of the last Embed that succeeded, with ModelInfo::n_embd values. Fails with ErrNotFound if
   /// that batch had no such sequence or no pooling, and with ErrInvalidArg if out_values is too small.
+  /// For PoolingType::Rank these are not n_embd values but one for each class of the model. The first one says how
+  /// relevant a document is. Its range depends on the model, and higher is better.
   Result GetEmbedding(in int32 seq, in MutableFloatSlice out_values) const;
 
   /// The vector of a token, if the last Embed that succeeded had no pooling. Fails with ErrOutOfRange if there is no
@@ -491,4 +494,13 @@ interface IEncoderGraphExt : ISupports {
 
   /// The Gaussian error linear unit of an F32 tensor, as approximated with tanh.
   Result GELU(in ITensor* x, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IModel.
+[uuid("8f10a100-1111-4000-8000-000000000025")]
+interface IRerankExt : ISupports {
+  /// The text that a reranker scores, for IEmbeddingExt::Embed with PoolingType::Rank: a query and a document, as the
+  /// model expects them. Neither can contain control tokens, whatever it spells. out_tokens has int32 values. Fails
+  /// with ErrNotFound if the model has no way to combine two texts.
+  Result FormatPair(in StringView query, in StringView document, out IBuffer* out_tokens) const;
 };

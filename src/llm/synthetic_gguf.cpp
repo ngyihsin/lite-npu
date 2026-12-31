@@ -211,7 +211,11 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
       tensors.push_back(make_matrix(name + ".weight", cols, rows, cfg.weight_type));
       if (bert) tensors.push_back(make_vec(name + ".bias", rows, 0.0f, true));
     };
-    tensors.push_back(make_matrix("token_types.weight", cfg.n_embd, 2, DataType::F32));
+    if (cfg.single_token_type) {
+      tensors.push_back(make_vec("token_types.weight", cfg.n_embd, 0.0f, true));
+    } else {
+      tensors.push_back(make_matrix("token_types.weight", cfg.n_embd, 2, DataType::F32));
+    }
     if (bert) tensors.push_back(make_matrix("position_embd.weight", cfg.n_embd, cfg.context_length, DataType::F32));
     add_norm("token_embd_norm");
     for (uint32_t l = 0; l < cfg.n_layers; ++l) {
@@ -262,6 +266,17 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   if (!encoder) tensors.push_back(make_vec("output_norm.weight", cfg.n_embd, 1.0f, false));
   if (!cfg.tied_embeddings && !encoder) {
     tensors.push_back(make_matrix("output.weight", cfg.n_embd, vocab_size, cfg.weight_type));
+  }
+
+  if (cfg.n_classes != 0u) {
+    if (cfg.classifier_dense) {
+      tensors.push_back(make_matrix("cls.weight", cfg.n_embd, cfg.n_embd, cfg.weight_type));
+      tensors.push_back(make_vec("cls.bias", cfg.n_embd, 0.0f, true));
+    }
+    RawTensor scores = make_matrix("cls.output.weight", cfg.n_embd, cfg.n_classes, cfg.weight_type);
+    if (cfg.n_classes == 1u) scores.n_dims = 1;
+    tensors.push_back(std::move(scores));
+    if (encoder) tensors.push_back(make_vec("cls.output.bias", cfg.n_classes, 0.0f, true));
   }
 
   constexpr uint64_t kAlign = 32;
@@ -323,6 +338,19 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   w.WriteKvI32("tokenizer.ggml.eos_token_id", cfg.eos_token_id);
   ++n_kv;
 
+  if (!cfg.classifier_activation.empty()) {
+    w.WriteKvString(arch + ".classifier.activation", cfg.classifier_activation);
+    ++n_kv;
+  }
+  if (!cfg.rerank_template.empty()) {
+    w.WriteKvString("tokenizer.chat_template.rerank", cfg.rerank_template);
+    ++n_kv;
+  }
+  if (cfg.separator_token_id >= 0) {
+    w.WriteKvI32("tokenizer.ggml.seperator_token_id", cfg.separator_token_id);
+    w.WriteKvBool("tokenizer.ggml.add_sep_token", true);
+    n_kv += 2u;
+  }
   if (!cfg.chat_template.empty()) {
     w.WriteKvString("tokenizer.chat_template", cfg.chat_template);
     ++n_kv;

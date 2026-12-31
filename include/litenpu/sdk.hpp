@@ -291,9 +291,49 @@ inline xpcom::Result TokenizeText(IModel* model, xpcom::StringView text, std::ve
   return xpcom::Result::Ok;
 }
 
+// The result of IEmbeddingExt::Embed for each text, with as many texts at once as fit into the context. n_values is how
+// many each has. Everything else is as for EmbedTexts.
+inline xpcom::Result EmbedTokens(IInferenceContext* ctx,
+                                 const std::vector<std::vector<int32_t>>& texts,
+                                 uint32_t max_sequences,
+                                 EmbeddingParams params,
+                                 uint32_t n_values,
+                                 std::vector<std::vector<float>>& out_values) {
+  out_values.clear();
+  auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx);
+  auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx);
+  if (!embed || !cache) return xpcom::Result::ErrNoInterface;
+  if (max_sequences == 0u) return xpcom::Result::ErrInvalidArg;
+  KvCacheStats stats{};
+  XPCOM_TRY(cache->GetKvCacheStats(&stats));
+  const size_t room = stats.max_seq_len - stats.used_cells;
+  for (const std::vector<int32_t>& text : texts) {
+    if (text.empty()) return xpcom::Result::ErrInvalidArg;
+    if (text.size() > room) return xpcom::Result::ErrOutOfRange;
+  }
+  std::vector<std::vector<float>> result(texts.size());
+  Batch batch;
+  for (size_t next = 0; next < texts.size();) {
+    const size_t first = next;
+    batch.Clear();
+    while (next < texts.size() && next - first < max_sequences && batch.Size() + texts[next].size() <= room) {
+      for (int32_t token : texts[next]) batch.Add(token, static_cast<int32_t>(next - first));
+      ++next;
+    }
+    BatchDesc desc = batch.Get();
+    XPCOM_TRY(embed->Embed(&desc, &params));
+    for (size_t i = first; i < next; ++i) {
+      result[i].resize(n_values);
+      XPCOM_TRY(embed->GetEmbedding(static_cast<int32_t>(i - first), MutableFloatSlice(result[i].data(), n_values)));
+    }
+  }
+  out_values = std::move(result);
+  return xpcom::Result::Ok;
+}
+
 // Makes one vector for each text, with as many texts at once as fit into the context. max_sequences is the one of its
-// ContextExParams. Fails with ErrInvalidArg for an empty text or without pooling, and with ErrOutOfRange for a text
-// that is longer than the free part of the KV cache.
+// ContextExParams. Fails with ErrInvalidArg for an empty text, without pooling, or for PoolingType::Rank, and with
+// ErrOutOfRange for a text that is too long for the free part of the context or for the model.
 inline xpcom::Result EmbedTexts(IInferenceContext* ctx,
                                 IModel* model,
                                 const std::vector<std::string>& texts,
@@ -303,40 +343,52 @@ inline xpcom::Result EmbedTexts(IInferenceContext* ctx,
   out_embeddings.clear();
   XPCOM_ENSURE_ARG_POINTER(model);
   auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx);
-  auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx);
-  if (!embed || !cache) return xpcom::Result::ErrNoInterface;
+  if (!embed) return xpcom::Result::ErrNoInterface;
   ModelInfo info{};
-  KvCacheStats stats{};
   PoolingType pooling = params.pooling;
   XPCOM_TRY(model->GetModelInfo(&info));
-  XPCOM_TRY(cache->GetKvCacheStats(&stats));
   if (pooling == PoolingType::Default) XPCOM_TRY(embed->GetDefaultPooling(&pooling));
-  if (pooling == PoolingType::None || max_sequences == 0u) return xpcom::Result::ErrInvalidArg;
-
+  if (pooling == PoolingType::None || pooling == PoolingType::Rank) return xpcom::Result::ErrInvalidArg;
   std::vector<std::vector<int32_t>> tokens(texts.size());
-  for (size_t i = 0; i < texts.size(); ++i) {
-    XPCOM_TRY(TokenizeText(model, texts[i], tokens[i]));
-    if (tokens[i].empty()) return xpcom::Result::ErrInvalidArg;
-    if (tokens[i].size() > stats.max_seq_len - stats.used_cells) return xpcom::Result::ErrOutOfRange;
-  }
-  std::vector<std::vector<float>> result(texts.size());
-  Batch batch;
-  for (size_t next = 0; next < texts.size();) {
-    const size_t first = next;
-    batch.Clear();
-    while (next < texts.size() && next - first < max_sequences &&
-           batch.Size() + tokens[next].size() <= stats.max_seq_len - stats.used_cells) {
-      for (int32_t token : tokens[next]) batch.Add(token, static_cast<int32_t>(next - first));
-      ++next;
-    }
-    BatchDesc desc = batch.Get();
-    XPCOM_TRY(embed->Embed(&desc, &params));
-    for (size_t i = first; i < next; ++i) {
-      result[i].resize(info.n_embd);
-      XPCOM_TRY(embed->GetEmbedding(static_cast<int32_t>(i - first), MutableFloatSlice(result[i].data(), info.n_embd)));
-    }
-  }
-  out_embeddings = std::move(result);
+  for (size_t i = 0; i < texts.size(); ++i) XPCOM_TRY(TokenizeText(model, texts[i], tokens[i]));
+  return EmbedTokens(ctx, tokens, max_sequences, params, info.n_embd, out_embeddings);
+}
+
+// The tokens of a query and a document, as a reranker expects them.
+inline xpcom::Result TokenizePair(IModel* model,
+                                  xpcom::StringView query,
+                                  xpcom::StringView document,
+                                  std::vector<int32_t>& out_tokens) {
+  out_tokens.clear();
+  XPCOM_ENSURE_ARG_POINTER(model);
+  auto rerank = xpcom::QueryInterface<IRerankExt>(model);
+  if (!rerank) return xpcom::Result::ErrNoInterface;
+  xpcom::ComPtr<xpcom::IBuffer> buffer;
+  XPCOM_TRY(rerank->FormatPair(query, document, buffer.Put()));
+  out_tokens.resize(buffer->Size() / sizeof(int32_t));
+  if (!out_tokens.empty()) std::memcpy(out_tokens.data(), buffer->Data(), out_tokens.size() * sizeof(int32_t));
+  return xpcom::Result::Ok;
+}
+
+// Scores how relevant each document is for the query. Higher is better, and the range depends on the model. Fails with
+// ErrNotImplemented if the model is not a reranker, and otherwise like EmbedTexts.
+inline xpcom::Result Rerank(IInferenceContext* ctx,
+                            IModel* model,
+                            const std::string& query,
+                            const std::vector<std::string>& documents,
+                            uint32_t max_sequences,
+                            std::vector<float>& out_scores) {
+  out_scores.clear();
+  XPCOM_ENSURE_ARG_POINTER(model);
+  ModelInfo info{};
+  XPCOM_TRY(model->GetModelInfo(&info));
+  std::vector<std::vector<int32_t>> tokens(documents.size());
+  for (size_t i = 0; i < documents.size(); ++i) XPCOM_TRY(TokenizePair(model, query, documents[i], tokens[i]));
+  EmbeddingParams params{};
+  params.pooling = PoolingType::Rank;
+  std::vector<std::vector<float>> values;
+  XPCOM_TRY(EmbedTokens(ctx, tokens, max_sequences, params, info.n_embd, values));
+  for (const std::vector<float>& v : values) out_scores.push_back(v[0]);
   return xpcom::Result::Ok;
 }
 

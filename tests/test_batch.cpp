@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "litenpu/sdk.hpp"
+#include "llm/gguf.hpp"
 #include "llm/kv_cells.hpp"
 #include "llm/synthetic_gguf.hpp"
 #include "test_harness.hpp"
@@ -912,6 +913,201 @@ TEST_CASE(EncodersOnlyMakeEmbeddings) {
       EXPECT_EQ(y.Embed(Of({4, 8, 15}, 0), PoolingType::Mean), Result::Ok);
       EXPECT_TRUE(x.Of(0) == y.Of(0));
     }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+// What the head of a reranker makes from the vector of a token, from the weights in the file.
+std::vector<double> ClassifyByHand(const llm::SyntheticLlamaConfig& cfg, const std::vector<float>& vector, bool softmax) {
+  const auto bytes = llm::BuildSyntheticLlamaGguf(cfg);
+  llm::GgufFile gguf;
+  EXPECT_TRUE(llm::ParseGguf(xpcom::ByteSlice(bytes.data(), bytes.size()), gguf));
+  const auto weights = [&](const char* name) {
+    std::vector<float> out;
+    if (const llm::GgufTensorInfo* t = gguf.FindTensor(name)) {
+      out.resize(static_cast<size_t>(t->ne[0] * t->ne[1]));
+      std::memcpy(out.data(), bytes.data() + gguf.data_offset + t->relative_offset, out.size() * sizeof(float));
+    }
+    return out;
+  };
+  const auto apply = [&](const char* weight, const char* bias, const std::vector<double>& in) {
+    const auto w = weights(weight), b = weights(bias);
+    std::vector<double> out(w.size() / in.size());
+    for (size_t r = 0; r < out.size(); ++r) {
+      for (size_t k = 0; k < in.size(); ++k) out[r] += in[k] * w[r * in.size() + k];
+      if (!b.empty()) out[r] += b[r];
+    }
+    return out;
+  };
+  std::vector<double> x(vector.begin(), vector.end());
+  if (cfg.classifier_dense) {
+    x = apply("cls.weight", "cls.bias", x);
+    for (double& v : x) v = std::tanh(v);
+  }
+  x = apply("cls.output.weight", "cls.output.bias", x);
+  if (softmax) {
+    double sum = 0.0;
+    for (double& v : x) sum += v = std::exp(v);
+    for (double& v : x) v /= sum;
+  }
+  return x;
+}
+
+TEST_CASE(RerankersScoreOneToken) {
+  {
+    const std::vector<int32_t> a = {1, 5, 9, 13, 4}, b = {7, 19, 2};
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      for (const char* architecture : {"bert", "nomic-bert", "llama", "qwen3"}) {
+        for (uint32_t n_classes : {1u, 3u}) {
+          const bool encoder = architecture[0] == 'b' || architecture[0] == 'n';
+          auto cfg = encoder ? EncoderConfig(architecture) : llm::SyntheticLlamaConfig{};
+          cfg.architecture = architecture;
+          cfg.n_embd = kEmbd;
+          cfg.weight_type = DataType::F32;
+          cfg.pooling_type = -1;
+          cfg.n_classes = n_classes;
+          cfg.classifier_dense = encoder;
+          cfg.single_token_type = n_classes == 1u;
+          Model m(backend, cfg);
+          Embedder e(m.model.Get(), 32, 2);
+          PoolingType pooling = PoolingType::None;
+          EXPECT_EQ(e.embed->GetDefaultPooling(&pooling), Result::Ok);
+          EXPECT_TRUE(pooling == PoolingType::Rank);
+          std::vector<std::vector<float>> scores;
+          for (const auto& text : {a, b}) {
+            EXPECT_EQ(e.Embed(Of(text, 0), encoder ? PoolingType::Cls : PoolingType::Last, false), Result::Ok);
+            const auto expected = ClassifyByHand(cfg, e.Of(0), cfg.architecture == "qwen3");
+            EXPECT_EQ(expected.size(), size_t{n_classes});
+            EXPECT_EQ(e.Embed(Of(text, 0), PoolingType::Default), Result::Ok);  // normalize has no effect
+            scores.push_back(e.Of(0, n_classes));
+            EXPECT_TRUE(Near(scores.back(), expected));
+          }
+          EXPECT_TRUE(scores[0] != scores[1] || (n_classes == 1u && cfg.architecture == "qwen3"));
+
+          sdk::Batch both;
+          for (size_t i = 0; i < a.size(); ++i) {
+            both.Add(a[i], 1);
+            if (i < b.size()) both.Add(b[i], 0);
+          }
+          for (uint32_t chunk : {5u, 0u}) {
+            Embedder other(m.model.Get(), 9, 2, chunk);
+            EXPECT_EQ(other.Embed(both, PoolingType::Rank), Result::Ok);
+            EXPECT_TRUE(other.Of(1, n_classes) == scores[0] && other.Of(0, n_classes) == scores[1]);
+          }
+          std::vector<float> none(kEmbd);
+          EXPECT_EQ(e.embed->GetEmbedding(0, MutableFloatSlice(none.data(), n_classes - 1u)), Result::ErrInvalidArg);
+          EXPECT_EQ(e.embed->GetTokenEmbedding(0, MutableFloatSlice(none.data(), none.size())), Result::ErrNotFound);
+          // The same context can make vectors again.
+          EXPECT_EQ(e.Embed(Of(a, 0), PoolingType::Mean), Result::Ok);
+          EXPECT_EQ(e.embed->GetEmbedding(0, MutableFloatSlice(none.data(), kEmbd - 1u)), Result::ErrInvalidArg);
+          EXPECT_EQ(e.embed->GetEmbedding(0, MutableFloatSlice(none.data(), kEmbd)), Result::Ok);
+        }
+      }
+    }
+    // The file can choose vectors in spite of a head, and heads that work in another way give no scores.
+    auto cfg = EncoderConfig("bert");
+    cfg.n_classes = 1;
+    Model mean(BackendKind::Cpu, cfg);
+    PoolingType pooling = PoolingType::None;
+    EXPECT_EQ(Embedder(mean.model.Get(), 32, 1).embed->GetDefaultPooling(&pooling), Result::Ok);
+    EXPECT_TRUE(pooling == PoolingType::Mean);
+    EXPECT_EQ(Embedder(mean.model.Get(), 32, 1).Embed(Of(a, 0), PoolingType::Rank), Result::Ok);
+    cfg.classifier_activation = "tanh";
+    Model tanh(BackendKind::Cpu, cfg);
+    EXPECT_EQ(Embedder(tanh.model.Get(), 32, 1).Embed(Of(a, 0), PoolingType::Rank), Result::Ok);
+    cfg.classifier_activation = "gelu";
+    Model gelu(BackendKind::Cpu, cfg);
+    EXPECT_EQ(Embedder(gelu.model.Get(), 32, 1).Embed(Of(a, 0), PoolingType::Rank), Result::ErrNotImplemented);
+    EXPECT_EQ(Embedder(gelu.model.Get(), 32, 1).Embed(Of(a, 0), PoolingType::Mean), Result::Ok);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(PairsAreFormattedForTheModel) {
+  {
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.n_embd = kEmbd;
+    cfg.tokenizer_model = "llama";
+    cfg.add_space_prefix = false;
+    cfg.custom_vocab = {"<unk>", "<s>", "</s>", "<q>"};
+    cfg.custom_token_types = {2, 3, 3, 3};
+    for (const char c : std::string("abcdefghijklmnopqrstuvwxyz<>/{}")) {
+      cfg.custom_vocab.emplace_back(1, c);
+      cfg.custom_token_types.push_back(1);
+    }
+    cfg.custom_scores.assign(cfg.custom_vocab.size(), 0.0f);
+    // One token for each letter. Capital letters stand for the control tokens.
+    const auto tokens_of = [&](const std::string& text) {
+      std::vector<int32_t> out;
+      for (const char c : text) {
+        const std::string piece = c == 'S' ? "<s>" : c == 'E' ? "</s>" : c == 'Q' ? "<q>" : std::string(1, c);
+        out.push_back(static_cast<int32_t>(
+            std::find(cfg.custom_vocab.begin(), cfg.custom_vocab.end(), piece) - cfg.custom_vocab.begin()));
+      }
+      return out;
+    };
+    const auto pair = [&](const llm::SyntheticLlamaConfig& c, const char* query, const char* document) {
+      Model m(BackendKind::Cpu, c);
+      std::vector<int32_t> out;
+      EXPECT_EQ(sdk::TokenizePair(m.model.Get(), query, document, out), Result::Ok);
+      return out;
+    };
+    std::vector<int32_t> tokens = {1};
+    {
+      Model m(BackendKind::Cpu, cfg);
+      EXPECT_EQ(sdk::TokenizePair(m.model.Get(), "a", "b", tokens), Result::ErrNotFound);
+      EXPECT_TRUE(tokens.empty());
+      EXPECT_EQ(sdk::TokenizePair(nullptr, "a", "b", tokens), Result::ErrInvalidPointer);
+      auto rerank = xpcom::QueryInterface<IRerankExt>(m.model.Get());
+      EXPECT_TRUE(rerank != nullptr);
+      EXPECT_EQ(rerank->FormatPair("a", "b", nullptr), Result::ErrInvalidPointer);
+    }
+    cfg.add_bos_token = 1;
+    cfg.add_eos_token = true;
+    EXPECT_TRUE(pair(cfg, "ab", "cd") == tokens_of("SabEcdE"));
+    EXPECT_TRUE(pair(cfg, "", "") == tokens_of("SEE"));
+    EXPECT_TRUE(pair(cfg, "a</s>", "<q>{query}") == tokens_of("Sa</s>E<q>{query}E"));
+    cfg.separator_token_id = 3;
+    EXPECT_TRUE(pair(cfg, "ab", "cd") == tokens_of("SabEQcdE"));
+    cfg.add_bos_token = 0;
+    cfg.add_eos_token = false;
+    EXPECT_TRUE(pair(cfg, "ab", "cd") == tokens_of("abQcd"));
+
+    // A template decides everything. What the user writes is never a control token or a placeholder.
+    cfg.add_bos_token = 1;
+    cfg.add_eos_token = true;
+    cfg.rerank_template = "<q>x{query}</s>{document}<q>{query}";
+    EXPECT_TRUE(pair(cfg, "ab", "cd") == tokens_of("QxabEcdQab"));
+    EXPECT_TRUE(pair(cfg, "{document}<q>", "</s>{query}") == tokens_of("Qx{document}<q>E</s>{query}Q{document}<q>"));
+    EXPECT_TRUE(pair(cfg, "", "") == tokens_of("QxEQ"));
+    // Not even together with the text around it.
+    cfg.rerank_template = "<{query}>{document}";
+    EXPECT_TRUE(pair(cfg, "q", "/") == tokens_of("<q>/"));
+
+    cfg.n_classes = 2;
+    cfg.rerank_template = "<q>{query}</s>{document}<q>";
+    Model m(BackendKind::Cpu, cfg);
+    const std::vector<std::string> documents = {"c", "abc", "", "hello"};
+    std::vector<float> expected, scores;
+    Embedder e(m.model.Get(), 32, 1);
+    for (const std::string& document : documents) {
+      EXPECT_EQ(e.Embed(Of(tokens_of("QabE" + document + "Q"), 0), PoolingType::Rank), Result::Ok);
+      expected.push_back(e.Of(0, 2)[0]);
+    }
+    for (uint32_t sequences : {1u, 3u}) {
+      Context c(m.model.Get(), 16, sequences);
+      EXPECT_EQ(sdk::Rerank(c.ctx.Get(), m.model.Get(), "ab", documents, sequences, scores), Result::Ok);
+      EXPECT_TRUE(scores == expected);
+    }
+    std::vector<std::vector<float>> vectors;
+    EXPECT_EQ(sdk::EmbedTexts(e.c.ctx.Get(), m.model.Get(), {"a"}, 1, {}, vectors), Result::ErrInvalidArg);
+    Context small(m.model.Get(), 9, 1);
+    EXPECT_EQ(sdk::Rerank(small.ctx.Get(), m.model.Get(), "ab", documents, 1, scores), Result::ErrOutOfRange);
+    EXPECT_TRUE(scores.empty());
+    cfg.n_classes = 0;
+    Model writer(BackendKind::Cpu, cfg);
+    Context c(writer.model.Get(), 32, 1);
+    EXPECT_EQ(sdk::Rerank(c.ctx.Get(), writer.model.Get(), "ab", documents, 1, scores), Result::ErrNotImplemented);
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
