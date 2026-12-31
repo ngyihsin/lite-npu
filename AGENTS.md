@@ -59,7 +59,6 @@ These come from [pstack](https://github.com/cursor/plugins/tree/main/pstack/skil
 | Claude Code | `~/.claude/skills` |
 | Codex, Antigravity | `.agents/skills` in your checkout |
 
-
 | When | Skill | Role |
 | :--- | :--- | :--- |
 | Before posting a design | `architect` | Developer |

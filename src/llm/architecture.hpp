@@ -5,12 +5,16 @@
 
 namespace litenpu::llm {
 
+// The layers of models that keep a state for each sequence instead of a KV cache. See recurrent.hpp.
+enum class Recurrence : uint8_t { None, Mamba, Mamba2, Rwkv7 };
+
 enum class Activation : uint8_t { SiLU, Gelu /* approximated with tanh */, GeluErf };
 
 // What is special about a model architecture. Everything else is as in Llama. A file can change most of the numbers.
 struct Architecture {
   const char* name = "";  // general.architecture
   bool encoder = false;   // each token sees the whole text; only for embeddings
+  Recurrence recurrence = Recurrence::None;  // if there is one, only the norms below apply
   bool neox_rope = false;
   bool scaled_embeddings = false;  // by sqrt(n_embd)
   bool post_norms = false;         // also a norm after the attention and one after the FFN

@@ -24,6 +24,7 @@
 #include "llm/chat_reply.hpp"
 #include "llm/chat_template.hpp"
 #include "llm/kv_cells.hpp"
+#include "llm/recurrent.hpp"
 #include "llm/sampler.hpp"
 #include "llm/sampler_chain.hpp"
 #include "llm/tool_grammar.hpp"
@@ -144,6 +145,7 @@ struct LoadedModelData {
   uint32_t value_dim = 0;  // of the cached values; 0 = there are none
   uint32_t cache_heads = 0;
   LatentSizes latent;
+  llm::RecurrentModel recurrent;  // only if the architecture is one
   uint32_t rope_n_dims = 0;
   RopeFrequencies rope;
   RopeFrequencies window_rope;  // of the layers with a window
@@ -266,6 +268,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   xpcom::Result InitKvCache() {
     if (model_->encoder) return xpcom::Result::Ok;  // needs neither a cache nor logits
+    if (IsRecurrent()) {
+      // Each sequence has a row, and those in a batch need a new one until it is done. So do the texts of Embed.
+      logits_.assign(model_->info.vocab_size, 0.0f);
+      return states_.Allocate(model_->device.Get(), model_->recurrent, cells_.SequenceCount(),
+                              size_t{2} * params_.max_sequences);
+    }
     const uint32_t head_dim = model_->head_dim;
     const uint32_t n_kv = model_->cache_heads;
     const uint32_t max_seq = std::max(params_.max_seq_len, 1u);
@@ -300,6 +308,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         XPCOM_TRY(t->WriteData(xpcom::ByteSlice(zeros.data(), zeros.size())));
       }
     }
+    std::fill(states_.GetRows().begin(), states_.GetRows().end(), -1);
     cells_.Clear();
     batch_rows_.clear();
     std::fill(logits_.begin(), logits_.end(), 0.0f);
@@ -429,7 +438,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (model_->encoder) {
         XPCOM_TRY(EvalTexts(batch, texts, add));
       } else {
-        Rollback free_cells(cells_);  // also after success
+        Rollback free_cells(cells_, states_);  // also after success
         XPCOM_TRY(EvalAll(batch, OutputKind::Hidden, add));
       }
 
@@ -477,14 +486,19 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   XPCOM_METHOD_IMPL(xpcom::Result) SeqRemove(int32_t seq, int32_t p0, int32_t p1) override {
     if (!IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
-    cells_.Remove(static_cast<size_t>(seq), p0, RangeEnd(p1));
-    return xpcom::Result::Ok;
+    return RemoveTokens(static_cast<size_t>(seq), p0, RangeEnd(p1));
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) SeqCopy(int32_t src, int32_t dst, int32_t p0, int32_t p1) override {
     if (!IsSequence(src) || !IsSequence(dst)) return xpcom::Result::ErrInvalidArg;
     return Guard([&] {
-      cells_.Copy(static_cast<size_t>(src), static_cast<size_t>(dst), p0, RangeEnd(p1));
+      const size_t from = static_cast<size_t>(src), to = static_cast<size_t>(dst);
+      if (IsRecurrent()) {
+        const int64_t end = std::max(cells_.Get(from).End(), cells_.Get(to).End());
+        if (p0 > 0 || RangeEnd(p1) < end) return xpcom::Result::ErrNotImplemented;
+      }
+      cells_.Copy(from, to, p0, RangeEnd(p1));
+      if (IsRecurrent()) states_.GetRows()[to] = states_.GetRows()[from];
       return xpcom::Result::Ok;
     });
   }
@@ -492,11 +506,16 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   XPCOM_METHOD_IMPL(xpcom::Result) SeqKeep(int32_t seq) override {
     if (!IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
     cells_.Keep(static_cast<size_t>(seq));
+    std::vector<int32_t>& rows = states_.GetRows();
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (i != static_cast<size_t>(seq)) rows[i] = -1;
+    }
     return xpcom::Result::Ok;
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) SeqShift(int32_t seq, int32_t p0, int32_t p1, int32_t delta) override {
     if (!IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
+    if (IsRecurrent()) return xpcom::Result::ErrNotImplemented;
     return Guard([&] { return Shift(static_cast<size_t>(seq), p0, RangeEnd(p1), delta); });
   }
 
@@ -601,8 +620,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
                s.positions[common] == static_cast<int32_t>(common)) {
           ++common;
         }
+        if (IsRecurrent() && common != s.Size()) common = 0;  // a state can't go back
       }
-      cells_.Truncate(0, common);
+      XPCOM_TRY(RemoveTokens(0, common == 0u ? 0 : cells_.Get(0).positions[common - 1u] + int64_t{1}, RangeEnd(-1)));
       reused_tokens_ = static_cast<uint32_t>(common);
       total_reused_tokens_ += common;
 
@@ -670,13 +690,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   XPCOM_METHOD_IMPL(xpcom::Result) TruncateKvCache(uint32_t new_pos) override {
     if (new_pos > Position()) return xpcom::Result::ErrOutOfRange;
-    cells_.Remove(0, new_pos, RangeEnd(-1));
-    return xpcom::Result::Ok;
+    return RemoveTokens(0, new_pos, RangeEnd(-1));
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) ShiftKvCache(uint32_t keep_n, uint32_t discard_n) override {
     if (keep_n > Position() || discard_n > Position() - keep_n) return xpcom::Result::ErrOutOfRange;
     if (discard_n == 0u) return xpcom::Result::Ok;
+    if (IsRecurrent()) return xpcom::Result::ErrNotImplemented;
     return Guard([&] {
       // Before anything is dropped: is there room for copies of what other sequences use too?
       const llm::KvCells::Sequence& s = cells_.Get(0);
@@ -705,6 +725,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     s.used_cells = static_cast<uint32_t>(params_.max_seq_len - cells_.FreeCount());
     s.last_reused_tokens = reused_tokens_;
     s.total_reused_tokens = total_reused_tokens_;
+    s.allocated_bytes = states_.ByteSize();
     for (const LayerKv& kv : kv_cache_) {
       for (ITensor* t : {kv.k.Get(), kv.v.Get()}) {
         if (t == nullptr) continue;
@@ -718,7 +739,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   // The state is a StateHeader, the token IDs, the logits, and for each layer the used rows of the key cache
-  // and of the value cache.
+  // and of the value cache. Recurrent models have the states of the layers instead of these rows.
   XPCOM_METHOD_IMPL(xpcom::Result) SaveState(xpcom::IBuffer** out_state) const override {
     XPCOM_ENSURE_ARG_POINTER(out_state);
     *out_state = nullptr;
@@ -779,7 +800,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       }
 
       cells_.Truncate(0, 0);
-      Rollback rollback(cells_);  // in case writing fails half way
+      if (IsRecurrent()) states_.GetRows()[0] = -1;
+      Rollback rollback(cells_, states_);  // in case writing fails half way
+      if (IsRecurrent() && !tokens.empty()) {
+        const int32_t row = states_.FindFree({});
+        if (row < 0) return xpcom::Result::ErrFailure;
+        states_.GetRows()[0] = row;
+      }
       for (size_t i = 0; i < tokens.size(); ++i) cells_.Append(0, tokens[i], static_cast<int32_t>(i));
       XPCOM_TRY(ForEachUsedCache([&](ITensor* rows, size_t size) {
         XPCOM_TRY(rows->WriteData(xpcom::ByteSlice(at, size)));
@@ -819,18 +846,25 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   // Takes back what is added to the sequences after it was made.
   class Rollback {
    public:
-    explicit Rollback(llm::KvCells& cells) : cells_(cells), sizes_(cells.SequenceCount()) {
+    Rollback(llm::KvCells& cells, llm::SequenceStates& states)
+        : cells_(cells), states_(states), rows_(states.GetRows()), sizes_(cells.SequenceCount()) {
       for (size_t seq = 0; seq < sizes_.size(); ++seq) sizes_[seq] = cells.Get(seq).Size();
     }
     ~Rollback() {
-      for (size_t seq = 0; seq < sizes_.size() && !cancelled_; ++seq) cells_.Truncate(seq, sizes_[seq]);
+      if (cancelled_) return;
+      for (size_t seq = 0; seq < sizes_.size(); ++seq) cells_.Truncate(seq, sizes_[seq]);
+      states_.GetRows().swap(rows_);
     }
     Rollback(const Rollback&) = delete;
     Rollback& operator=(const Rollback&) = delete;
     void Cancel() noexcept { cancelled_ = true; }
+    // Where the states of the sequences were. They stay as they are until this is gone.
+    const llm::SequenceStates::Rows& OldRows() const noexcept { return rows_; }
 
    private:
     llm::KvCells& cells_;
+    llm::SequenceStates& states_;
+    llm::SequenceStates::Rows rows_;
     std::vector<size_t> sizes_;
     bool cancelled_ = false;
   };
@@ -844,6 +878,21 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     } catch (...) {
       return xpcom::Result::ErrFailure;
     }
+  }
+
+  bool IsRecurrent() const noexcept { return model_->recurrent.kind != llm::Recurrence::None; }
+
+  // Removes a range of positions. The states of recurrent models can only lose all tokens, or none.
+  xpcom::Result RemoveTokens(size_t seq, int64_t begin, int64_t end) noexcept {
+    if (IsRecurrent()) {
+      const llm::KvCells::Sequence& s = cells_.Get(seq);
+      const size_t first = s.CountBefore(begin), last = s.CountBefore(end);
+      if (first >= last) return xpcom::Result::Ok;
+      if (last - first != s.Size()) return xpcom::Result::ErrNotImplemented;
+      states_.GetRows()[seq] = -1;
+    }
+    cells_.Remove(seq, begin, end);
+    return xpcom::Result::Ok;
   }
 
   uint32_t Position() const noexcept { return static_cast<uint32_t>(cells_.Get(0).End()); }
@@ -919,16 +968,50 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     last_graphs_ = 0;
     last_fused_ops_ = 0;
     last_dsp_cycles_ = 0;
-    Rollback rollback(cells_);
+    Rollback rollback(cells_, states_);
     for (BatchToken& t : batch) {
       t.index = cells_.Get(t.seq).Size();
       cells_.Append(t.seq, t.id, t.position);
     }
     const size_t limit = params_.max_ubatch_tokens > 0u ? params_.max_ubatch_tokens : batch.size();
     for (size_t at = 0; at < batch.size(); at += limit) {
-      XPCOM_TRY(EvalChunk(batch.data() + at, static_cast<uint32_t>(std::min(limit, batch.size() - at)), kind, take));
+      const BatchToken* chunk = batch.data() + at;
+      const auto n = static_cast<uint32_t>(std::min(limit, batch.size() - at));
+      if (!IsRecurrent()) {
+        XPCOM_TRY(EvalChunk(chunk, n, kind, take, {}));
+        continue;
+      }
+      // The tokens of each sequence must follow each other.
+      std::vector<BatchToken> sorted(chunk, chunk + n);
+      std::stable_sort(sorted.begin(), sorted.end(),
+                       [](const BatchToken& a, const BatchToken& b) { return a.seq < b.seq; });
+      std::vector<int32_t> state_runs;
+      XPCOM_TRY(ListStateRuns(sorted, rollback.OldRows(), state_runs));
+      XPCOM_TRY(EvalChunk(sorted.data(), n, kind, take, state_runs));
     }
     rollback.Cancel();
+    return xpcom::Result::Ok;
+  }
+
+  // Moves the sequences of a chunk to new states. The first chunk of a batch reads the old ones, which stay as they are
+  // in case the batch fails. The others change the new ones in place. out_runs is as in SequenceStateParams.
+  xpcom::Result ListStateRuns(const std::vector<BatchToken>& tokens,
+                              const llm::SequenceStates::Rows& old_rows,
+                              std::vector<int32_t>& out_runs) {
+    std::vector<int32_t>& rows = states_.GetRows();
+    for (size_t first = 0; first < tokens.size();) {
+      const size_t seq = tokens[first].seq;
+      size_t last = first;
+      while (last < tokens.size() && tokens[last].seq == seq) ++last;
+      const int32_t read = rows[seq];
+      if (read < 0 || read == old_rows[seq]) {
+        const int32_t free = states_.FindFree(old_rows);
+        if (free < 0) return xpcom::Result::ErrFailure;
+        rows[seq] = free;
+      }
+      out_runs.insert(out_runs.end(), {static_cast<int32_t>(last - first), read, rows[seq]});
+      first = last;
+    }
     return xpcom::Result::Ok;
   }
 
@@ -985,8 +1068,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
-  // Computes some tokens that already have their cells.
-  xpcom::Result EvalChunk(const BatchToken* batch, uint32_t n_tok, OutputKind kind, const OutputFn& take) {
+  // Computes some tokens that already have their cells. state_runs is only for recurrent models.
+  xpcom::Result EvalChunk(const BatchToken* batch,
+                          uint32_t n_tok,
+                          OutputKind kind,
+                          const OutputFn& take,
+                          const std::vector<int32_t>& state_runs) {
     const ModelInfo& mi = model_->info;
     const uint32_t head_dim = model_->head_dim;
     const LatentSizes& latent = model_->latent;
@@ -1014,12 +1101,16 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         new_cells.push_back({cell, 1u});
       }
     }
+    if (IsRecurrent()) {  // the tokens are sorted by sequence, but the results must be in the order of the batch
+      std::stable_sort(outputs.begin(), outputs.end(),
+                       [&](int32_t a, int32_t b) { return batch[a].output < batch[b].output; });
+    }
     xpcom::ComPtr<ITensor> tok_tensor;
     XPCOM_TRY(upload(ids, TensorDesc::Make1D(DataType::I32, n_tok), tok_tensor));
 
     // A single text whose cells are in order needs no lists.
     const int32_t start_pos = batch[0].position;
-    const bool simple = IsSimple(batch, n_tok);
+    const bool simple = IsRecurrent() || IsSimple(batch, n_tok);
     xpcom::ComPtr<IBatchGraphExt> lists;
     xpcom::ComPtr<ITensor> positions, runs;
     xpcom::ComPtr<ITensor> rows[2];  // without and with the window
@@ -1199,7 +1290,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       h = std::move(scaled);
     }
 
-    for (uint32_t l = 0; l < mi.n_layers; ++l) {
+    if (IsRecurrent()) {
+      xpcom::ComPtr<ITensor> state_list;
+      XPCOM_TRY(upload(state_runs, TensorDesc::Make2D(DataType::I32, 3, state_runs.size() / 3u), state_list));
+      XPCOM_TRY(llm::BuildRecurrentLayers(graph.Get(), dev, model_->recurrent, states_, state_list.Get(), n_tok, h));
+    }
+    for (uint32_t l = 0; l < model_->layers.size(); ++l) {  // recurrent models have none here
       const LayerWeights& lw = model_->layers[l];
 
       // Attention RMSNorm + scale (automatically fused into HTP_OP_RMS_NORM_MUL on Hexagon).
@@ -1391,7 +1487,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
       const uint32_t first = static_cast<uint32_t>(outputs.front());
       const uint32_t n_out = static_cast<uint32_t>(outputs.size());
-      if (static_cast<uint32_t>(outputs.back()) - first + 1u == n_out) {
+      bool in_order = true;
+      for (uint32_t i = 0; i < n_out; ++i) in_order = in_order && static_cast<uint32_t>(outputs[i]) == first + i;
+      if (in_order) {
         // Zero-copy slice of the hidden states [n_embd, n_out].
         TensorDesc slice = TensorDesc::Make2D(DataType::F32, mi.n_embd, n_out);
         slice.byte_offset = static_cast<uint64_t>(first) * mi.n_embd * sizeof(float);
@@ -1656,6 +1754,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     // Tells apart models of the same shape, such as two fine-tunes, by hashing some of their weights (FNV-1a).
     out.model_id = 14695981039346656037ull;
     std::vector<ITensor*> sample = {model_->output_norm.Get()};
+    if (IsRecurrent()) {
+      out.n_kv_heads = static_cast<uint32_t>(model_->recurrent.kind);
+      out.head_dim = static_cast<uint32_t>(states_.RowByteSize() / sizeof(float));
+      const llm::RecurrentLayer& last = model_->recurrent.layers.back();
+      sample.insert(sample.end(), {last.norm.Get(), last.in ? last.in.Get() : last.key.Get()});
+    }
     if (!model_->layers.empty()) {
       const LayerWeights& last = model_->layers.back();
       sample.insert(sample.end(), {last.attn_norm.Get(), last.ffn_norm.Get(), last.wq.Get()});
@@ -1671,6 +1775,10 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   size_t StateSize(const StateHeader& h) const noexcept {
+    if (IsRecurrent()) {
+      return static_cast<size_t>(sizeof(h) + h.n_tokens * sizeof(int32_t) + logits_.size() * sizeof(float) +
+                                 (h.n_tokens > 0u ? states_.RowByteSize() : 0u));
+    }
     const uint64_t rows = uint64_t{h.n_layers} * h.n_kv_heads * h.n_tokens;
     return static_cast<size_t>(sizeof(h) + h.n_tokens * sizeof(int32_t) + logits_.size() * sizeof(float) +
                                rows * (ComputeRowBytes(h.k_type, h.head_dim) + ComputeRowBytes(h.v_type, model_->value_dim)));
@@ -1688,6 +1796,10 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   // Calls fn(rows, byte size) for the rows of sequence 0 in every cache tensor, in the order of the text.
   template <typename Fn>
   xpcom::Result ForEachUsedCache(Fn&& fn) const {
+    if (IsRecurrent()) {
+      const int32_t row = states_.GetRows()[0];
+      return row < 0 ? xpcom::Result::Ok : states_.ForEach(model_->device.Get(), row, fn);
+    }
     std::vector<llm::KvCells::Run> runs;
     cells_.AppendRuns(0, cells_.Get(0).Size(), runs);
     for (const LayerKv& kv : kv_cache_) {
@@ -1934,7 +2046,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         if (cells_.FreeCount() == 0u) {
           const uint32_t pos = Position();
           const uint32_t discard = shift_keep && *shift_keep < pos ? (pos - *shift_keep + 1u) / 2u : 0u;
-          if (discard == 0u) break;
+          if (discard == 0u || IsRecurrent()) break;
           XPCOM_TRY(ShiftKvCache(*shift_keep, discard));
         }
         XPCOM_TRY(eval(Int32Slice(&next_id, 1)));
@@ -1963,6 +2075,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   std::shared_ptr<LoadedModelData> model_;
   ContextExParams params_;
   std::vector<LayerKv> kv_cache_;
+  llm::SequenceStates states_;  // only of recurrent models, which have no kv_cache_
   std::vector<float> logits_;
   xpcom::ComPtr<ITensor> cache_rotation_;
   llm::KvCells cells_;
@@ -2135,6 +2248,7 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
                              type == DataType::Q4_0;
       if (!supported) return xpcom::Result::ErrInvalidArg;
     }
+    if (data_->recurrent.kind != llm::Recurrence::None) p.k_cache_type = p.v_cache_type = DataType::F32;
     if (data_->latent.cached) p.v_cache_type = p.k_cache_type;  // the values come from the same rows
     if (data_->head_dim % DataTypeBlockSize(p.k_cache_type) != 0u ||
         data_->value_dim % DataTypeBlockSize(p.v_cache_type) != 0u) {
@@ -2787,6 +2901,38 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     }
     if (data->info.n_embd == 0) {
       data->info.n_embd = static_cast<uint32_t>(embd_ti->ne[0]);
+    }
+    if (traits->recurrence != llm::Recurrence::None) {
+      ModelInfo& info = data->info;
+      // Each layer has at least 9 tensors.
+      if (info.vocab_size == 0u || info.n_layers == 0u || info.n_layers > gguf.tensors.size() / 9u ||
+          embd_ti->ne[0] != info.n_embd || embd_ti->ne[1] != info.vocab_size) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      llm::RecurrentModel& m = data->recurrent;
+      m.kind = traits->recurrence;
+      m.n_embd = info.n_embd;
+      m.norm_eps = info.rms_norm_eps;
+      m.layers.resize(info.n_layers);
+      const llm::UploadFn upload = [&](const llm::GgufTensorInfo& t, xpcom::ComPtr<ITensor>& dst) {
+        return UploadTensor(target, t, dst);
+      };
+      XPCOM_TRY(llm::LoadRecurrentLayers(gguf, arch, device, upload, m));
+      XPCOM_TRY(UploadTensor(target, *embd_ti, data->token_embd));
+      XPCOM_TRY(require_tensor("output_norm.weight", data->output_norm));
+      if (traits->norm_biases) XPCOM_TRY(require_tensor("output_norm.bias", data->output_norm_bias));
+      data->tied_embeddings = gguf.FindTensor("output.weight") == nullptr;
+      if (data->tied_embeddings) {
+        data->output_weight = data->token_embd;
+      } else {
+        XPCOM_TRY(require_tensor("output.weight", data->output_weight));
+      }
+      for (const char* name : {"blk.0.ssm_in.weight", "blk.0.time_mix_key.weight"}) {
+        if (const llm::GgufTensorInfo* t = gguf.FindTensor(name)) info.dominant_weight_type = t->dtype;
+      }
+      auto model = xpcom::MakeComAs<IModel, LlamaModelImpl>(std::move(data));
+      *out_model = model.Detach();
+      return xpcom::Result::Ok;
     }
     if (data->info.vocab_size == 0 || data->info.n_embd == 0 || data->info.n_heads == 0) {
       return xpcom::Result::ErrInvalidArg;

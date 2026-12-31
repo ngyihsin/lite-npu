@@ -1,3 +1,4 @@
+#include "llm/architecture.hpp"
 #include "llm/gguf_quantize.hpp"
 
 #include <algorithm>
@@ -83,6 +84,18 @@ int LayerOf(const std::string& name) noexcept {
   return std::sscanf(name.c_str(), "blk.%d.", &layer) == 1 ? layer : -1;
 }
 
+// The small matrices of Mamba and RWKV, which llama.cpp keeps as they are too.
+bool IsSmallRecurrentWeight(const std::string& name) {
+  for (const char* part :
+       {"ssm_conv1d", "time_mix_first.weight", "time_mix_w0.weight", "time_mix_w1.weight", "time_mix_w2.weight",
+        "time_mix_v0.weight", "time_mix_v1.weight", "time_mix_v2.weight", "time_mix_a0.weight", "time_mix_a1.weight",
+        "time_mix_a2.weight", "time_mix_g1.weight", "time_mix_g2.weight", "time_mix_decay_w1.weight",
+        "time_mix_decay_w2.weight", "time_mix_lerp_fused.weight"}) {
+    if (Contains(name, part)) return true;
+  }
+  return false;
+}
+
 // Only matrices that are multiplied or looked up are converted.
 bool IsConverted(const GgufTensorInfo& t) {
   constexpr const char kEnd[] = "weight";
@@ -91,7 +104,7 @@ bool IsConverted(const GgufTensorInfo& t) {
   const bool is_matrix = t.ne[1] > 1u || t.ne[2] > 1u || t.ne[3] > 1u;
   return is_matrix && t.name.size() >= kEndSize &&
          t.name.compare(t.name.size() - kEndSize, kEndSize, kEnd) == 0 && !Contains(t.name, "_norm.weight") &&
-         !Contains(t.name, "ffn_gate_inp.weight");
+         !Contains(t.name, "ffn_gate_inp.weight") && !IsSmallRecurrentWeight(t.name);
 }
 
 struct ModelShape {
@@ -119,9 +132,10 @@ ModelShape ReadShape(const GgufFile& gguf) {
   const uint32_t layers = number(".block_count", 0);
   const uint32_t heads = number(".attention.head_count", 0);
   const uint32_t kv_heads = number(".attention.head_count_kv", heads);
-  if (layers == 0u || layers > 0xFFFFu || heads == 0u || kv_heads == 0u) Fail("missing or bad model metadata");
+  const bool recurrent = FindArchitecture(*arch)->recurrence != Recurrence::None;  // these have no attention
+  if (layers == 0u || layers > 0xFFFFu || (!recurrent && (heads == 0u || kv_heads == 0u))) Fail("missing or bad model metadata");
   shape.layers = static_cast<int>(layers);
-  shape.heads_per_kv_head = heads / kv_heads;
+  shape.heads_per_kv_head = recurrent ? 1u : heads / kv_heads;
   shape.tied_embeddings = gguf.FindTensor("output.weight") == nullptr;
   shape.is_70b = layers == 80u && (*arch == "llama" || *arch == "qwen2");
   shape.falcon = *arch == "falcon";

@@ -74,6 +74,16 @@ struct SyntheticLlamaConfig {
   bool joint_latent = false;             // one matrix for keys and values, as in older files
   float yarn_log_multiplier = 0.0f;      // 0 = omit
   uint32_t n_extra_layers = 0;           // of n_layers, only for predicting more tokens; 0 = omit
+  // For mamba and mamba2, which also need n_heads = n_kv_heads = 0 to be as real files.
+  uint32_t ssm_kernel = 4;
+  uint32_t ssm_inner = 0;                // 0 = 2 * n_embd
+  uint32_t ssm_state = 16;
+  uint32_t ssm_rank = 4;                 // in mamba2, the number of heads
+  uint32_t ssm_groups = 1;
+  bool ssm_projection_norms = false;     // false = omit metadata key
+  // For rwkv7.
+  uint32_t rwkv_head_size = 8;
+  uint32_t rwkv_rank = 4;
   bool random_norms = false;            // otherwise all norm weights are 1
   int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
   bool causal = true;

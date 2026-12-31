@@ -165,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-real-gguf
-          key: real-gguf-v9-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia-moe
+          key: real-gguf-v10-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia-moe-mamba2-rwkv7
       - name: Download and verify pinned GGUF models and llama.cpp reference binaries
         run: |
           set -euo pipefail
@@ -228,6 +228,12 @@ jobs:
           download_file \
             "https://huggingface.co/ggml-org/stories15M_MOE/resolve/b6dd737497465570b5f5e962dbc9d9454ed1e0eb/stories15M_MOE-Q8_0.gguf" \
             "$CACHE_DIR/stories15M_MOE-Q8_0.gguf"
+          download_file \
+            "https://huggingface.co/rpatel622/mamba2-130m-hf-Q8_0-GGUF/resolve/0daf70963405439f2102f6fefe92d7584e2c76eb/mamba2-130m-hf-q8_0.gguf" \
+            "$CACHE_DIR/mamba2-130m-hf-q8_0.gguf"
+          download_file \
+            "https://huggingface.co/mradermacher/rwkv7-0.1B-g1-GGUF/resolve/f93aaafdb5ec6b7d2c4ad6928681de67090e7699/rwkv7-0.1B-g1.Q4_K_M.gguf" \
+            "$CACHE_DIR/rwkv7-0.1B-g1.Q4_K_M.gguf"
 
           # Verify SHA-256 checksums on every run (both fresh downloads and cache hits) before extracting or loading.
           (
@@ -247,6 +253,8 @@ jobs:
           0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3  gemma-3-270m-it-Q8_0.gguf
           bfb20e9a71e764a6656e6bae10db176145939aa652f309ca77dca25a43967299  pythia-70m.Q8_0.gguf
           c7aa6863f9a4b3cdf19716e2c95622dcbd3bd06989324bf1ac8e60486ef8e881  stories15M_MOE-Q8_0.gguf
+          c5d91a0653794a159f19d60159c362b179b506a206be120f8b63f43013155839  mamba2-130m-hf-q8_0.gguf
+          4b271491962023df90ef12d05d0020d0f0d569b80d2cb244ce9423673a2ec9a3  rwkv7-0.1B-g1.Q4_K_M.gguf
           EOF
           )
 
@@ -495,6 +503,38 @@ jobs:
           python3 scripts/verify_int8_accuracy.py "${common[@]}" "${story[@]}"
           unset LITENPU_DISABLE_INT8_ACT
           python3 scripts/verify_int8_accuracy.py "${common[@]}" "${story[@]}"
+          rm -rf "$WORK_DIR"
+      # These keep a state for each sequence instead of a KV cache.
+      - name: Verify Mamba 2 and RWKV-7
+        if: matrix.part == 'models'
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP:-/tmp}/litenpu-recurrent"
+          mkdir -p "$WORK_DIR"
+          for name in mamba2-130m-hf-q8_0 rwkv7-0.1B-g1.Q4_K_M; do
+            model="$HOME/.cache/litenpu-real-gguf/$name.gguf"
+            common=(
+              --litenpu-runner ./build/test_real_gguf
+              --llama-dir "${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+              --model "$model"
+              --reference-f32-dir "$WORK_DIR"
+            )
+            export LITENPU_DISABLE_INT8_ACT=1
+            python3 scripts/verify_real_gguf.py "${common[@]}" --prompt "The capital of France is" --tokens 8
+            python3 scripts/verify_real_gguf.py "${common[@]}" --prompt-file tests/data/long_prompt.txt \
+              --min-prompt-tokens 300 --tokens 24 --no-parity --skip-tokenizer-stress
+            accuracy=(--prompt-file tests/data/long_prompt.txt --positions 300)
+            python3 scripts/verify_int8_accuracy.py "${common[@]}" "${accuracy[@]}"
+            unset LITENPU_DISABLE_INT8_ACT
+            # For Q8_0 weights, both programs round activations in the same way, so their errors are about equal.
+            margin=0
+            if [ "$name" = mamba2-130m-hf-q8_0 ]; then margin=0.05; fi
+            python3 scripts/verify_int8_accuracy.py "${common[@]}" "${accuracy[@]}" --margin "$margin"
+            ./build/test_real_gguf --model "$model" --batch --tokens 12 \
+              --prompt "Once upon a time" --prompt "The capital of France is" --prompt "Hello" \
+              --prompt "A list of colors: red, green, blue, yellow, orange,"
+            rm -f "$WORK_DIR"/*
+          done
           rm -rf "$WORK_DIR"
       - name: Verify embeddings against llama.cpp
         if: matrix.part == 'models'

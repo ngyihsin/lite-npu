@@ -169,6 +169,15 @@ void VecScaleAddScalar(DataType row_type, const void* row, float weight, float k
 void VecScaleAddAvx2(DataType row_type, const void* row, float weight, float keep, float* acc,
                      size_t n_elems) noexcept;
 
+// The states of recurrent models: state[i] = state[i] * keep[i] + add[i] * weight. Returns the sum of state[i] * out[i].
+// With one_keep, keep has a single factor for all values.
+float VecUpdateState(float* state, const float* keep, bool one_keep, const float* add, float weight, const float* out,
+                     size_t n_elems) noexcept;
+float VecUpdateStateScalar(float* state, const float* keep, bool one_keep, const float* add, float weight,
+                           const float* out, size_t n_elems) noexcept;
+float VecUpdateStateAvx2(float* state, const float* keep, bool one_keep, const float* add, float weight,
+                         const float* out, size_t n_elems) noexcept;
+
 // Runtime-dispatched x86_64 AVX2+FMA+F16C implementation (compiled in quant_simd_avx2.cpp).
 float VecDotToF32Avx2(DataType weight_type,
                       const void* weight_row,

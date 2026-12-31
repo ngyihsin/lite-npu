@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/quant.hpp"
+#include "core/recurrent_kernels.hpp"
 #include "core/thread_pool.hpp"
 
 namespace litenpu::core {
@@ -107,6 +108,15 @@ inline void WriteElemF32(const KernelTensorView& t,
   }
 }
 
+// Calls copy(row) for each row of a tensor with rows of n values.
+template <typename Copy>
+void ForEachRow(const KernelTensorView& t, ThreadPool* pool, Copy&& copy) {
+  const size_t rows = ElementCount(t) / std::max(t.ne[0], 1u);
+  ParallelFor(pool, rows, MinChunkItems(0.1 * t.ne[0]), [&](size_t begin, size_t end) {
+    for (size_t r = begin; r < end; ++r) copy(r);
+  });
+}
+
 HtpStatus ExecBinary(const KernelTensorView& a,
                      const KernelTensorView& b,
                      const KernelTensorView& out,
@@ -134,6 +144,18 @@ HtpStatus ExecBinary(const KernelTensorView& a,
     return HTP_STATUS_OK;
   }
   // Fast broadcast path: whole rows of F32 values, such as biases and the weights of norms.
+  // One factor for each row.
+  if (is_mul && IsContiguousF32(a) && IsContiguousF32(out) && SameShape(a, out) && IsContiguousF32(b) && b.ne[0] == 1u &&
+      b.ne[1] == out.ne[1] && b.ne[2] == out.ne[2] && b.ne[3] == out.ne[3]) {
+    const size_t cols = out.ne[0];
+    const auto* pa = static_cast<const float*>(a.data);
+    const auto* factors = static_cast<const float*>(b.data);
+    auto* po = static_cast<float*>(out.data);
+    ForEachRow(out, pool, [&](size_t r) {
+      for (size_t c = 0; c < cols; ++c) po[r * cols + c] = pa[r * cols + c] * factors[r];
+    });
+    return HTP_STATUS_OK;
+  }
   if (IsContiguousF32(a) && IsContiguousF32(out) && SameShape(a, out) &&
       IsContiguousF32(b) && b.ne[0] == out.ne[0]) {
     const uint32_t cols = out.ne[0];
@@ -832,15 +854,6 @@ HtpStatus ExecSumExperts(const KernelTensorView& x,
   return HTP_STATUS_OK;
 }
 
-// Calls copy(row) for each row of a tensor with rows of n values.
-template <typename Copy>
-void ForEachRow(const KernelTensorView& t, ThreadPool* pool, Copy&& copy) {
-  const size_t rows = ElementCount(t) / std::max(t.ne[0], 1u);
-  ParallelFor(pool, rows, MinChunkItems(0.1 * t.ne[0]), [&](size_t begin, size_t end) {
-    for (size_t r = begin; r < end; ++r) copy(r);
-  });
-}
-
 bool SameRows(const KernelTensorView& a, const KernelTensorView& b) {
   return a.ne[1] == b.ne[1] && a.ne[2] == b.ne[2] && a.ne[3] == b.ne[3];
 }
@@ -1280,6 +1293,24 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_UNARY_QUICK_GELU:
         if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecQuickGelu(srcs[0], dsts[0], pool);
+      case HTP_OP_UNARY_RELU:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecElementwise(srcs[0], dsts[0], pool, [](float v) { return v > 0.0f ? v : 0.0f; });
+      case HTP_OP_UNARY_EXP:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecElementwise(srcs[0], dsts[0], pool, [](float v) { return std::exp(v); });
+      case HTP_OP_SUM_ROWS:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSumRows(srcs[0], dsts[0], pool);
+      case HTP_OP_CAUSAL_CONV:
+        if (n_srcs < 3 || n_dsts < 2) return HTP_STATUS_INVAL_PARAMS;
+        return ExecCausalConv(srcs[0], srcs[1], srcs[2], dsts[0], dsts[1], pool);
+      case HTP_OP_SELECTIVE_SCAN:
+        if (n_srcs < 6 || n_dsts < 2) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSelectiveScan(srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], srcs[5], dsts[0], dsts[1], pool);
+      case HTP_OP_RWKV7_SCAN:
+        if (n_srcs < 6 || n_dsts < 2) return HTP_STATUS_INVAL_PARAMS;
+        return ExecRwkv7Scan(srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], srcs[5], dsts[0], dsts[1], pool);
       case HTP_OP_CLAMP:
         if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecClamp(srcs[0], UnpackFloatParam(op.params[0]), UnpackFloatParam(op.params[1]), dsts[0], pool);

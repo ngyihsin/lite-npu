@@ -4,7 +4,7 @@
 lite-npu and llama.cpp both evaluate the same tokens with the quantized model. Each is compared with
 llama.cpp running the same weights expanded to F32, which rounds nothing. The error is the mean absolute
 difference in log-probability over the reference's five most likely tokens at each position, and
-lite-npu's error must not be larger than llama.cpp's own. --kv-types repeats this with both programs
+lite-npu's error must not be larger than llama.cpp's own, except by --margin. --kv-types repeats this with both programs
 using a smaller KV cache.
 """
 
@@ -129,6 +129,9 @@ def main() -> int:
     parser.add_argument("--positions", type=int, default=40, help="How many of the last positions to compare")
     parser.add_argument("--kv-types", nargs="*", default=[], choices=["F16", "Q8_0", "Q4_0"],
                         help="Also compare with these KV cache types")
+    parser.add_argument("--margin", type=float, default=0.0,
+                        help="How much larger lite-npu's error may be, as a part of llama.cpp's. Only for models "
+                             "where both round alike, so that which of the two is closer is chance")
     args = parser.parse_args()
 
     llama_dir = args.llama_dir.resolve()
@@ -157,9 +160,9 @@ def main() -> int:
         label = f"{kv_type} cache" if kv_type else "quantized"
         llama_error = compare(f"llama.cpp, {label}", llama, ref)
         lite_error = compare(f"lite-npu, {label}", lite, ref)
-        if lite_error > llama_error:
+        if lite_error > llama_error * (1.0 + args.margin):
             raise AssertionError(f"{label}: lite-npu's error {lite_error:.4f} is larger than llama.cpp's {llama_error:.4f}")
-    print("  PASS: lite-npu is at least as accurate as llama.cpp")
+    print("  PASS: lite-npu is at least as accurate as llama.cpp" + (f" within {args.margin:.0%}" if args.margin else ""))
     return 0
 
 

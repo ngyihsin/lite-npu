@@ -176,10 +176,19 @@ constexpr Architecture Cohere2() {
   return a;
 }
 
+constexpr Architecture Recurrent(const char* name, Recurrence kind) {
+  Architecture a = Named(name);
+  a.recurrence = kind;
+  a.layer_norm = a.norm_biases = kind == Recurrence::Rwkv7;
+  return a;
+}
+
 constexpr std::array kArchitectures = {
     Llama(),   Qwen("qwen2"), Qwen("qwen3"), Qwen2Moe(), Qwen3Moe(),      Olmoe(),  GptOss(),
     Gemma(),   Gemma2(),      Gemma3(),      Phi3(),     StarCoder2(),    GptNeoX(), Falcon(),
     CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"),
+    Recurrent("mamba", Recurrence::Mamba), Recurrent("mamba2", Recurrence::Mamba2),
+    Recurrent("rwkv7", Recurrence::Rwkv7),
 };
 
 }  // namespace

@@ -77,6 +77,7 @@ if(NOT MSVC)
 endif()
 set(LITENPU_KERNEL_SOURCES
   src/core/cpu_kernels.cpp
+  src/core/recurrent_kernels.cpp
   src/core/thread_pool.cpp
 )
 
@@ -132,6 +133,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/schema_pattern.cpp
   src/llm/kv_cells.cpp
   src/llm/llama_engine.cpp
+  src/llm/recurrent.cpp
 )
 add_library(litenpu::litenpu ALIAS litenpu)
 
@@ -409,6 +411,8 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_samplers PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_architectures tests/test_architectures.cpp)
   target_link_libraries(test_architectures PRIVATE litenpu_gguf_tools)
+  litenpu_add_test(test_recurrent tests/test_recurrent.cpp)
+  target_link_libraries(test_recurrent PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_grammar tests/test_grammar.cpp)
   target_link_libraries(test_grammar PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_json_schema tests/test_json_schema.cpp)

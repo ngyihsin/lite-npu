@@ -1233,6 +1233,41 @@ void VecScaleAdd(DataType row_type, const void* row, float weight, float keep, f
   }
 }
 
+float VecUpdateStateScalar(float* state, const float* keep, bool one_keep, const float* add, float weight,
+                           const float* out, size_t n_elems) noexcept {
+  constexpr size_t kLanes = 8;  // sums that compilers can use SIMD for
+  float lanes[kLanes] = {};
+  const auto update = [&](size_t i, float factor) {
+    state[i] = state[i] * factor + add[i] * weight;
+    return state[i] * out[i];
+  };
+  size_t i = 0;
+  if (one_keep) {
+    const float factor = keep[0];
+    for (; i + kLanes <= n_elems; i += kLanes) {
+      for (size_t l = 0; l < kLanes; ++l) lanes[l] += update(i + l, factor);
+    }
+  } else {
+    for (; i + kLanes <= n_elems; i += kLanes) {
+      for (size_t l = 0; l < kLanes; ++l) lanes[l] += update(i + l, keep[i + l]);
+    }
+  }
+  float sum = 0.0f;
+  for (; i < n_elems; ++i) sum += update(i, keep[one_keep ? 0 : i]);
+  for (float lane : lanes) sum += lane;
+  return sum;
+}
+
+float VecUpdateState(float* state, const float* keep, bool one_keep, const float* add, float weight, const float* out,
+                     size_t n_elems) noexcept {
+#if defined(LITENPU_HAS_AVX2_DISPATCH) && (defined(__x86_64__) || defined(_M_X64))
+  if (ActiveSimdKind() == SimdKind::Avx2FmaF16c) {
+    return VecUpdateStateAvx2(state, keep, one_keep, add, weight, out, n_elems);
+  }
+#endif
+  return VecUpdateStateScalar(state, keep, one_keep, add, weight, out, n_elems);  // compilers use NEON for it on ARM64
+}
+
 bool UseInt8Activations(DataType weight_type, size_t k_elems) noexcept {
   switch (weight_type) {
     case DataType::Q8_0:
