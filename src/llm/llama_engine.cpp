@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -71,6 +73,8 @@ struct LoadedModelData {
   uint32_t rope_n_dims = 0;
   float rope_freq_scale = 1.0f;
   uint32_t sliding_window = 0;  // positions each token attends to; 0 = all
+  bool causal = true;
+  PoolingType pooling = PoolingType::None;
   bool rope_neox = false;
   bool tied_embeddings = false;
   llm::GgufTokenizer tokenizer;
@@ -150,10 +154,10 @@ xpcom::Result MakeReshapedView(INpuDevice* device,
   return device->CreateTensor(new_desc, buf.Get(), out_view.Put());
 }
 
-class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt, IKvCacheExt, IBatchEvalExt> {
+class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt, IKvCacheExt, IBatchEvalExt, IEmbeddingExt> {
  public:
   LlamaContextImpl(std::shared_ptr<LoadedModelData> model, const ContextExParams& params)
-      : model_(std::move(model)), params_(params), cells_(params.max_seq_len, params.max_sequences) {}
+      : model_(std::move(model)), params_(params), cells_(params.max_seq_len, size_t{2} * params.max_sequences) {}
 
   xpcom::Result InitKvCache() {
     const uint32_t head_dim = model_->head_dim;
@@ -204,7 +208,10 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     if (tokens.Empty() || tokens.data == nullptr) {
       return xpcom::Result::ErrInvalidArg;
     }
-    if (tokens.length > cells_.FreeCount()) return xpcom::Result::ErrOutOfRange;
+    if (tokens.length > cells_.FreeCount() ||
+        int64_t{cells_.Get(0).End()} + static_cast<int64_t>(tokens.length) > std::numeric_limits<int32_t>::max()) {
+      return xpcom::Result::ErrOutOfRange;
+    }
     for (size_t i = 0; i < tokens.length; ++i) {
       if (!IsToken(tokens.data[i])) return xpcom::Result::ErrOutOfRange;
     }
@@ -215,53 +222,32 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         batch[i].position = cells_.Get(0).End() + static_cast<int32_t>(i);
       }
       batch.back().output = 0;
-      return EvalAll(batch, logits_.data());
+      return EvalAll(batch, OutputKind::Logits, LogitsTo(logits_.data()));
     });
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) EvalBatch(BatchDesc* desc) override {
     XPCOM_ENSURE_ARG_POINTER(desc);
-    if (desc->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
-    BatchDesc d{};
-    std::memcpy(&d, desc, std::min<size_t>(desc->struct_size, sizeof(d)));
-    if (d.n_tokens == 0u || d.token_ids == nullptr) return xpcom::Result::ErrInvalidArg;
     return Guard([&] {
-      std::vector<BatchToken> batch(d.n_tokens);
-      const size_t n_sequences = cells_.SequenceCount();
-      std::vector<int64_t> next(n_sequences, -1);        // position, or -1 if it can be any
-      std::vector<int32_t> last(n_sequences, -1);        // token of the batch
-      for (size_t seq = 0; seq < n_sequences; ++seq) {
-        if (cells_.Get(seq).Size() > 0u) next[seq] = cells_.Get(seq).End();
-      }
-      for (uint32_t i = 0; i < d.n_tokens; ++i) {
-        BatchToken& t = batch[i];
-        t.id = d.token_ids[i];
-        const int32_t seq = d.seq_ids != nullptr ? d.seq_ids[i] : 0;
-        if (!IsToken(t.id) || !IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
-        t.seq = static_cast<uint32_t>(seq);
-        const int64_t position = d.positions != nullptr ? d.positions[i] : std::max<int64_t>(next[t.seq], 0);
-        if (position < 0 || position >= std::numeric_limits<int32_t>::max() ||
-            (next[t.seq] >= 0 && position != next[t.seq])) {
-          return xpcom::Result::ErrInvalidArg;
-        }
-        t.position = static_cast<int32_t>(position);
-        next[t.seq] = position + 1;
-        last[t.seq] = static_cast<int32_t>(i);
-      }
-      if (d.n_tokens > cells_.FreeCount()) return xpcom::Result::ErrOutOfRange;
+      BatchDesc d{};
+      std::vector<BatchToken> batch;
+      std::vector<TextRange> texts;
+      XPCOM_TRY(ReadBatch(*desc, 0, d, batch, texts));
 
       std::vector<int32_t> rows(d.n_tokens, -1);
       int32_t n_outputs = 0;
       for (uint32_t i = 0; i < d.n_tokens; ++i) {
-        const bool wanted = d.logit_mask != nullptr ? d.logit_mask[i] != 0u : last[batch[i].seq] == static_cast<int32_t>(i);
+        const bool wanted = d.logit_mask != nullptr ? d.logit_mask[i] != 0u
+                                                    : texts[batch[i].seq].last == static_cast<int32_t>(i);
         if (wanted) batch[i].output = rows[i] = n_outputs++;
       }
       std::vector<float> logits(static_cast<size_t>(n_outputs) * logits_.size());
-      XPCOM_TRY(EvalAll(batch, logits.data()));
+      XPCOM_TRY(EvalAll(batch, OutputKind::Logits, LogitsTo(logits.data())));
       batch_rows_ = std::move(rows);
       batch_logits_ = std::move(logits);
-      if (last[0] >= 0 && batch_rows_[static_cast<size_t>(last[0])] >= 0) {
-        std::copy_n(BatchLogits(batch_rows_[static_cast<size_t>(last[0])]), logits_.size(), logits_.begin());
+      const int32_t last = texts[0].last;
+      if (last >= 0 && batch_rows_[static_cast<size_t>(last)] >= 0) {
+        std::copy_n(BatchLogits(batch_rows_[static_cast<size_t>(last)]), logits_.size(), logits_.begin());
       }
       return xpcom::Result::Ok;
     });
@@ -272,6 +258,99 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     if (batch_rows_[batch_index] < 0) return xpcom::Result::ErrNotFound;
     if (out_logits.data == nullptr || out_logits.length < logits_.size()) return xpcom::Result::ErrInvalidArg;
     std::copy_n(BatchLogits(batch_rows_[batch_index]), logits_.size(), out_logits.data);
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Embed(BatchDesc* desc, EmbeddingParams* params) override {
+    XPCOM_ENSURE_ARG_POINTER(desc);
+    EmbeddingParams p{};
+    if (params != nullptr) {
+      if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+      std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    }
+    const PoolingType pooling = p.pooling == PoolingType::Default ? model_->pooling : p.pooling;
+    if (pooling > PoolingType::Rank) return xpcom::Result::ErrInvalidArg;
+    if (pooling == PoolingType::Rank || !model_->causal) return xpcom::Result::ErrNotImplemented;
+    return Guard([&] {
+      BatchDesc d{};
+      std::vector<BatchToken> batch;
+      std::vector<TextRange> texts;
+      const size_t first_seq = params_.max_sequences;  // these are only for this
+      XPCOM_TRY(ReadBatch(*desc, first_seq, d, batch, texts));
+
+      std::vector<int32_t> text_rows(texts.size(), -1);
+      std::vector<int32_t> token_rows(batch.size(), -1);
+      int32_t n_rows = 0;
+      if (pooling != PoolingType::None) {
+        for (size_t i = 0; i < texts.size(); ++i) {
+          if (texts[i].last >= 0) text_rows[i] = n_rows++;
+        }
+      }
+      for (size_t i = 0; i < batch.size(); ++i) {
+        const size_t text = batch[i].seq - first_seq;
+        if (pooling == PoolingType::None) {
+          if (d.logit_mask == nullptr || d.logit_mask[i] != 0u) batch[i].output = token_rows[i] = n_rows++;
+        } else if (pooling == PoolingType::Mean ||
+                   static_cast<int32_t>(i) == (pooling == PoolingType::Cls ? texts[text].first : texts[text].last)) {
+          batch[i].output = text_rows[text];
+        }
+      }
+
+      // Every token adds its vector to its row. The scale does not matter for a vector of length 1.
+      const size_t n_embd = model_->info.n_embd;
+      std::vector<double> sums(static_cast<size_t>(n_rows) * n_embd);
+      std::vector<float> values;
+      const auto add = [&](ITensor* rows, const BatchToken* tokens, const std::vector<int32_t>& outputs) {
+        values.resize(outputs.size() * n_embd);
+        XPCOM_TRY(ReadFloats(rows, values.data(), values.size()));
+        for (size_t i = 0; i < outputs.size(); ++i) {
+          double* sum = sums.data() + static_cast<size_t>(tokens[outputs[i]].output) * n_embd;
+          for (size_t k = 0; k < n_embd; ++k) sum[k] += double{values[i * n_embd + k]};
+        }
+        return xpcom::Result::Ok;
+      };
+      {
+        Rollback free_cells(cells_);  // also after success
+        XPCOM_TRY(EvalAll(batch, OutputKind::Hidden, add));
+      }
+
+      std::vector<double> scales(static_cast<size_t>(n_rows), 1.0);
+      if (pooling == PoolingType::Mean) {
+        for (size_t i = 0; i < texts.size(); ++i) {
+          if (text_rows[i] >= 0) scales[static_cast<size_t>(text_rows[i])] = 1.0 / texts[i].count;
+        }
+      }
+      std::vector<float> embeddings(sums.size());
+      for (size_t row = 0; row < scales.size(); ++row) {
+        const double* sum = sums.data() + row * n_embd;
+        double scale = scales[row];
+        if (p.normalize != 0u) {
+          const double square = std::inner_product(sum, sum + n_embd, sum, 0.0);
+          scale = square > 0.0 ? 1.0 / std::sqrt(square) : 0.0;
+        }
+        for (size_t k = 0; k < n_embd; ++k) embeddings[row * n_embd + k] = static_cast<float>(sum[k] * scale);
+      }
+      embeddings_ = std::move(embeddings);
+      text_rows_ = std::move(text_rows);
+      token_rows_ = std::move(token_rows);
+      return xpcom::Result::Ok;
+    });
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetEmbedding(int32_t seq, MutableFloatSlice out_values) const override {
+    if (!IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
+    return CopyEmbedding(text_rows_.empty() ? -1 : text_rows_[static_cast<size_t>(seq)], out_values);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result)
+  GetTokenEmbedding(uint32_t batch_index, MutableFloatSlice out_values) const override {
+    if (batch_index >= token_rows_.size()) return xpcom::Result::ErrOutOfRange;
+    return CopyEmbedding(token_rows_[batch_index], out_values);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetDefaultPooling(PoolingType* out_pooling) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_pooling);
+    *out_pooling = model_->pooling;
     return xpcom::Result::Ok;
   }
 
@@ -597,9 +676,20 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     int32_t id = 0;
     int32_t position = 0;
     uint32_t seq = 0;
-    int32_t output = -1;  // which row of the logits it gets
+    int32_t output = -1;  // which row of the results it gets
     size_t index = 0;     // in its sequence
   };
+
+  // The tokens of a sequence in a batch, or -1.
+  struct TextRange {
+    int32_t first = -1;
+    int32_t last = -1;
+    uint32_t count = 0;
+  };
+
+  enum class OutputKind { Logits, Hidden };
+  // Gets the results of a chunk: one row for each of the outputs, which are places in the chunk.
+  using OutputFn = std::function<xpcom::Result(ITensor* rows, const BatchToken* chunk, const std::vector<int32_t>& outputs)>;
 
   // Takes back what is added to the sequences after it was made.
   class Rollback {
@@ -634,15 +724,73 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   uint32_t Position() const noexcept { return static_cast<uint32_t>(cells_.Get(0).End()); }
   bool IsToken(int32_t id) const noexcept { return id >= 0 && static_cast<uint32_t>(id) < model_->info.vocab_size; }
   bool IsSequence(int32_t seq) const noexcept {
-    return seq >= 0 && static_cast<size_t>(seq) < cells_.SequenceCount();
+    return seq >= 0 && static_cast<uint32_t>(seq) < params_.max_sequences;
   }
   static int64_t RangeEnd(int32_t p1) noexcept { return p1 < 0 ? std::numeric_limits<int32_t>::max() : p1; }
   const float* BatchLogits(int32_t row) const noexcept {
     return batch_logits_.data() + static_cast<size_t>(row) * logits_.size();
   }
 
+  static xpcom::Result ReadFloats(ITensor* tensor, float* out, size_t n) {
+    return tensor->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(out), n * sizeof(float)));
+  }
+
+  // For outputs that are numbered in the order of the tokens.
+  OutputFn LogitsTo(float* logits) const {
+    return [this, logits](ITensor* rows, const BatchToken* chunk, const std::vector<int32_t>& outputs) {
+      const size_t first = static_cast<size_t>(chunk[outputs.front()].output);
+      return ReadFloats(rows, logits + first * logits_.size(), outputs.size() * logits_.size());
+    };
+  }
+
+  xpcom::Result CopyEmbedding(int32_t row, MutableFloatSlice out) const {
+    const size_t n = model_->info.n_embd;
+    if (row < 0) return xpcom::Result::ErrNotFound;
+    if (out.data == nullptr || out.length < n) return xpcom::Result::ErrInvalidArg;
+    std::copy_n(embeddings_.data() + static_cast<size_t>(row) * n, n, out.data);
+    return xpcom::Result::Ok;
+  }
+
+  // Checks a batch, and that there are enough free cells. Its sequence 0 becomes first_seq.
+  xpcom::Result ReadBatch(const BatchDesc& desc,
+                          size_t first_seq,
+                          BatchDesc& d,
+                          std::vector<BatchToken>& batch,
+                          std::vector<TextRange>& texts) const {
+    if (desc.struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    std::memcpy(&d, &desc, std::min<size_t>(desc.struct_size, sizeof(d)));
+    if (d.n_tokens == 0u || d.token_ids == nullptr) return xpcom::Result::ErrInvalidArg;
+    batch.resize(d.n_tokens);
+    texts.resize(params_.max_sequences);
+    std::vector<int64_t> next(texts.size(), -1);  // position, or -1 if it can be any
+    for (size_t i = 0; i < next.size(); ++i) {
+      const llm::KvCells::Sequence& s = cells_.Get(first_seq + i);
+      if (s.Size() > 0u) next[i] = s.End();
+    }
+    for (uint32_t i = 0; i < d.n_tokens; ++i) {
+      BatchToken& t = batch[i];
+      t.id = d.token_ids[i];
+      const int32_t seq = d.seq_ids != nullptr ? d.seq_ids[i] : 0;
+      if (!IsToken(t.id) || !IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
+      t.seq = static_cast<uint32_t>(first_seq) + static_cast<uint32_t>(seq);
+      int64_t& expected = next[static_cast<size_t>(seq)];
+      const int64_t position = d.positions != nullptr ? d.positions[i] : std::max<int64_t>(expected, 0);
+      if (position < 0 || position >= std::numeric_limits<int32_t>::max() ||
+          (expected >= 0 && position != expected)) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      t.position = static_cast<int32_t>(position);
+      expected = position + 1;
+      TextRange& text = texts[static_cast<size_t>(seq)];
+      if (text.first < 0) text.first = static_cast<int32_t>(i);
+      text.last = static_cast<int32_t>(i);
+      ++text.count;
+    }
+    return d.n_tokens > cells_.FreeCount() ? xpcom::Result::ErrOutOfRange : xpcom::Result::Ok;
+  }
+
   // Evaluates checked tokens, for which there are enough free cells. No sequence changes if this fails.
-  xpcom::Result EvalAll(std::vector<BatchToken>& batch, float* logits) {
+  xpcom::Result EvalAll(std::vector<BatchToken>& batch, OutputKind kind, const OutputFn& take) {
     last_graphs_ = 0;
     last_fused_ops_ = 0;
     last_dsp_cycles_ = 0;
@@ -653,7 +801,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     const size_t limit = params_.max_ubatch_tokens > 0u ? params_.max_ubatch_tokens : batch.size();
     for (size_t at = 0; at < batch.size(); at += limit) {
-      XPCOM_TRY(EvalChunk(batch.data() + at, static_cast<uint32_t>(std::min(limit, batch.size() - at)), logits));
+      XPCOM_TRY(EvalChunk(batch.data() + at, static_cast<uint32_t>(std::min(limit, batch.size() - at)), kind, take));
     }
     rollback.Cancel();
     return xpcom::Result::Ok;
@@ -714,7 +862,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   // Computes some tokens that already have their cells.
-  xpcom::Result EvalChunk(const BatchToken* batch, uint32_t n_tok, float* logits) {
+  xpcom::Result EvalChunk(const BatchToken* batch, uint32_t n_tok, OutputKind kind, const OutputFn& take) {
     const ModelInfo& mi = model_->info;
     const uint32_t head_dim = model_->head_dim;
     const uint32_t q_dim = head_dim * mi.n_heads;
@@ -729,7 +877,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     };
 
     std::vector<int32_t> ids(n_tok);
-    std::vector<int32_t> outputs;  // tokens of which the logits are needed
+    std::vector<int32_t> outputs;  // tokens of which the results are needed
     // Where the keys and values go. All tokens that follow each other in the batch and in the cache are one run.
     std::vector<llm::KvCells::Run> new_cells;
     for (uint32_t i = 0; i < n_tok; ++i) {
@@ -886,7 +1034,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       h = std::move(h_next);
     }
 
-    xpcom::ComPtr<ITensor> logits_tensor;
+    xpcom::ComPtr<ITensor> results;
     if (!outputs.empty()) {
       // Final norm + scale (fuses into HTP_OP_RMS_NORM_MUL on Hexagon).
       xpcom::ComPtr<ITensor> out_n, out_scaled, chosen;
@@ -905,18 +1053,17 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         XPCOM_TRY(upload(outputs, TensorDesc::Make1D(DataType::I32, n_out), indices));
         XPCOM_TRY(graph->GetRows(out_scaled.Get(), indices.Get(), chosen.Put()));
       }
-      XPCOM_TRY(graph->MulMat(model_->output_weight.Get(), chosen.Get(), logits_tensor.Put()));
+      if (kind == OutputKind::Logits) {
+        XPCOM_TRY(graph->MulMat(model_->output_weight.Get(), chosen.Get(), results.Put()));
+      } else {
+        results = std::move(chosen);
+      }
     }
 
     XPCOM_TRY(graph->Compile());
     XPCOM_TRY(graph->Compute());
 
-    if (logits_tensor) {
-      // The outputs of a batch are numbered in the order of its tokens.
-      float* out = logits + static_cast<size_t>(batch[outputs.front()].output) * mi.vocab_size;
-      XPCOM_TRY(logits_tensor->ReadData(xpcom::MutableByteSlice(
-          reinterpret_cast<uint8_t*>(out), outputs.size() * mi.vocab_size * sizeof(float))));
-    }
+    if (results) XPCOM_TRY(take(results.Get(), batch, outputs));
 
     GraphProfileStats gstats{};
     if (xpcom::Succeeded(graph->GetProfileStats(&gstats))) {
@@ -1239,6 +1386,10 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   // Of the last EvalBatch: the row in batch_logits_ for each token, or -1.
   std::vector<int32_t> batch_rows_;
   std::vector<float> batch_logits_;
+  // Of the last Embed: the rows in embeddings_ for each sequence and each token, or -1.
+  std::vector<int32_t> text_rows_;
+  std::vector<int32_t> token_rows_;
+  std::vector<float> embeddings_;
   uint32_t reused_tokens_ = 0;
   uint64_t total_reused_tokens_ = 0;
   // By the last evaluation, all chunks together.
@@ -1847,6 +1998,13 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       if (const auto* v = gguf.FindMeta("llama.attention.sliding_window")) data->sliding_window = v->AsU32();
     }
     data->rope_neox = ArchitectureUsesNeoxRope(arch);
+    if (const auto* v = find_arch_meta("attention.causal")) data->causal = v->AsBool(true);
+    if (const auto* v = find_arch_meta("pooling_type")) {
+      constexpr PoolingType kTypes[] = {
+          PoolingType::None, PoolingType::Mean, PoolingType::Cls, PoolingType::Last, PoolingType::Rank};
+      const uint32_t type = v->AsU32();
+      if (type < std::size(kTypes)) data->pooling = kTypes[type];
+    }
 
     if (!data->tokenizer.InitFromGguf(gguf)) {
       return xpcom::Result::ErrNotImplemented;

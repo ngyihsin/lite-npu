@@ -271,6 +271,14 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     w.WriteKvU32(arch + ".attention.sliding_window", cfg.sliding_window);
     ++n_kv;
   }
+  if (cfg.pooling_type >= 0) {
+    w.WriteKvU32(arch + ".pooling_type", static_cast<uint32_t>(cfg.pooling_type));
+    ++n_kv;
+  }
+  if (!cfg.causal) {
+    w.WriteKvBool(arch + ".attention.causal", false);
+    ++n_kv;
+  }
   w.WriteKvStringArray("tokenizer.ggml.tokens", vocab);
   ++n_kv;
   w.WriteKvI32("tokenizer.ggml.bos_token_id", cfg.bos_token_id);
@@ -292,6 +300,10 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   }
   if (!cfg.tokenizer_pre.empty()) {
     w.WriteKvString("tokenizer.ggml.pre", cfg.tokenizer_pre);
+    ++n_kv;
+  }
+  if (cfg.add_eos_token) {
+    w.WriteKvBool("tokenizer.ggml.add_eos_token", true);
     ++n_kv;
   }
   if (cfg.add_bos_token >= 0) {

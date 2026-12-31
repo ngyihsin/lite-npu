@@ -281,6 +281,64 @@ class Batch {
   std::vector<uint8_t> logits_;
 };
 
+// The tokens of a whole text, with the start and end tokens that the model expects.
+inline xpcom::Result TokenizeText(IModel* model, xpcom::StringView text, std::vector<int32_t>& out_tokens) {
+  XPCOM_ENSURE_ARG_POINTER(model);
+  ModelInfo info{};
+  XPCOM_TRY(model->GetModelInfo(&info));
+  XPCOM_TRY(TokenizeToVector(model, text, info.add_bos_token, out_tokens));
+  if (info.add_eos_token && info.eos_token_id >= 0) out_tokens.push_back(info.eos_token_id);
+  return xpcom::Result::Ok;
+}
+
+// Makes one vector for each text, with as many texts at once as fit into the context. max_sequences is the one of its
+// ContextExParams. Fails with ErrInvalidArg for an empty text or without pooling, and with ErrOutOfRange for a text
+// that is longer than the free part of the KV cache.
+inline xpcom::Result EmbedTexts(IInferenceContext* ctx,
+                                IModel* model,
+                                const std::vector<std::string>& texts,
+                                uint32_t max_sequences,
+                                EmbeddingParams params,
+                                std::vector<std::vector<float>>& out_embeddings) {
+  out_embeddings.clear();
+  auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx);
+  auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx);
+  if (!embed || !cache) return xpcom::Result::ErrNoInterface;
+  ModelInfo info{};
+  KvCacheStats stats{};
+  PoolingType pooling = params.pooling;
+  XPCOM_TRY(model->GetModelInfo(&info));
+  XPCOM_TRY(cache->GetKvCacheStats(&stats));
+  if (pooling == PoolingType::Default) XPCOM_TRY(embed->GetDefaultPooling(&pooling));
+  if (pooling == PoolingType::None || max_sequences == 0u) return xpcom::Result::ErrInvalidArg;
+
+  std::vector<std::vector<int32_t>> tokens(texts.size());
+  for (size_t i = 0; i < texts.size(); ++i) {
+    XPCOM_TRY(TokenizeText(model, texts[i], tokens[i]));
+    if (tokens[i].empty()) return xpcom::Result::ErrInvalidArg;
+    if (tokens[i].size() > stats.max_seq_len - stats.used_cells) return xpcom::Result::ErrOutOfRange;
+  }
+  std::vector<std::vector<float>> result(texts.size());
+  Batch batch;
+  for (size_t next = 0; next < texts.size();) {
+    const size_t first = next;
+    batch.Clear();
+    while (next < texts.size() && next - first < max_sequences &&
+           batch.Size() + tokens[next].size() <= stats.max_seq_len - stats.used_cells) {
+      for (int32_t token : tokens[next]) batch.Add(token, static_cast<int32_t>(next - first));
+      ++next;
+    }
+    BatchDesc desc = batch.Get();
+    XPCOM_TRY(embed->Embed(&desc, &params));
+    for (size_t i = first; i < next; ++i) {
+      result[i].resize(info.n_embd);
+      XPCOM_TRY(embed->GetEmbedding(static_cast<int32_t>(i - first), MutableFloatSlice(result[i].data(), info.n_embd)));
+    }
+  }
+  out_embeddings = std::move(result);
+  return xpcom::Result::Ok;
+}
+
 // Lays out a conversation as token IDs in the model's own chat format, or in the named one.
 inline xpcom::Result FormatChatToVector(IModel* model,
                                         const std::vector<ChatMessage>& messages,

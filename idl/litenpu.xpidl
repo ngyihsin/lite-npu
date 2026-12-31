@@ -37,6 +37,7 @@ interface IHostMemoryExt;
 interface IModelLoaderExt;
 interface IBatchEvalExt;
 interface IBatchGraphExt;
+interface IEmbeddingExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -456,4 +457,26 @@ interface IBatchGraphExt : ISupports {
   /// run. rows is an I32 tensor [3, n_tokens]: for each token its first run, how many rows to skip from there, and how
   /// many to read after them. scale 0 = 1/sqrt(head_dim).
   Result FlashAttentionRuns(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in ITensor* runs, in ITensor* rows, in float scale, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IInferenceContext. Turns texts into vectors.
+[uuid("8f10a100-1111-4000-8000-000000000023")]
+interface IEmbeddingExt : ISupports {
+  /// Evaluates whole texts, each with a sequence number of its own. The numbers only name the texts: the sequences of
+  /// IBatchEvalExt are neither used nor changed. The KV cache must have a free cell for each token, but only during the
+  /// call. logit_mask is only used without pooling, and says which tokens get a vector; null = all.
+  /// params may be null for the defaults. Fails with ErrInvalidArg if an argument is wrong, with ErrOutOfRange if there
+  /// are too few free cells, and with ErrNotImplemented for a pooling type that the model does not support.
+  Result Embed(in BatchDesc* batch, in EmbeddingParams* params);
+
+  /// The vector of a text of the last Embed that succeeded, with ModelInfo::n_embd values. Fails with ErrNotFound if
+  /// that batch had no such sequence or no pooling, and with ErrInvalidArg if out_values is too small.
+  Result GetEmbedding(in int32 seq, in MutableFloatSlice out_values) const;
+
+  /// The vector of a token, if the last Embed that succeeded had no pooling. Fails with ErrOutOfRange if there is no
+  /// such token, and with ErrNotFound if it has no vector.
+  Result GetTokenEmbedding(in uint32 batch_index, in MutableFloatSlice out_values) const;
+
+  /// What PoolingType::Default means for this model.
+  Result GetDefaultPooling(out PoolingType out_pooling) const;
 };

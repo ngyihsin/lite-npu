@@ -326,11 +326,29 @@ eval->SeqCopy(0, 1, -1, -1);  // sequence 1 goes on from the same text, without 
   does not change the results.
 - **Backends** need `IBatchGraphExt` for this. The CPU and Hexagon backends have it.
 
+### Embeddings
+`--embedding` turns each `--prompt` into a vector and shows how similar the texts are:
+
+```bash
+./build/litenpu_cli --model Qwen3-Embedding-0.6B-Q8_0.gguf --backend cpu --embedding \
+  --prompt "What is the capital of China?" --prompt "The capital of China is Beijing." --embd-output vectors.json
+```
+
+`--pooling` is `mean`, `cls` (the first token), `last` or `none` (a vector for each token). By default, the model file
+says which one to use. The vectors have length 1 unless you add `--no-normalize`.
+
+In C++, `sdk::EmbedTexts` does this for a list of texts, and `IEmbeddingExt`, queried from an `IInferenceContext`, for a
+batch of tokens. The sequences in the context stay as they are, but the KV cache needs free cells for the texts.
+
+- **Models:** decoder models such as Qwen3-Embedding. Encoders such as BERT and rerankers are not supported yet.
+- **Accuracy:** the int8 mode, which is on by default, rounds more than usual at the first token of some models. This can
+  change `cls` and `mean` vectors noticeably, as in `llama.cpp`. `LITENPU_DISABLE_INT8_ACT=1` avoids it.
+
 ### Sliding-window attention
 
 If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt`, `IEmbeddingExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

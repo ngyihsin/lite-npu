@@ -545,6 +545,258 @@ TEST_CASE(DeviceFailuresLeaveNoHalfText) {
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
 
+namespace {
+
+constexpr uint32_t kEmbd = 128;  // not the size of the vocabulary
+
+struct Embedder {
+  Context c;
+  xpcom::ComPtr<IEmbeddingExt> embed;
+
+  Embedder(IModel* model, uint32_t len, uint32_t sequences, uint32_t chunk = 512)
+      : c(model, len, sequences, chunk), embed(xpcom::QueryInterface<IEmbeddingExt>(c.ctx.Get())) {
+    EXPECT_TRUE(embed != nullptr);
+  }
+  Result Embed(const sdk::Batch& b, PoolingType pooling, bool normalize = true) const {
+    BatchDesc d = b.Get();
+    EmbeddingParams p{};
+    p.pooling = pooling;
+    p.normalize = normalize ? 1u : 0u;
+    return embed->Embed(&d, &p);
+  }
+  std::vector<float> Of(int32_t seq, uint32_t n = kEmbd) const {
+    std::vector<float> out(n);
+    EXPECT_EQ(embed->GetEmbedding(seq, MutableFloatSlice(out.data(), out.size())), Result::Ok);
+    return out;
+  }
+  std::vector<float> OfToken(uint32_t i) const {
+    std::vector<float> out(kEmbd);
+    EXPECT_EQ(embed->GetTokenEmbedding(i, MutableFloatSlice(out.data(), out.size())), Result::Ok);
+    return out;
+  }
+};
+
+bool Near(const std::vector<float>& a, const std::vector<double>& b) {
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::fabs(a[i] - b[i]) > 1e-6 * std::max(1.0, std::fabs(b[i]))) return false;
+  }
+  return a.size() == b.size();
+}
+
+}  // namespace
+
+TEST_CASE(PoolingCombinesTheTokenVectors) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_embd = kEmbd;
+      Model m(backend, cfg);
+      const std::vector<int32_t> a = {1, 5, 9, 13, 4, 8, 22}, b = {7, 19, 2};
+      sdk::Batch only_a = Of(a, 0, true), only_b = Of(b, 0), both;
+      for (size_t i = 0; i < a.size(); ++i) {  // mixed
+        both.Add(a[i], 2);
+        if (i < b.size()) both.Add(b[i], 0);
+      }
+      Embedder e(m.model.Get(), 32, 3);
+      EXPECT_EQ(e.Embed(only_a, PoolingType::None, false), Result::Ok);
+      std::vector<std::vector<float>> tokens;
+      for (uint32_t i = 0; i < a.size(); ++i) tokens.push_back(e.OfToken(i));
+      const auto normalized = [](std::vector<double> v) {
+        const double length = std::sqrt(std::inner_product(v.begin(), v.end(), v.begin(), 0.0));
+        for (double& x : v) x /= length;
+        return v;
+      };
+      const auto to_double = [](const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); };
+      std::vector<double> mean(kEmbd);
+      for (const auto& t : tokens) {
+        for (size_t k = 0; k < mean.size(); ++k) mean[k] += t[k] / static_cast<double>(a.size());
+      }
+
+      const auto check = [&](PoolingType type, const std::vector<double>& expected) {
+        EXPECT_EQ(e.Embed(only_a, type, false), Result::Ok);
+        EXPECT_TRUE(Near(e.Of(0), expected));
+        EXPECT_EQ(e.Embed(only_a, type), Result::Ok);
+        const auto vector = e.Of(0);
+        EXPECT_TRUE(Near(vector, normalized(expected)));
+        // The same in a batch, in chunks, and with texts of its own in the context.
+        EXPECT_EQ(e.Embed(only_b, type), Result::Ok);
+        const auto vector_b = e.Of(0);
+        EXPECT_TRUE(vector_b != vector);
+        for (uint32_t chunk : {1u, 3u, 0u}) {
+          Embedder other(m.model.Get(), 20, 3, chunk);
+          EXPECT_EQ(other.c.Eval(Of({3, 3, 17}, 0)), Result::Ok);
+          EXPECT_EQ(other.c.Eval(Of({40, 2}, 2)), Result::Ok);
+          const auto logits = other.c.Logits();
+          EXPECT_EQ(other.Embed(both, type), Result::Ok);
+          EXPECT_TRUE(other.Of(2) == vector && other.Of(0) == vector_b);
+          std::vector<float> none(kEmbd);
+          const MutableFloatSlice out(none.data(), none.size());
+          EXPECT_EQ(other.embed->GetEmbedding(1, out), Result::ErrNotFound);
+          EXPECT_EQ(other.embed->GetEmbedding(3, out), Result::ErrInvalidArg);
+          EXPECT_EQ(other.embed->GetEmbedding(-1, out), Result::ErrInvalidArg);
+          EXPECT_EQ(other.embed->GetEmbedding(0, MutableFloatSlice(none.data(), kEmbd - 1u)), Result::ErrInvalidArg);
+          EXPECT_EQ(other.embed->GetTokenEmbedding(0, out), Result::ErrNotFound);
+          // The texts of the context are as they were.
+          EXPECT_EQ(other.c.Used(), 5u);
+          EXPECT_EQ(other.c.Length(0), 3u);
+          EXPECT_EQ(other.c.Length(2), 2u);
+          EXPECT_TRUE(other.c.Logits() == logits);
+          EXPECT_EQ(other.c.EvalTokens({9}), Result::Ok);
+          EXPECT_TRUE(other.c.Logits() == Alone(m.model.Get(), {3, 3, 17, 9}));
+        }
+      };
+      check(PoolingType::Mean, mean);
+      check(PoolingType::Cls, to_double(tokens.front()));
+      check(PoolingType::Last, to_double(tokens.back()));
+
+      // Without pooling, the mask chooses tokens.
+      sdk::Batch some;
+      for (size_t i = 0; i < a.size(); ++i) some.Add(a[i], 1, i == 2u || i == 5u);
+      std::vector<float> none(kEmbd);
+      const MutableFloatSlice out(none.data(), none.size());
+      EXPECT_EQ(e.Embed(some, PoolingType::None, false), Result::Ok);
+      EXPECT_TRUE(e.OfToken(2) == tokens[2] && e.OfToken(5) == tokens[5]);
+      EXPECT_EQ(e.embed->GetTokenEmbedding(3, out), Result::ErrNotFound);
+      EXPECT_EQ(e.embed->GetTokenEmbedding(7, out), Result::ErrOutOfRange);
+      EXPECT_EQ(e.embed->GetEmbedding(1, out), Result::ErrNotFound);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(EmbedChecksItsArguments) {
+  {
+    const PoolingType kTypes[] = {
+        PoolingType::None, PoolingType::Mean, PoolingType::Cls, PoolingType::Last, PoolingType::Rank};
+    for (int32_t type = -1; type < 6; ++type) {
+      llm::SyntheticLlamaConfig cfg{};
+      cfg.n_embd = kEmbd;
+      cfg.pooling_type = type;
+      Model m(BackendKind::Cpu, cfg);
+      Embedder e(m.model.Get(), 8, 2);
+      const PoolingType expected = type < 0 || type > 4 ? PoolingType::None : kTypes[type];
+      PoolingType pooling = PoolingType::Default;
+      EXPECT_EQ(e.embed->GetDefaultPooling(&pooling), Result::Ok);
+      EXPECT_TRUE(pooling == expected);
+      const int32_t tokens[] = {1, 5};
+      BatchDesc d{};
+      d.n_tokens = 2;
+      d.token_ids = tokens;
+      const bool rank = expected == PoolingType::Rank;
+      EXPECT_EQ(e.embed->Embed(&d, nullptr), rank ? Result::ErrNotImplemented : Result::Ok);
+      if (expected == PoolingType::Last) {
+        const auto vector = e.Of(0);
+        EXPECT_EQ(e.Embed(Of({1, 5}, 0), PoolingType::Last), Result::Ok);
+        EXPECT_TRUE(vector == e.Of(0));
+      }
+    }
+
+    llm::SyntheticLlamaConfig wide{};
+    wide.n_embd = kEmbd;
+    Model m(BackendKind::Cpu, wide);
+    Embedder e(m.model.Get(), 8, 2);
+    EXPECT_EQ(e.embed->GetDefaultPooling(nullptr), Result::ErrInvalidPointer);
+    EXPECT_EQ(e.embed->Embed(nullptr, nullptr), Result::ErrInvalidPointer);
+    EXPECT_EQ(e.Embed(sdk::Batch(), PoolingType::Mean), Result::ErrInvalidArg);
+    EXPECT_EQ(e.Embed(Of({64}, 0), PoolingType::Mean), Result::ErrInvalidArg);
+    EXPECT_EQ(e.Embed(Of({1}, 2), PoolingType::Mean), Result::ErrInvalidArg);
+    EXPECT_EQ(e.Embed(Of({1}, 0), static_cast<PoolingType>(6)), Result::ErrInvalidArg);
+    std::vector<float> values(kEmbd);
+    const MutableFloatSlice out(values.data(), values.size());
+    EXPECT_EQ(e.embed->GetEmbedding(0, out), Result::ErrNotFound);  // nothing yet
+    EXPECT_EQ(e.embed->GetTokenEmbedding(0, out), Result::ErrOutOfRange);
+
+    // The text needs room beside the others. A failure keeps the last result.
+    EXPECT_EQ(e.Embed(Of({1, 2}, 1), PoolingType::Last), Result::Ok);
+    const auto vector = e.Of(1);
+    EXPECT_EQ(e.c.EvalTokens({1, 2, 3}), Result::Ok);
+    EXPECT_EQ(e.Embed(Of({1, 2, 3, 4, 5, 6}, 1), PoolingType::Last), Result::ErrOutOfRange);
+    EXPECT_TRUE(e.Of(1) == vector);
+    EXPECT_EQ(e.Embed(Of({1, 2, 3, 4, 5}, 1), PoolingType::Last), Result::Ok);
+    EXPECT_EQ(e.c.Used(), 3u);
+
+    const int32_t token = 5;
+    BatchDesc d{};
+    d.n_tokens = 1;
+    d.token_ids = &token;
+    EmbeddingParams p{};
+    p.struct_size = 0;
+    EXPECT_EQ(e.embed->Embed(&d, &p), Result::ErrInvalidArg);
+    p.struct_size = offsetof(EmbeddingParams, normalize);  // a caller that does not know this field
+    p.pooling = PoolingType::Last;
+    p.normalize = 0;
+    EXPECT_EQ(e.embed->Embed(&d, &p), Result::Ok);
+    EXPECT_TRUE(std::fabs(std::inner_product(vector.begin(), vector.end(), vector.begin(), 0.0) - 1.0) < 1e-6);
+    const auto last = e.Of(0);
+    EXPECT_TRUE(std::fabs(std::inner_product(last.begin(), last.end(), last.begin(), 0.0) - 1.0) < 1e-6);
+
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.causal = false;
+    Model both_ways(BackendKind::Cpu, cfg);
+    EXPECT_EQ(Embedder(both_ways.model.Get(), 8, 2).Embed(Of({1}, 0), PoolingType::Mean), Result::ErrNotImplemented);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(EmbedTextsFillsTheContext) {
+  {
+    llm::SyntheticLlamaConfig cfg{};
+    cfg.n_embd = kEmbd;
+    std::vector<int32_t> without_end, with_end;
+    EXPECT_EQ(sdk::TokenizeText(Model(BackendKind::Cpu, cfg).model.Get(), "hello", without_end), Result::Ok);
+    cfg.add_eos_token = true;
+    Model m(BackendKind::Cpu, cfg);
+    EXPECT_EQ(sdk::TokenizeText(m.model.Get(), "hello", with_end), Result::Ok);
+    without_end.push_back(cfg.eos_token_id);
+    EXPECT_TRUE(with_end == without_end);
+    const std::vector<std::string> texts = {"a", "hello", "ab", "the cat", "b", "abc abc"};
+    EmbeddingParams p{};
+    p.pooling = PoolingType::Last;
+    std::vector<std::vector<float>> expected;
+    size_t longest = 0;
+    for (const std::string& text : texts) {
+      std::vector<int32_t> tokens;
+      EXPECT_EQ(sdk::TokenizeText(m.model.Get(), text, tokens), Result::Ok);
+      longest = std::max(longest, tokens.size());
+      Embedder e(m.model.Get(), 64, 1);
+      EXPECT_EQ(e.Embed(Of(tokens, 0), PoolingType::Last), Result::Ok);
+      expected.push_back(e.Of(0));
+    }
+    std::vector<std::vector<float>> result;
+    for (uint32_t sequences : {1u, 2u, 6u}) {
+      for (uint32_t room : {0u, 3u, 100u}) {
+        Context c(m.model.Get(), static_cast<uint32_t>(longest) + room + 2u, sequences);
+        EXPECT_EQ(c.EvalTokens({1, 2}), Result::Ok);
+        EXPECT_EQ(sdk::EmbedTexts(c.ctx.Get(), m.model.Get(), texts, sequences, p, result), Result::Ok);
+        EXPECT_TRUE(result == expected);
+      }
+    }
+    Context c(m.model.Get(), static_cast<uint32_t>(longest) - 1u, 6);
+    EXPECT_EQ(sdk::EmbedTexts(c.ctx.Get(), m.model.Get(), texts, 6, p, result), Result::ErrOutOfRange);
+    EXPECT_TRUE(result.empty());
+    p.pooling = PoolingType::Default;  // none in this file
+    EXPECT_EQ(sdk::EmbedTexts(c.ctx.Get(), m.model.Get(), texts, 6, p, result), Result::ErrInvalidArg);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(EvalTokensStopsAtTheLastPosition) {
+  {
+    Model m;
+    Context c(m.model.Get(), 8, 1);
+    const int32_t max = std::numeric_limits<int32_t>::max();
+    EXPECT_EQ(c.EvalTokens({1, 2}), Result::Ok);
+    EXPECT_EQ(c.batch->SeqShift(0, 1, -1, max - 4), Result::Ok);
+    EXPECT_EQ(c.Length(0), static_cast<uint32_t>(max - 2));
+    EXPECT_EQ(c.EvalTokens({3, 4, 5}), Result::ErrOutOfRange);
+    EXPECT_EQ(c.EvalTokens({3, 4}), Result::Ok);
+    EXPECT_EQ(c.EvalTokens({5}), Result::ErrOutOfRange);
+    EXPECT_EQ(c.Eval(Of({5}, 0)), Result::ErrInvalidArg);
+    EXPECT_EQ(c.Length(0), static_cast<uint32_t>(max));
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
 TEST_CASE(GenerationAndStatesWorkBesideOtherSequences) {
   {
     Model m;

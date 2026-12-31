@@ -33,9 +33,12 @@ struct SyntheticLlamaConfig {
   std::string chat_template;
   bool add_space_prefix = true;
   int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
+  bool add_eos_token = false;  // false = omit metadata key
   std::string rope_scaling_type;
   std::vector<float> rope_freqs;
   uint32_t sliding_window = 0;  // 0 = omit metadata key
+  int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
+  bool causal = true;
   std::vector<std::string> custom_vocab;
   std::vector<std::string> custom_merges;
   std::vector<float> custom_scores;
