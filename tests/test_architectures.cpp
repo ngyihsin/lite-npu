@@ -6,6 +6,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,8 @@ struct Expected {
   bool gelu = false;
   bool exact_gelu = false;
   bool relu_squared = false;
+  bool encoder = false;
+  std::vector<double> alibi_slopes;  // of the heads, if they are used instead of RoPE
   bool layer_norm = false;
   bool parallel = false;
   bool neox_rope = true;
@@ -106,6 +109,45 @@ class Reference {
       for (double& x : logits.back()) x = Cap(x * e_.logit_scale, e_.logit_cap);
     }
     return logits;
+  }
+
+  // The vector of each token, from an encoder.
+  Rows Vectors(const std::vector<int32_t>& text) const {
+    Rows h;
+    for (int32_t id : text) {
+      h.push_back(Row("token_embd.weight", static_cast<size_t>(id)));
+      if (Has("token_types.weight")) Add(h.back(), Row("token_types.weight", 0));
+      h.back() = Norm(h.back(), "token_embd_norm.weight");
+    }
+    const bool before = Has("output_norm.weight");  // the norms are before the layers
+    for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      const Rows attention = Attention(p, l, h);
+      for (size_t i = 0; i < h.size(); ++i) {
+        const Vector in = h[i];
+        Add(h[i], attention[i]);
+        if (!before) h[i] = Norm(h[i], p + "attn_output_norm.weight");
+        if (Has(p + "attn_norm_2.weight")) {
+          Add(h[i], in);
+          h[i] = Norm(h[i], p + "attn_norm_2.weight");
+        }
+        const Vector x = before ? Norm(h[i], p + "ffn_norm.weight") : h[i];
+        Vector up = Multiply(p + "ffn_up.weight", x), gate;
+        if (up.size() == 2u * cfg_.n_ff) {
+          gate.assign(up.begin(), up.begin() + cfg_.n_ff);
+          up.erase(up.begin(), up.begin() + cfg_.n_ff);
+        } else {
+          gate = Multiply(p + "ffn_gate.weight", x);
+        }
+        for (size_t c = 0; c < up.size(); ++c) up[c] *= Activation(gate[c]);
+        Add(h[i], Multiply(p + "ffn_down.weight", up));
+        if (!before) h[i] = Norm(h[i], p + "layer_output_norm.weight");
+      }
+    }
+    if (before) {
+      for (Vector& v : h) v = Norm(v, "output_norm.weight");
+    }
+    return h;
   }
 
  private:
@@ -291,7 +333,8 @@ class Reference {
     const bool windowed = e_.windowed(layer);
     Rows q, k, v, out;
     for (size_t i = 0; i < h.size(); ++i) {
-      const Vector x = Norm(h[i], p + (Has(p + "attn_norm_2.weight") ? "attn_norm_2.weight" : "attn_norm.weight"));
+      const std::string norm = p + (Has(p + "attn_norm_2.weight") ? "attn_norm_2.weight" : "attn_norm.weight");
+      const Vector x = e_.encoder && !Has(p + "attn_norm.weight") ? h[i] : Norm(h[i], norm);
       if (Has(p + "attn_qkv.weight")) {
         const Vector all = Multiply(p + "attn_qkv.weight", x);
         const auto k_at = all.begin() + cfg_.n_heads * head_dim_, v_at = k_at + cfg_.n_kv_heads * head_dim_;
@@ -307,20 +350,25 @@ class Reference {
         q[i] = Norm(q[i], p + "attn_q_norm.weight");
         k[i] = Norm(k[i], p + "attn_k_norm.weight");
       }
-      if (windowed || !e_.rope_in_window_only) {
+      if (e_.alibi_slopes.empty() && (windowed || !e_.rope_in_window_only)) {
         for (size_t at = 0; at < q[i].size(); at += head_dim_) Rotate(q[i].data() + at, i, windowed);
         for (size_t at = 0; at < k[i].size(); at += head_dim_) Rotate(k[i].data() + at, i, windowed);
       }
+    }
+    for (size_t i = 0; i < h.size(); ++i) {
       Vector joined(q[i].size());
-      const size_t first = windowed && i + 1u > e_.window ? i + 1u - e_.window : 0u;
+      const size_t half = e_.window / 2u, last = !e_.encoder ? i : windowed ? std::min(i + half, h.size() - 1u) : h.size() - 1u;
+      const size_t first = e_.encoder ? (windowed && i > half ? i - half : 0u) : windowed && i + 1u > e_.window ? i + 1u - e_.window : 0u;
       for (size_t head = 0; head < cfg_.n_heads; ++head) {
         const size_t kv = head / (cfg_.n_heads / cfg_.n_kv_heads) * head_dim_;
         double total = 0.0;
-        for (size_t t = first; t <= i; ++t) {
+        for (size_t t = first; t <= last; ++t) {
           double score = 0.0;
           for (size_t d = 0; d < head_dim_; ++d) score += q[i][head * head_dim_ + d] * k[t][kv + d];
           const double scale = e_.attention_scale > 0.0 ? e_.attention_scale : 1.0 / std::sqrt(double{1.0} * head_dim_);
-          const double weight = std::exp(Cap(score * scale, e_.attention_cap));
+          const double distance = t < i ? static_cast<double>(i - t) : static_cast<double>(t - i);
+          const double bias = e_.alibi_slopes.empty() ? 0.0 : -e_.alibi_slopes[head] * distance;
+          const double weight = std::exp(Cap(score * scale, e_.attention_cap) + bias);
           total += weight;
           for (size_t d = 0; d < head_dim_; ++d) joined[head * head_dim_ + d] += weight * v[t][kv + d];
         }
@@ -721,6 +769,222 @@ TEST_CASE(ArchitecturesMatchThePlainImplementation) {
 
 // With one layer, a key only depends on its token and position. So a text that is moved to the start of the cache must
 // give what it gives alone, which needs the RoPE of that layer.
+TEST_CASE(EncodersMatchThePlainImplementation) {
+  {
+    std::vector<Case> cases;
+    Expected e;
+    e.encoder = e.layer_norm = e.exact_gelu = true;
+    llm::SyntheticLlamaConfig cfg = SmallModel("modern-bert", 5);
+    cfg.head_dim = 0;
+    cfg.n_kv_heads = cfg.n_heads;
+    cfg.causal = false;
+    cases.push_back({"modern-bert without a window", cfg, e});
+    cfg.joint_qkv = true;
+    cfg.window_rope_freq_base = 300.0f;
+    e.window_rope_base = 300.0;
+    e.windowed = [](uint32_t layer) { return layer % 3u != 0u; };
+    for (uint32_t window : {1u, 4u, 7u, 100u}) {
+      cfg.sliding_window = e.window = window;
+      cases.push_back({"modern-bert", cfg, e});
+    }
+    cfg.sliding_window = e.window = 6;
+    cfg.sliding_window_pattern = 2;
+    cfg.hidden_activation = "silu";
+    e.exact_gelu = false;
+    e.windowed = [](uint32_t layer) { return layer % 2u != 0u; };
+    cases.push_back({"modern-bert with other settings", cfg, e});
+    cfg.windowed_layers = {true, false, false, true, true};
+    cfg.hidden_activation = "gelu_new";
+    e.gelu = true;
+    e.windowed = [list = cfg.windowed_layers](uint32_t layer) { return static_cast<bool>(list[layer]); };
+    cases.push_back({"modern-bert with a list of layers", cfg, e});
+
+    e = {};
+    e.encoder = e.layer_norm = e.gelu = true;
+    e.alibi_slopes = {0.25, 0.0625, 0.015625, 0.00390625};  // 2^-2, 2^-4, 2^-6 and 2^-8
+    cfg = SmallModel("jina-bert-v2", 2);
+    cfg.head_dim = 0;
+    cfg.n_kv_heads = cfg.n_heads;
+    cfg.causal = false;
+    cases.push_back({"jina-bert-v2", cfg, e});
+    cfg.joint_gate = true;
+    cases.push_back({"jina-bert-v2 with a joint gate", cfg, e});
+    cfg.qk_norm = true;
+    cases.push_back({"jina-bert-v2 with more norms", cfg, e});
+    cfg.n_heads = cfg.n_kv_heads = 2;
+    e.alibi_slopes = {0.0625, 0.00390625};
+    cases.push_back({"jina-bert-v2 with two heads", cfg, e});
+
+    for (const Case& c : cases) {
+      for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+        Model m(backend, c.cfg);
+        EXPECT_EQ(m.result, Result::Ok);
+        if (!m.model) continue;
+        const std::vector<int32_t> other(kText.begin() + 3, kText.begin() + 12);
+        const Reference plain(m.gguf, c.cfg, c.expected);
+        const Rows expected[] = {plain.Vectors(kText), plain.Vectors(other)};
+        ContextExParams p{};
+        p.max_seq_len = 32;
+        p.max_sequences = 2;
+        p.small_window_cache = 1;  // has no meaning here
+        auto ctx = sdk::CreateContextEx(m.model.Get(), p);
+        auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx.Get());
+        sdk::Batch batch;
+        for (int32_t id : kText) batch.Add(id, 1, true);
+        for (int32_t id : other) batch.Add(id, 0, true);
+        BatchDesc desc = batch.Get();
+        EmbeddingParams ep{};
+        ep.pooling = PoolingType::None;
+        ep.normalize = 0;
+        EXPECT_EQ(embed->Embed(&desc, &ep), Result::Ok);
+        double worst = 0.0;
+        std::vector<float> got(c.cfg.n_embd);
+        for (uint32_t i = 0; i < kText.size() + other.size(); ++i) {
+          EXPECT_EQ(embed->GetTokenEmbedding(i, MutableFloatSlice(got.data(), got.size())), Result::Ok);
+          const Vector& want = i < kText.size() ? expected[0][i] : expected[1][i - kText.size()];
+          for (size_t k = 0; k < got.size(); ++k) worst = std::max(worst, std::fabs(got[k] - want[k]));
+        }
+        if (!(worst < 1e-4)) std::cerr << "  " << c.name << ": " << worst << "\n";
+        EXPECT_TRUE(worst < 1e-4);
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(AlibiFollowsItsFormula) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      Model m(backend, SmallModel("llama", 1));
+      const auto make = [&](TensorDesc desc, const void* data) {
+        xpcom::ComPtr<IDeviceBuffer> buffer;
+        xpcom::ComPtr<ITensor> tensor;
+        EXPECT_EQ(m.dev->AllocateBuffer(static_cast<size_t>(desc.ByteSize()), 0u, buffer.Put()), Result::Ok);
+        EXPECT_EQ(m.dev->CreateTensor(desc, buffer.Get(), tensor.Put()), Result::Ok);
+        if (data != nullptr) {
+          EXPECT_EQ(tensor->WriteData(xpcom::ByteSlice(static_cast<const uint8_t*>(data), static_cast<size_t>(desc.ByteSize()))),
+                    Result::Ok);
+        }
+        return tensor;
+      };
+      const auto wave = [](size_t n, float f) {
+        std::vector<float> data(n);
+        for (size_t i = 0; i < n; ++i) data[i] = 2.0f * std::sin(static_cast<float>(i) * f);
+        return data;
+      };
+      constexpr uint32_t kTokens = 2;
+      const int32_t run[] = {4, 1, 0, 3}, row[] = {0, 0, 4, 50, 1, 1, 2, 7};  // cells 4, 0, 1, 2 and cells 1, 2
+      const int32_t where[] = {40, 52, 50, -1, 49};                           // cell 3 is not read
+      const std::vector<std::vector<uint32_t>> seen = {{4, 0, 1, 2}, {1, 2}};
+      const auto runs = make(TensorDesc::Make2D(DataType::I32, 2, 2), run);
+      const auto rows = make(TensorDesc::Make2D(DataType::I32, 4, kTokens), row);
+      const auto positions = make(TensorDesc::Make1D(DataType::I32, kCells), where);
+      // The slopes by hand: 6 heads have those of 4 heads, and then every second one of 8 heads.
+      const std::vector<std::pair<uint32_t, Vector>> slopes = {
+          {1, {1.0 / 256}}, {6, {0.25, 0.0625, 1.0 / 64, 1.0 / 256, 0.5, 0.125}},
+          {8, {0.5, 0.25, 0.125, 0.0625, 1.0 / 32, 1.0 / 64, 1.0 / 128, 1.0 / 256}}};
+      for (const auto& [heads, slope] : slopes) {
+        const std::vector<float> q = wave(size_t{kDim} * heads * kTokens, 0.7f), k = wave(size_t{kDim} * heads * kCells, 0.3f),
+                                 v = wave(size_t{kDim} * heads * kCells, 0.9f);
+        const auto tq = make(TensorDesc::Make3D(DataType::F32, kDim, heads, kTokens), q.data());
+        const auto tk = make(TensorDesc::Make3D(DataType::F32, kDim, heads, kCells), k.data());
+        const auto tv = make(TensorDesc::Make3D(DataType::F32, kDim, heads, kCells), v.data());
+        AlibiParams p{};
+        const auto worst = [&, n_heads = heads, steps = slope](double scale, double times) {
+          xpcom::ComPtr<IComputeGraph> graph;
+          xpcom::ComPtr<ITensor> out;
+          EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+          auto ext = xpcom::QueryInterface<IBiasedAttentionExt>(graph.Get());
+          EXPECT_EQ(ext->FlashAttentionAlibi(tq.Get(), tk.Get(), tv.Get(), runs.Get(), rows.Get(), positions.Get(), &p, out.Put()),
+                    Result::Ok);
+          EXPECT_EQ(graph->Compile(), Result::Ok);
+          EXPECT_EQ(graph->Compute(), Result::Ok);
+          std::vector<float> got(size_t{kDim} * n_heads * kTokens);
+          EXPECT_EQ(out->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(got.data()), got.size() * sizeof(float))),
+                    Result::Ok);
+          double most = 0.0;
+          for (uint32_t t = 0; t < kTokens; ++t) {
+            for (uint32_t h = 0; h < n_heads; ++h) {
+              Vector sum(kDim);
+              double total = 0.0;
+              for (uint32_t cell : seen[t]) {
+                double score = 0.0;
+                for (uint32_t d = 0; d < kDim; ++d) {
+                  score += double{q[(size_t{t} * n_heads + h) * kDim + d]} * k[(size_t{cell} * n_heads + h) * kDim + d];
+                }
+                const double weight = std::exp(score * scale - times * steps[h] * std::abs(row[4u * t + 3u] - where[cell]));
+                total += weight;
+                for (uint32_t d = 0; d < kDim; ++d) sum[d] += weight * v[(size_t{cell} * n_heads + h) * kDim + d];
+              }
+              for (uint32_t d = 0; d < kDim; ++d) {
+                most = std::max(most, std::fabs(got[(size_t{t} * n_heads + h) * kDim + d] - sum[d] / total));
+              }
+            }
+          }
+          return most;
+        };
+        EXPECT_TRUE(worst(1.0 / std::sqrt(8.0), 1.0) < 1e-5);
+        p.scale = 0.125f;
+        EXPECT_TRUE(worst(0.125, 1.0) < 1e-5);
+        p.max_bias = 0.0f;
+        EXPECT_TRUE(worst(0.125, 0.0) < 1e-5);
+        p.struct_size = offsetof(AlibiParams, max_bias);  // a caller that only knows about the scale
+        EXPECT_TRUE(worst(0.125, 1.0) < 1e-5);
+      }
+
+      xpcom::ComPtr<IComputeGraph> graph;
+      EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+      auto ext = xpcom::QueryInterface<IBiasedAttentionExt>(graph.Get());
+      const auto q = make(TensorDesc::Make3D(DataType::F32, kDim, 2, kTokens), nullptr);
+      const auto kv = make(TensorDesc::Make3D(DataType::F32, kDim, 2, kCells), nullptr);
+      const auto add = [&](ITensor* aq, ITensor* ak, ITensor* av, ITensor* ar, ITensor* aw, ITensor* ap, AlibiParams p) {
+        xpcom::ComPtr<ITensor> out;
+        return ext->FlashAttentionAlibi(aq, ak, av, ar, aw, ap, &p, out.Put());
+      };
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::Ok);
+      const auto three_heads = make(TensorDesc::Make3D(DataType::F32, kDim, 3, kCells), nullptr);
+      const auto fewer = make(TensorDesc::Make3D(DataType::F32, kDim, 2, kCells - 1u), nullptr);
+      const auto short_rows = make(TensorDesc::Make2D(DataType::I32, 3, kTokens), nullptr);
+      const auto one_row = make(TensorDesc::Make2D(DataType::I32, 4, 1), nullptr);
+      const auto few_positions = make(TensorDesc::Make1D(DataType::I32, kCells - 1u), nullptr);
+      const auto float_positions = make(TensorDesc::Make1D(DataType::F32, kCells), nullptr);
+      EXPECT_EQ(add(q.Get(), three_heads.Get(), three_heads.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), fewer.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), rows.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), short_rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), one_row.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), few_positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), float_positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), nullptr, {}), Result::ErrInvalidPointer);
+      for (float bad : {-1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        AlibiParams p{};
+        p.max_bias = bad;
+        EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), p), Result::ErrInvalidArg);
+        p = {};
+        p.scale = bad;
+        EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), p), Result::ErrInvalidArg);
+      }
+      AlibiParams p{};
+      p.struct_size = 0;
+      EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), p), Result::ErrInvalidArg);
+      // Rows outside of the caches are found when the graph runs.
+      for (const std::vector<int32_t>& bad : {std::vector<int32_t>{0, 0, 5, 0, 0, 0, 1, 0}, {3, 0, 1, 0, 0, 0, 1, 0}, {-1, 0, 1, 0, 0, 0, 1, 0}}) {
+        xpcom::ComPtr<IComputeGraph> other;
+        xpcom::ComPtr<ITensor> out;
+        EXPECT_EQ(m.dev->CreateGraph(other.Put()), Result::Ok);
+        auto alibi = xpcom::QueryInterface<IBiasedAttentionExt>(other.Get());
+        const auto outside = make(TensorDesc::Make2D(DataType::I32, 4, kTokens), bad.data());
+        AlibiParams params{};
+        EXPECT_EQ(alibi->FlashAttentionAlibi(q.Get(), kv.Get(), kv.Get(), runs.Get(), outside.Get(), positions.Get(), &params, out.Put()),
+                  Result::Ok);
+        EXPECT_EQ(other->Compile(), Result::Ok);
+        EXPECT_TRUE(xpcom::Failed(other->Compute()));
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
 TEST_CASE(ShiftUsesTheRopeOfEachLayer) {
   {
     std::vector<llm::SyntheticLlamaConfig> configs;
@@ -921,6 +1185,24 @@ TEST_CASE(BadFilesOfOtherArchitecturesAreRefused) {
     EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
 
     EXPECT_EQ(load(SmallModel("cohere2", 2)), Result::ErrInvalidArg);  // no window
+
+    cfg = SmallModel("bitnet", 2);
+    for (const char* name : {"blk.0.attn_sub_norm.weight", "blk.1.ffn_sub_norm.weight"}) {
+      EXPECT_EQ(load_without(cfg, name), Result::ErrNotFound);
+    }
+    for (const char* arch : {"modern-bert", "jina-bert-v2"}) {
+      cfg = SmallModel(arch, 2);
+      cfg.head_dim = 0;
+      cfg.n_kv_heads = cfg.n_heads;
+      cfg.causal = false;
+      EXPECT_EQ(load(cfg), Result::Ok);
+      const bool modern = cfg.architecture == "modern-bert";
+      for (const char* name : {"token_embd_norm.weight", modern ? "output_norm.weight" : "blk.0.attn_output_norm.weight",
+                               modern ? "blk.1.attn_norm.weight" : "blk.1.layer_output_norm.weight", "blk.0.ffn_up.weight",
+                               "blk.1.ffn_down.weight", "blk.0.attn_output.weight"}) {
+        EXPECT_EQ(load_without(cfg, name), Result::ErrNotFound);
+      }
+    }
 
     cfg = SmallModel("gpt-oss", 2);
     cfg.sliding_window = 4;

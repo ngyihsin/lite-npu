@@ -225,17 +225,20 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   const uint32_t ssm_inner = cfg.ssm_inner != 0u ? cfg.ssm_inner : 2u * cfg.n_embd;
   const bool gpt_oss = arch == "gpt-oss";
   const bool all_biases = arch == "gptneox" || arch == "starcoder2" || gpt_oss;
-  const bool bert = arch == "bert", encoder = bert || arch == "nomic-bert";
+  const bool bert = arch == "bert", modern_bert = arch == "modern-bert", jina = arch == "jina-bert-v2";
+  const bool encoder = bert || modern_bert || jina || arch == "nomic-bert";
   if (encoder) {
     const auto add_norm = [&](const std::string& name) {
-      tensors.push_back(make_vec(name + ".weight", cfg.n_embd, 0.9f, false));
-      tensors.push_back(make_vec(name + ".bias", cfg.n_embd, 0.0f, true));
+      tensors.push_back(make_vec(name + ".weight", cfg.n_embd, 0.9f, cfg.random_norms, 0.3f));
+      if (!modern_bert) tensors.push_back(make_vec(name + ".bias", cfg.n_embd, 0.0f, true));
     };
     const auto add_layer = [&](const std::string& name, uint32_t cols, uint32_t rows) {
       tensors.push_back(make_matrix(name + ".weight", cols, rows, cfg.weight_type));
-      if (bert) tensors.push_back(make_vec(name + ".bias", rows, 0.0f, true));
+      const bool gate = name.find("ffn_gate") != std::string::npos || (jina && rows == 2u * cfg.n_ff);
+      if (bert || (jina && !gate)) tensors.push_back(make_vec(name + ".bias", rows, 0.0f, true));
     };
-    if (cfg.single_token_type) {
+    if (modern_bert) {
+    } else if (cfg.single_token_type) {
       tensors.push_back(make_vec("token_types.weight", cfg.n_embd, 0.0f, true));
     } else {
       tensors.push_back(make_matrix("token_types.weight", cfg.n_embd, 2, DataType::F32));
@@ -252,12 +255,22 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
         add_layer(p + "attn_v", cfg.n_embd, kv_dim);
       }
       add_layer(p + "attn_output", cfg.n_embd, cfg.n_embd);
-      add_norm(p + "attn_output_norm");
-      if (!bert) add_layer(p + "ffn_gate", cfg.n_embd, cfg.n_ff);
-      add_layer(p + "ffn_up", cfg.n_embd, cfg.n_ff);
+      const bool joint_gate = modern_bert || cfg.joint_gate;
+      if (modern_bert) {
+        if (l != 0u) add_norm(p + "attn_norm");
+        add_norm(p + "ffn_norm");
+      } else {
+        add_norm(p + "attn_output_norm");
+        add_norm(p + "layer_output_norm");
+      }
+      if (jina && cfg.qk_norm) {
+        for (const char* name : {"attn_q_norm", "attn_k_norm", "attn_norm_2"}) add_norm(p + name);
+      }
+      if (!bert && !joint_gate) add_layer(p + "ffn_gate", cfg.n_embd, cfg.n_ff);
+      add_layer(p + "ffn_up", cfg.n_embd, joint_gate ? 2u * cfg.n_ff : cfg.n_ff);
       add_layer(p + "ffn_down", cfg.n_ff, cfg.n_embd);
-      add_norm(p + "layer_output_norm");
     }
+    if (modern_bert) add_norm("output_norm");
   }
   const auto add_rms_norm = [&](const std::string& name, uint32_t len, uint32_t rows = 1) {
     tensors.push_back(make_vec(name, len * rows, 1.0f, cfg.random_norms));
