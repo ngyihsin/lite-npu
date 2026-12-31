@@ -460,6 +460,9 @@ jobs:
           ./build/test_real_gguf --model "$model" --batch --tokens 12 \
             --prompt "Once upon a time" --prompt "The capital of France is" --prompt "Hello" \
             --prompt "A list of colors: red, green, blue, yellow, orange,"
+          # Longer than the 1536 rows that the small cache has.
+          ./build/test_real_gguf --model "$model" --compare-window-cache --ctx-len 2600 \
+            --prompt "$(cat tests/data/long_prompt.txt)"
           rm -rf "$WORK_DIR"
       # GPT-NeoX: LayerNorm, biases, one matrix for Q, K and V, RoPE for a quarter of each head, and exact GELU.
       - name: Verify Pythia

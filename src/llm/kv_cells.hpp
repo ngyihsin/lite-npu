@@ -63,8 +63,17 @@ class KvCells {
   // others use too are replaced by new ones. Unless the result is Ok, nothing changes.
   ShiftResult Shift(size_t seq, int64_t begin, int64_t end, int64_t distance, std::vector<Move>& out_moves);
 
-  // Appends the runs that hold the first n tokens of a sequence, in order.
-  void AppendRuns(size_t seq, size_t n, std::vector<Run>& out) const;
+  // Appends the runs that hold n tokens of a sequence, in order.
+  void AppendRuns(size_t seq, size_t n, std::vector<Run>& out, size_t first = 0) const;
+
+  // A range of positions.
+  struct Range {
+    int64_t begin = 0;
+    int64_t end = 0;
+  };
+  // Removes the oldest tokens until n cells are free. Each sequence keeps its last n_last positions, and those in its
+  // range of keep. False if that is not enough.
+  bool MakeRoom(size_t n, int64_t n_last, const std::vector<Range>& keep) noexcept;
 
  private:
   uint32_t FindFree(const Sequence& after) const noexcept;

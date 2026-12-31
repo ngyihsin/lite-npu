@@ -264,7 +264,8 @@ xpcom::Result MakeReshapedView(INpuDevice* device,
 class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt, IKvCacheExt, IBatchEvalExt, IEmbeddingExt> {
  public:
   LlamaContextImpl(std::shared_ptr<LoadedModelData> model, const ContextExParams& params)
-      : model_(std::move(model)), params_(params), cells_(params.max_seq_len, size_t{2} * params.max_sequences) {}
+      : model_(std::move(model)), params_(params), cells_(params.max_seq_len, size_t{2} * params.max_sequences),
+        window_cells_(WindowCacheSize(*model_, params), cells_.SequenceCount()) {}
 
   xpcom::Result InitKvCache() {
     if (model_->encoder) return xpcom::Result::Ok;  // needs neither a cache nor logits
@@ -276,10 +277,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     const uint32_t head_dim = model_->head_dim;
     const uint32_t n_kv = model_->cache_heads;
-    const uint32_t max_seq = std::max(params_.max_seq_len, 1u);
+    const uint32_t window_rows = WindowCacheSize(*model_, params_);
+    small_window_ = window_rows > 0u;
 
     kv_cache_.resize(model_->info.n_layers);
     for (uint32_t l = 0; l < model_->info.n_layers; ++l) {
+      const uint32_t max_seq = UsesWindowCells(model_->layers[l]) ? window_rows : std::max(params_.max_seq_len, 1u);
       const TensorDesc kd = TensorDesc::Make3D(params_.k_cache_type, head_dim, n_kv, max_seq);
       xpcom::ComPtr<IDeviceBuffer> kb, vb;
       XPCOM_TRY(model_->device->AllocateBuffer(
@@ -310,6 +313,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     std::fill(states_.GetRows().begin(), states_.GetRows().end(), -1);
     cells_.Clear();
+    window_cells_.Clear();
     batch_rows_.clear();
     std::fill(logits_.begin(), logits_.end(), 0.0f);
     return xpcom::Result::Ok;
@@ -438,7 +442,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (model_->encoder) {
         XPCOM_TRY(EvalTexts(batch, texts, add));
       } else {
-        Rollback free_cells(cells_, states_);  // also after success
+        Rollback free_cells(*this);  // also after success
         XPCOM_TRY(EvalAll(batch, OutputKind::Hidden, add));
       }
 
@@ -497,6 +501,16 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         const int64_t end = std::max(cells_.Get(from).End(), cells_.Get(to).End());
         if (p0 > 0 || RangeEnd(p1) < end) return xpcom::Result::ErrNotImplemented;
       }
+      if (small_window_) {
+        if (!WindowIsComplete({{to, 0, p0}, {from, p0, RangeEnd(p1)}, {to, RangeEnd(p1), kEnd}})) {
+          return xpcom::Result::ErrNotImplemented;
+        }
+        llm::KvCells window_cells = window_cells_;  // in case the other copy fails
+        window_cells.Copy(from, to, p0, RangeEnd(p1));
+        cells_.Copy(from, to, p0, RangeEnd(p1));
+        window_cells_ = std::move(window_cells);
+        return xpcom::Result::Ok;
+      }
       cells_.Copy(from, to, p0, RangeEnd(p1));
       if (IsRecurrent()) states_.GetRows()[to] = states_.GetRows()[from];
       return xpcom::Result::Ok;
@@ -506,6 +520,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   XPCOM_METHOD_IMPL(xpcom::Result) SeqKeep(int32_t seq) override {
     if (!IsSequence(seq)) return xpcom::Result::ErrInvalidArg;
     cells_.Keep(static_cast<size_t>(seq));
+    if (small_window_) window_cells_.Keep(static_cast<size_t>(seq));
     std::vector<int32_t>& rows = states_.GetRows();
     for (size_t i = 0; i < rows.size(); ++i) {
       if (i != static_cast<size_t>(seq)) rows[i] = -1;
@@ -620,7 +635,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
                s.positions[common] == static_cast<int32_t>(common)) {
           ++common;
         }
-        if (IsRecurrent() && common != s.Size()) common = 0;  // a state can't go back
+        if (!CanRemove(0, common == 0u ? 0 : int64_t{s.positions[common - 1u]} + 1, kEnd)) common = 0;
       }
       XPCOM_TRY(RemoveTokens(0, common == 0u ? 0 : cells_.Get(0).positions[common - 1u] + int64_t{1}, RangeEnd(-1)));
       reused_tokens_ = static_cast<uint32_t>(common);
@@ -703,12 +718,15 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       const size_t first = s.CountBefore(keep_n);
       const size_t moved = s.CountBefore(int64_t{keep_n} + discard_n);
       const size_t n_moved = s.Size() - moved;
+      if (!WindowIsComplete({{0, 0, keep_n}, {0, int64_t{keep_n} + discard_n, kEnd, -int64_t{discard_n}}})) {
+        return xpcom::Result::ErrNotImplemented;
+      }
       if (n_moved - cells_.CountOwn(0, moved, n_moved) > cells_.FreeCount() + cells_.CountOwn(0, first, moved - first)) {
         return xpcom::Result::ErrOutOfRange;
       }
-      cells_.Remove(0, keep_n, int64_t{keep_n} + discard_n);
+      RemoveCells(0, keep_n, int64_t{keep_n} + discard_n);
       const xpcom::Result hr = Guard([&] { return Shift(0, keep_n, RangeEnd(-1), -int64_t{discard_n}); });
-      if (xpcom::Failed(hr)) cells_.Remove(0, keep_n, RangeEnd(-1));
+      if (xpcom::Failed(hr)) Drop(0, keep_n, kEnd);
       return hr;
     });
   }
@@ -739,7 +757,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   // The state is a StateHeader, the token IDs, the logits, and for each layer the used rows of the key cache
-  // and of the value cache. Recurrent models have the states of the layers instead of these rows.
+  // and of the value cache. Recurrent models have the states of the layers instead of these rows. With a small window
+  // cache, a uint32_t after the header says how many tokens the rows of the layers with a window are for.
   XPCOM_METHOD_IMPL(xpcom::Result) SaveState(xpcom::IBuffer** out_state) const override {
     XPCOM_ENSURE_ARG_POINTER(out_state);
     *out_state = nullptr;
@@ -749,16 +768,26 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       const llm::KvCells::Sequence& s = cells_.Get(0);
       if (static_cast<size_t>(s.End()) != s.Size()) return xpcom::Result::ErrNotImplemented;  // there is a gap
       XPCOM_TRY(MakeStateHeader(static_cast<uint32_t>(s.Size()), header));
-      std::vector<uint8_t> state(StateSize(header));
+      uint32_t n_window = 0;
+      if (small_window_) {
+        // As many as fit into any context with this window, but only those without a gap before them.
+        const llm::KvCells::Sequence& w = window_cells_.Get(0);
+        const auto limit = std::min<size_t>(w.Size(), size_t{2} * (model_->sliding_window - 1u));
+        while (n_window < limit && w.positions[w.Size() - 1u - n_window] == s.End() - 1 - static_cast<int32_t>(n_window)) {
+          ++n_window;
+        }
+      }
+      std::vector<uint8_t> state(StateSize(header, n_window));
       uint8_t* at = state.data();
       const auto put = [&](const void* data, size_t size) {
         if (size > 0u) std::memcpy(at, data, size);
         at += size;
       };
       put(&header, sizeof(header));
+      if (small_window_) put(&n_window, sizeof(n_window));
       put(s.tokens.data(), s.Size() * sizeof(int32_t));
       put(logits_.data(), logits_.size() * sizeof(float));
-      XPCOM_TRY(ForEachUsedCache([&](ITensor* rows, size_t size) {
+      XPCOM_TRY(ForEachUsedCache(n_window, [&](ITensor* rows, size_t size) {
         XPCOM_TRY(rows->ReadData(xpcom::MutableByteSlice(at, size)));
         at += size;
         return xpcom::Result::Ok;
@@ -783,9 +812,18 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (std::memcmp(&header, &expected, sizeof(header)) != 0) return xpcom::Result::ErrInvalidArg;
       const llm::KvCells::Sequence& old = cells_.Get(0);
       if (header.n_tokens > cells_.FreeCount() + cells_.CountOwn(0, 0, old.Size())) return xpcom::Result::ErrOutOfRange;
-      if (state.length != StateSize(header)) return xpcom::Result::ErrInvalidArg;
-
       const uint8_t* at = state.data + sizeof(header);
+      uint32_t n_window = 0;
+      if (small_window_) {
+        if (state.length < sizeof(header) + sizeof(n_window)) return xpcom::Result::ErrInvalidArg;
+        std::memcpy(&n_window, at, sizeof(n_window));
+        at += sizeof(n_window);
+        const uint32_t needed = std::min(header.n_tokens, model_->sliding_window - 1u);
+        const uint64_t most = std::min<uint64_t>(header.n_tokens, uint64_t{2} * (model_->sliding_window - 1u));
+        if (n_window < needed || n_window > most) return xpcom::Result::ErrInvalidArg;
+      }
+      if (state.length != StateSize(header, n_window)) return xpcom::Result::ErrInvalidArg;
+
       std::vector<int32_t> tokens(header.n_tokens);
       if (!tokens.empty()) std::memcpy(tokens.data(), at, tokens.size() * sizeof(int32_t));
       at += tokens.size() * sizeof(int32_t);
@@ -799,16 +837,23 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         if (!std::isfinite(l)) return xpcom::Result::ErrInvalidArg;
       }
 
-      cells_.Truncate(0, 0);
+      std::vector<llm::KvCells::Range> keep(window_cells_.SequenceCount());
+      RemoveCells(0, 0, kEnd);
       if (IsRecurrent()) states_.GetRows()[0] = -1;
-      Rollback rollback(cells_, states_);  // in case writing fails half way
+      Rollback rollback(*this);  // in case writing fails half way
       if (IsRecurrent() && !tokens.empty()) {
         const int32_t row = states_.FindFree({});
         if (row < 0) return xpcom::Result::ErrFailure;
         states_.GetRows()[0] = row;
       }
       for (size_t i = 0; i < tokens.size(); ++i) cells_.Append(0, tokens[i], static_cast<int32_t>(i));
-      XPCOM_TRY(ForEachUsedCache([&](ITensor* rows, size_t size) {
+      if (small_window_) {
+        if (!window_cells_.MakeRoom(n_window, NeededRows(), keep)) return xpcom::Result::ErrFailure;
+        for (size_t i = tokens.size() - n_window; i < tokens.size(); ++i) {
+          window_cells_.Append(0, tokens[i], static_cast<int32_t>(i));
+        }
+      }
+      XPCOM_TRY(ForEachUsedCache(n_window, [&](ITensor* rows, size_t size) {
         XPCOM_TRY(rows->WriteData(xpcom::ByteSlice(at, size)));
         at += size;
         return xpcom::Result::Ok;
@@ -829,7 +874,6 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     int32_t position = 0;
     uint32_t seq = 0;
     int32_t output = -1;  // which row of the results it gets
-    size_t index = 0;     // in its sequence
   };
 
   // The tokens of a sequence in a batch, or -1.
@@ -846,26 +890,30 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   // Takes back what is added to the sequences after it was made.
   class Rollback {
    public:
-    Rollback(llm::KvCells& cells, llm::SequenceStates& states)
-        : cells_(cells), states_(states), rows_(states.GetRows()), sizes_(cells.SequenceCount()) {
-      for (size_t seq = 0; seq < sizes_.size(); ++seq) sizes_[seq] = cells.Get(seq).Size();
+    explicit Rollback(LlamaContextImpl& context)
+        : context_(context), rows_(context.states_.GetRows()), needed_(context.cells_.SequenceCount()) {
+      for (size_t seq = 0; seq < needed_.size(); ++seq) {
+        const int64_t end = context.cells_.Get(seq).End();
+        needed_[seq] = {end - context.NeededRows(), end};
+      }
     }
     ~Rollback() {
       if (cancelled_) return;
-      for (size_t seq = 0; seq < sizes_.size(); ++seq) cells_.Truncate(seq, sizes_[seq]);
-      states_.GetRows().swap(rows_);
+      for (size_t seq = 0; seq < needed_.size(); ++seq) context_.RemoveCells(seq, needed_[seq].end, kEnd);
+      context_.states_.GetRows().swap(rows_);
     }
     Rollback(const Rollback&) = delete;
     Rollback& operator=(const Rollback&) = delete;
     void Cancel() noexcept { cancelled_ = true; }
     // Where the states of the sequences were. They stay as they are until this is gone.
     const llm::SequenceStates::Rows& OldRows() const noexcept { return rows_; }
+    // What the next token of each sequence would have needed from the small window cache.
+    const std::vector<llm::KvCells::Range>& NeededRanges() const noexcept { return needed_; }
 
    private:
-    llm::KvCells& cells_;
-    llm::SequenceStates& states_;
+    LlamaContextImpl& context_;
     llm::SequenceStates::Rows rows_;
-    std::vector<size_t> sizes_;
+    std::vector<llm::KvCells::Range> needed_;
     bool cancelled_ = false;
   };
 
@@ -882,16 +930,73 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   bool IsRecurrent() const noexcept { return model_->recurrent.kind != llm::Recurrence::None; }
 
-  // Removes a range of positions. The states of recurrent models can only lose all tokens, or none.
-  xpcom::Result RemoveTokens(size_t seq, int64_t begin, int64_t end) noexcept {
-    if (IsRecurrent()) {
-      const llm::KvCells::Sequence& s = cells_.Get(seq);
-      const size_t first = s.CountBefore(begin), last = s.CountBefore(end);
-      if (first >= last) return xpcom::Result::Ok;
-      if (last - first != s.Size()) return xpcom::Result::ErrNotImplemented;
-      states_.GetRows()[seq] = -1;
+  // The size of the cache of the layers with a window, or 0 if they need no smaller one. Each sequence needs the rows of
+  // one window for its next token, and those of another one until a batch is done, in case it fails.
+  static uint32_t WindowCacheSize(const LoadedModelData& model, const ContextExParams& p) noexcept {
+    if (p.small_window_cache == 0u || model.sliding_window == 0u || p.max_ubatch_tokens == 0u) return 0;
+    if (std::none_of(model.layers.begin(), model.layers.end(), [](const LayerWeights& lw) { return lw.windowed; })) {
+      return 0;
     }
+    const uint64_t rows = uint64_t{2} * model.sliding_window * p.max_sequences + p.max_ubatch_tokens;
+    return rows < p.max_seq_len ? static_cast<uint32_t>(rows) : 0u;
+  }
+  bool UsesWindowCells(const LayerWeights& layer) const noexcept { return small_window_ && layer.windowed; }
+  // How many positions before a token its window has.
+  int64_t NeededRows() const noexcept { return small_window_ ? int64_t{model_->sliding_window} - 1 : 0; }
+
+  // Tokens that a sequence is made of, and how far they move.
+  struct Piece {
+    size_t seq;
+    int64_t begin;
+    int64_t end;
+    int64_t distance = 0;
+  };
+  // Whether the small window cache has all rows that the next token of a sequence made of these pieces needs.
+  bool WindowIsComplete(std::initializer_list<Piece> pieces) const noexcept {
+    if (!small_window_) return true;
+    int64_t end = 0;
+    for (const Piece& p : pieces) {
+      const llm::KvCells::Sequence& s = cells_.Get(p.seq);
+      const size_t last = s.CountBefore(p.end);
+      if (last > s.CountBefore(p.begin)) end = std::max(end, s.positions[last - 1u] + p.distance + 1);
+    }
+    for (const Piece& p : pieces) {
+      const int64_t begin = std::max(p.begin, end - NeededRows() - p.distance);
+      if (begin >= p.end) continue;
+      const auto count = [&](const llm::KvCells& cells) {
+        return cells.Get(p.seq).CountBefore(p.end) - cells.Get(p.seq).CountBefore(begin);
+      };
+      if (count(cells_) != count(window_cells_)) return false;
+    }
+    return true;
+  }
+
+  // Whether a sequence can lose a range of positions. The states of recurrent models can only lose all tokens, or none.
+  bool CanRemove(size_t seq, int64_t begin, int64_t end) const noexcept {
+    if (!IsRecurrent()) return WindowIsComplete({{seq, 0, begin}, {seq, end, kEnd}});
+    const llm::KvCells::Sequence& s = cells_.Get(seq);
+    const size_t first = s.CountBefore(begin), last = s.CountBefore(end);
+    return first >= last || last - first == s.Size();
+  }
+
+  void RemoveCells(size_t seq, int64_t begin, int64_t end) noexcept {
     cells_.Remove(seq, begin, end);
+    if (small_window_) window_cells_.Remove(seq, begin, end);
+  }
+
+  // Removes a range whose rows are lost, or the whole sequence if it can't do without them.
+  void Drop(size_t seq, int64_t begin, int64_t end) noexcept {
+    if (!CanRemove(seq, begin, end)) {
+      begin = 0;
+      end = kEnd;
+    }
+    RemoveCells(seq, begin, end);
+  }
+
+  xpcom::Result RemoveTokens(size_t seq, int64_t begin, int64_t end) noexcept {
+    if (!CanRemove(seq, begin, end)) return xpcom::Result::ErrNotImplemented;
+    RemoveCells(seq, begin, end);
+    if (IsRecurrent() && cells_.Get(seq).Size() == 0u) states_.GetRows()[seq] = -1;
     return xpcom::Result::Ok;
   }
 
@@ -900,7 +1005,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   bool IsSequence(int32_t seq) const noexcept {
     return seq >= 0 && static_cast<uint32_t>(seq) < params_.max_sequences;
   }
-  static int64_t RangeEnd(int32_t p1) noexcept { return p1 < 0 ? std::numeric_limits<int32_t>::max() : p1; }
+  static constexpr int64_t kEnd = std::numeric_limits<int32_t>::max();  // behind all positions
+  static int64_t RangeEnd(int32_t p1) noexcept { return p1 < 0 ? kEnd : p1; }
   const float* BatchLogits(int32_t row) const noexcept {
     return batch_logits_.data() + static_cast<size_t>(row) * logits_.size();
   }
@@ -968,15 +1074,16 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     last_graphs_ = 0;
     last_fused_ops_ = 0;
     last_dsp_cycles_ = 0;
-    Rollback rollback(cells_, states_);
-    for (BatchToken& t : batch) {
-      t.index = cells_.Get(t.seq).Size();
-      cells_.Append(t.seq, t.id, t.position);
-    }
+    Rollback rollback(*this);
+    for (const BatchToken& t : batch) cells_.Append(t.seq, t.id, t.position);
     const size_t limit = params_.max_ubatch_tokens > 0u ? params_.max_ubatch_tokens : batch.size();
     for (size_t at = 0; at < batch.size(); at += limit) {
       const BatchToken* chunk = batch.data() + at;
       const auto n = static_cast<uint32_t>(std::min(limit, batch.size() - at));
+      if (small_window_) {
+        if (!window_cells_.MakeRoom(n, NeededRows(), rollback.NeededRanges())) return xpcom::Result::ErrFailure;
+        for (uint32_t i = 0; i < n; ++i) window_cells_.Append(chunk[i].seq, chunk[i].id, chunk[i].position);
+      }
       if (!IsRecurrent()) {
         XPCOM_TRY(EvalChunk(chunk, n, kind, take, {}));
         continue;
@@ -1016,39 +1123,44 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   // Whether the tokens are one piece of a sequence that has its token at position i in cell i, up to them.
-  bool IsSimple(const BatchToken* batch, uint32_t n_tok) const noexcept {
-    const llm::KvCells::Sequence& s = cells_.Get(batch[0].seq);
+  static bool IsSimple(const llm::KvCells& cells, const BatchToken* batch, uint32_t n_tok) noexcept {
+    const llm::KvCells::Sequence& s = cells.Get(batch[0].seq);
     for (uint32_t i = 0; i < n_tok; ++i) {
       if (batch[i].seq != batch[0].seq) return false;
     }
-    for (size_t i = 0; i <= batch[n_tok - 1u].index; ++i) {
+    const size_t n_seen = s.CountBefore(int64_t{batch[n_tok - 1u].position} + 1);
+    for (size_t i = 0; i < n_seen; ++i) {
       if (s.cells[i] != i || s.positions[i] != static_cast<int32_t>(i)) return false;
     }
     return true;
   }
 
   // The rows that each token sees, for IBatchGraphExt::FlashAttentionRuns.
-  void ListRows(const BatchToken* batch,
-                uint32_t n_tok,
-                uint32_t window,  // 0 = none
-                std::vector<int32_t>& out_runs,
-                std::vector<int32_t>& out_rows) const {
-    std::vector<size_t> sizes(cells_.SequenceCount());  // how many tokens of a sequence are seen
-    for (uint32_t i = 0; i < n_tok; ++i) sizes[batch[i].seq] = batch[i].index + 1u;
+  static void ListRows(const llm::KvCells& cells,
+                       const BatchToken* batch,
+                       uint32_t n_tok,
+                       uint32_t window,  // 0 = none
+                       std::vector<int32_t>& out_runs,
+                       std::vector<int32_t>& out_rows) {
+    std::vector<size_t> sizes(cells.SequenceCount());  // how many tokens of a sequence are seen
+    std::vector<size_t> seen(n_tok);                   // the same by each token
+    for (uint32_t i = 0; i < n_tok; ++i) {
+      seen[i] = sizes[batch[i].seq] = cells.Get(batch[i].seq).CountBefore(int64_t{batch[i].position} + 1);
+    }
     std::vector<int32_t> first_run(sizes.size());
     std::vector<llm::KvCells::Run> runs;
     for (size_t seq = 0; seq < sizes.size(); ++seq) {
       first_run[seq] = static_cast<int32_t>(runs.size());
-      cells_.AppendRuns(seq, sizes[seq], runs);
+      cells.AppendRuns(seq, sizes[seq], runs);
     }
     for (const llm::KvCells::Run& run : runs) {
       out_runs.insert(out_runs.end(), {static_cast<int32_t>(run.first), static_cast<int32_t>(run.count)});
     }
     for (uint32_t i = 0; i < n_tok; ++i) {
       const BatchToken& t = batch[i];
-      const size_t skip = window > 0u ? cells_.Get(t.seq).CountBefore(int64_t{t.position} - window + 1) : 0u;
+      const size_t skip = window > 0u ? cells.Get(t.seq).CountBefore(int64_t{t.position} - window + 1) : 0u;
       out_rows.insert(out_rows.end(), {first_run[t.seq], static_cast<int32_t>(skip),
-                                       static_cast<int32_t>(t.index + 1u - skip)});
+                                       static_cast<int32_t>(seen[i] - skip)});
     }
   }
 
@@ -1089,17 +1201,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
     std::vector<int32_t> ids(n_tok);
     std::vector<int32_t> outputs;  // tokens of which the results are needed
-    // Where the keys and values go. All tokens that follow each other in the batch and in the cache are one run.
-    std::vector<llm::KvCells::Run> new_cells;
     for (uint32_t i = 0; i < n_tok; ++i) {
       ids[i] = batch[i].id;
       if (batch[i].output >= 0) outputs.push_back(static_cast<int32_t>(i));
-      const uint32_t cell = cells_.Get(batch[i].seq).cells[batch[i].index];
-      if (!new_cells.empty() && new_cells.back().first + new_cells.back().count == cell) {
-        ++new_cells.back().count;
-      } else {
-        new_cells.push_back({cell, 1u});
-      }
     }
     if (IsRecurrent()) {  // the tokens are sorted by sequence, but the results must be in the order of the batch
       std::stable_sort(outputs.begin(), outputs.end(),
@@ -1110,24 +1214,44 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
     // A single text whose cells are in order needs no lists.
     const int32_t start_pos = batch[0].position;
-    const bool simple = IsRecurrent() || IsSimple(batch, n_tok);
-    xpcom::ComPtr<IBatchGraphExt> lists;
-    xpcom::ComPtr<ITensor> positions, runs;
-    xpcom::ComPtr<ITensor> rows[2];  // without and with the window
-    if (!simple) {
-      lists = xpcom::QueryInterface<IBatchGraphExt>(graph.Get());
+    auto lists = xpcom::QueryInterface<IBatchGraphExt>(graph.Get());
+    xpcom::ComPtr<ITensor> positions;
+    if (!IsRecurrent() && !IsSimple(cells_, batch, n_tok)) {
       if (!lists) return xpcom::Result::ErrNotImplemented;
       std::vector<int32_t> position_list(n_tok);
       for (uint32_t i = 0; i < n_tok; ++i) position_list[i] = batch[i].position;
       XPCOM_TRY(upload(position_list, TensorDesc::Make1D(DataType::I32, n_tok), positions));
-      for (const LayerWeights& lw : model_->layers) {
-        xpcom::ComPtr<ITensor>& list = rows[lw.windowed ? 1 : 0];
-        if (list) continue;
-        std::vector<int32_t> run_list, row_list;
-        ListRows(batch, n_tok, lw.windowed ? model_->sliding_window : 0u, run_list, row_list);
-        if (!runs) XPCOM_TRY(upload(run_list, TensorDesc::Make2D(DataType::I32, 2, run_list.size() / 2u), runs));
-        XPCOM_TRY(upload(row_list, TensorDesc::Make2D(DataType::I32, 3, n_tok), list));
+    }
+    // How the layers use their cache.
+    struct CacheUse {
+      bool known = false;
+      bool simple = false;
+      std::vector<llm::KvCells::Run> new_cells;  // where the keys and values go
+      xpcom::ComPtr<ITensor> runs, rows;         // unless it is simple
+    };
+    CacheUse uses[2];  // without and with the window
+    for (const LayerWeights& lw : model_->layers) {
+      CacheUse& use = uses[lw.windowed ? 1 : 0];
+      if (use.known) continue;
+      use.known = true;
+      const llm::KvCells& cells = UsesWindowCells(lw) ? window_cells_ : cells_;
+      // All tokens that follow each other in the batch and in the cache are one run.
+      for (uint32_t i = 0; i < n_tok; ++i) {
+        const llm::KvCells::Sequence& s = cells.Get(batch[i].seq);
+        const uint32_t cell = s.cells[s.CountBefore(batch[i].position)];
+        if (!use.new_cells.empty() && use.new_cells.back().first + use.new_cells.back().count == cell) {
+          ++use.new_cells.back().count;
+        } else {
+          use.new_cells.push_back({cell, 1u});
+        }
       }
+      use.simple = IsSimple(cells, batch, n_tok);
+      if (use.simple) continue;
+      if (!lists) return xpcom::Result::ErrNotImplemented;
+      std::vector<int32_t> run_list, row_list;
+      ListRows(cells, batch, n_tok, lw.windowed ? model_->sliding_window : 0u, run_list, row_list);
+      XPCOM_TRY(upload(run_list, TensorDesc::Make2D(DataType::I32, 2, run_list.size() / 2u), use.runs));
+      XPCOM_TRY(upload(row_list, TensorDesc::Make2D(DataType::I32, 3, n_tok), use.rows));
     }
     // Only for models that need it.
     auto decoder = xpcom::QueryInterface<IDecoderGraphExt>(graph.Get());
@@ -1297,6 +1421,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     for (uint32_t l = 0; l < model_->layers.size(); ++l) {  // recurrent models have none here
       const LayerWeights& lw = model_->layers[l];
+      const CacheUse& use = uses[lw.windowed ? 1 : 0];
 
       // Attention RMSNorm + scale (automatically fused into HTP_OP_RMS_NORM_MUL on Hexagon).
       xpcom::ComPtr<ITensor> shared_in, attn_in;
@@ -1377,8 +1502,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (v_3d && RotatesCache(params_.v_cache_type)) XPCOM_TRY(Rotate(graph.Get(), v_3d));
 
       // Write K and V into the persistent KV cache buffers before attention reads them.
-      XPCOM_TRY(StoreRows(graph.Get(), kv_cache_[l].k.Get(), k_rope.Get(), new_cells));
-      if (v_3d) XPCOM_TRY(StoreRows(graph.Get(), kv_cache_[l].v.Get(), v_3d.Get(), new_cells));
+      XPCOM_TRY(StoreRows(graph.Get(), kv_cache_[l].k.Get(), k_rope.Get(), use.new_cells));
+      if (v_3d) XPCOM_TRY(StoreRows(graph.Get(), kv_cache_[l].v.Get(), v_3d.Get(), use.new_cells));
       ITensor* k_cache = kv_cache_[l].k.Get();
       ITensor* v_cache = v_3d ? kv_cache_[l].v.Get() : k_cache;
 
@@ -1391,17 +1516,17 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       const float soft_cap = model_->attention_soft_cap;
 
       xpcom::ComPtr<ITensor> attn_3d, attn_2d, attn_proj, h_after_attn;
-      if (!simple && (soft_cap > 0.0f || lw.sinks)) {
+      if (!use.simple && (soft_cap > 0.0f || lw.sinks)) {
         if (!decoder) return xpcom::Result::ErrNotImplemented;
         FlashAttnRunsParams fr{};
         fr.scale = fa.scale;
         fr.soft_cap = soft_cap;
         fr.sinks = lw.sinks.Get();
-        XPCOM_TRY(decoder->FlashAttentionRunsEx(q_rope.Get(), k_cache, v_cache, runs.Get(),
-                                                rows[lw.windowed ? 1 : 0].Get(), &fr, attn_3d.Put()));
-      } else if (!simple) {
-        XPCOM_TRY(lists->FlashAttentionRuns(q_rope.Get(), k_cache, v_cache, runs.Get(),
-                                            rows[lw.windowed ? 1 : 0].Get(), fa.scale, attn_3d.Put()));
+        XPCOM_TRY(decoder->FlashAttentionRunsEx(q_rope.Get(), k_cache, v_cache, use.runs.Get(),
+                                                use.rows.Get(), &fr, attn_3d.Put()));
+      } else if (!use.simple) {
+        XPCOM_TRY(lists->FlashAttentionRuns(q_rope.Get(), k_cache, v_cache, use.runs.Get(),
+                                            use.rows.Get(), fa.scale, attn_3d.Put()));
       } else if (!lw.windowed && soft_cap <= 0.0f && !lw.sinks) {
         XPCOM_TRY(graph->FlashAttention(
             q_rope.Get(), k_cache, v_cache, fa, attn_3d.Put()));
@@ -1743,14 +1868,14 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     uint32_t head_dim;
     uint32_t vocab_size;
     uint32_t n_tokens;
-    uint32_t long_rope;  // whether the keys were turned with the factors for long contexts
+    uint32_t flags;  // 1 = the keys were turned with the factors for long contexts, 2 = small window cache
   };
   static_assert(sizeof(StateHeader) == 48u, "no padding, since headers are compared as bytes");
 
   xpcom::Result MakeStateHeader(uint32_t n_tokens, StateHeader& out) const {
     out = StateHeader{{'L', 'N', 'K', 'V'}, 1u, 0u, params_.k_cache_type, params_.v_cache_type,
                       model_->info.n_layers, model_->cache_heads, model_->head_dim, model_->info.vocab_size,
-                      n_tokens, UsesLongRope() ? 1u : 0u};
+                      n_tokens, (UsesLongRope() ? 1u : 0u) | (small_window_ ? 2u : 0u)};
     // Tells apart models of the same shape, such as two fine-tunes, by hashing some of their weights (FNV-1a).
     out.model_id = 14695981039346656037ull;
     std::vector<ITensor*> sample = {model_->output_norm.Get()};
@@ -1774,13 +1899,16 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
-  size_t StateSize(const StateHeader& h) const noexcept {
+  size_t StateSize(const StateHeader& h, uint32_t n_window) const noexcept {
     if (IsRecurrent()) {
       return static_cast<size_t>(sizeof(h) + h.n_tokens * sizeof(int32_t) + logits_.size() * sizeof(float) +
                                  (h.n_tokens > 0u ? states_.RowByteSize() : 0u));
     }
-    const uint64_t rows = uint64_t{h.n_layers} * h.n_kv_heads * h.n_tokens;
-    return static_cast<size_t>(sizeof(h) + h.n_tokens * sizeof(int32_t) + logits_.size() * sizeof(float) +
+    uint64_t rows = 0;
+    for (const LayerWeights& lw : model_->layers) rows += UsesWindowCells(lw) ? n_window : h.n_tokens;
+    rows *= h.n_kv_heads;
+    return static_cast<size_t>(sizeof(h) + (small_window_ ? sizeof(n_window) : 0u) +
+                               h.n_tokens * sizeof(int32_t) + logits_.size() * sizeof(float) +
                                rows * (ComputeRowBytes(h.k_type, h.head_dim) + ComputeRowBytes(h.v_type, model_->value_dim)));
   }
 
@@ -1793,16 +1921,20 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return MakeReshapedView(model_->device.Get(), cache, rows, out);
   }
 
-  // Calls fn(rows, byte size) for the rows of sequence 0 in every cache tensor, in the order of the text.
+  // Calls fn(rows, byte size) for the rows of sequence 0 in every cache tensor, in the order of the text. n_window is how
+  // many of the last tokens to take from the small window cache.
   template <typename Fn>
-  xpcom::Result ForEachUsedCache(Fn&& fn) const {
+  xpcom::Result ForEachUsedCache(uint32_t n_window, Fn&& fn) const {
     if (IsRecurrent()) {
       const int32_t row = states_.GetRows()[0];
       return row < 0 ? xpcom::Result::Ok : states_.ForEach(model_->device.Get(), row, fn);
     }
-    std::vector<llm::KvCells::Run> runs;
-    cells_.AppendRuns(0, cells_.Get(0).Size(), runs);
-    for (const LayerKv& kv : kv_cache_) {
+    std::vector<llm::KvCells::Run> all_runs, window_runs;
+    cells_.AppendRuns(0, cells_.Get(0).Size(), all_runs);
+    if (small_window_) window_cells_.AppendRuns(0, n_window, window_runs, window_cells_.Get(0).Size() - n_window);
+    for (size_t l = 0; l < kv_cache_.size(); ++l) {
+      const LayerKv& kv = kv_cache_[l];
+      const std::vector<llm::KvCells::Run>& runs = UsesWindowCells(model_->layers[l]) ? window_runs : all_runs;
       for (ITensor* cache : {kv.k.Get(), kv.v.Get()}) {
         if (cache == nullptr) continue;
         for (const llm::KvCells::Run& run : runs) {
@@ -1819,22 +1951,51 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   // Moves tokens to other positions. Keys contain their position, so they are turned by the distance.
   xpcom::Result Shift(size_t seq, int64_t begin, int64_t end, int64_t distance) {
-    const llm::KvCells::Sequence& s = cells_.Get(seq);
-    const size_t first = s.CountBefore(begin);
-    const size_t last = s.CountBefore(end);
-    std::vector<llm::KvCells::Move> moves;
-    switch (cells_.Shift(seq, begin, end, distance, moves)) {
+    llm::KvCells cells = cells_;  // copies, since nothing may change if this is refused
+    std::vector<llm::KvCells::Move> moves, window_moves;
+    switch (cells.Shift(seq, begin, end, distance, moves)) {
       case llm::KvCells::ShiftResult::Ok: break;
       case llm::KvCells::ShiftResult::BadPosition: return xpcom::Result::ErrInvalidArg;
       case llm::KvCells::ShiftResult::NoFreeCell: return xpcom::Result::ErrOutOfRange;
     }
     if (moves.empty()) return xpcom::Result::Ok;
-    const xpcom::Result hr = MoveCacheRows(moves, static_cast<int32_t>(distance));
-    if (xpcom::Failed(hr)) cells_.Remove(seq, s.positions[first], int64_t{s.positions[last - 1u]} + 1);
+    if (!WindowIsComplete({{seq, 0, begin}, {seq, begin, end, distance}, {seq, end, kEnd}})) {
+      return xpcom::Result::ErrNotImplemented;
+    }
+    const llm::KvCells::Sequence& s = cells_.Get(seq);
+    const int64_t moved_begin = s.positions[s.CountBefore(begin)] + distance;
+    const int64_t moved_end = s.positions[s.CountBefore(end) - 1u] + distance + 1;
+    if (small_window_) {
+      llm::KvCells window_cells = window_cells_;
+      const llm::KvCells::Sequence& w = window_cells.Get(seq);
+      const auto count_copies = [&] {
+        const size_t first = w.CountBefore(begin);
+        const size_t n = std::max(first, w.CountBefore(end)) - first;
+        return n - window_cells.CountOwn(seq, first, n);
+      };
+      if (count_copies() > window_cells.FreeCount()) {
+        // Without the older tokens there is room for all copies.
+        const int64_t needed = cells.Get(seq).End() - NeededRows();
+        window_cells.Remove(seq, 0, std::min(begin, needed));
+        window_cells.Remove(seq, begin, std::min(end, needed - distance));
+        std::vector<llm::KvCells::Range> keep(window_cells.SequenceCount());
+        keep[seq] = {0, kEnd};
+        if (!window_cells.MakeRoom(count_copies(), NeededRows(), keep)) return xpcom::Result::ErrOutOfRange;
+      }
+      if (window_cells.Shift(seq, begin, end, distance, window_moves) != llm::KvCells::ShiftResult::Ok) {
+        return xpcom::Result::ErrFailure;
+      }
+      window_cells_ = std::move(window_cells);
+    }
+    cells_ = std::move(cells);
+    const xpcom::Result hr = Guard([&] { return MoveCacheRows(moves, window_moves, static_cast<int32_t>(distance)); });
+    if (xpcom::Failed(hr)) Drop(seq, moved_begin, moved_end);
     return hr;
   }
 
-  xpcom::Result MoveCacheRows(const std::vector<llm::KvCells::Move>& moves, int32_t distance) {
+  xpcom::Result MoveCacheRows(const std::vector<llm::KvCells::Move>& all_moves,
+                              const std::vector<llm::KvCells::Move>& window_moves,
+                              int32_t distance) {
     INpuDevice* dev = model_->device.Get();
     const uint32_t head_dim = model_->head_dim;
     const uint32_t heads = model_->cache_heads;
@@ -1842,7 +2003,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     XPCOM_TRY(dev->CreateGraph(graph.Put()));
     for (size_t l = 0; l < kv_cache_.size(); ++l) {
       const LayerKv& kv = kv_cache_[l];
-      for (const llm::KvCells::Move& move : moves) {
+      for (const llm::KvCells::Move& move : UsesWindowCells(model_->layers[l]) ? window_moves : all_moves) {
         const uint32_t n = move.count;
         if (move.from != move.to && kv.v) {
           xpcom::ComPtr<ITensor> v_rows;
@@ -2047,7 +2208,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
           const uint32_t pos = Position();
           const uint32_t discard = shift_keep && *shift_keep < pos ? (pos - *shift_keep + 1u) / 2u : 0u;
           if (discard == 0u || IsRecurrent()) break;
-          XPCOM_TRY(ShiftKvCache(*shift_keep, discard));
+          const xpcom::Result hr = ShiftKvCache(*shift_keep, discard);
+          if (hr == xpcom::Result::ErrNotImplemented) break;  // the small window cache lacks rows for that
+          XPCOM_TRY(hr);
         }
         XPCOM_TRY(eval(Int32Slice(&next_id, 1)));
       }
@@ -2079,6 +2242,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   std::vector<float> logits_;
   xpcom::ComPtr<ITensor> cache_rotation_;
   llm::KvCells cells_;
+  // Of the layers with a window, if their cache is smaller: the last tokens of each sequence in cells_.
+  llm::KvCells window_cells_;
+  bool small_window_ = false;
   // Of the last EvalBatch: the row in batch_logits_ for each token, or -1.
   std::vector<int32_t> batch_rows_;
   std::vector<float> batch_logits_;
