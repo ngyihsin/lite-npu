@@ -25,7 +25,7 @@ dsp/htp_skel.c (Qualcomm Hexagon HTP v73/v75/v79/v81/v85)
 - **Strict C++ ABI Compatibility (`lite-com` + `litenpu.xpidl`)**: All cross-library boundaries use pure virtual COM interfaces, `xpcom::Result`, `xpcom::StringView`, `xpcom::ByteSlice`, `Int32Slice`, `MutableFloatSlice`, `IBuffer`, and versioned standard-layout structs (`struct_size`). No `std::string`, `std::vector`, `std::function`, or C++ exceptions cross `.so` boundaries.
 - **Dual-Layer Design**:
   - **Low-level NPU Tensor/Graph Layer** (analogous to `ggml-hexagon`): `IDeviceBuffer`, `ITensor`, `IComputeGraph`, `IRoPEFreqExt`, `INpuDevice`, `IHexagonDevice` (power profiles, execution flags, HMX/HVX/cycle telemetry).
-  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), `qwen3` (per-head Q/K RMSNorm & NeoX RoPE), and the encoders `bert` and `nomic-bert` (only for embeddings) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `TQ1_0`/`TQ2_0`, and `MXFP4` weights, tied embeddings, `rope_freqs.weight`, split GGUF files, weights used directly from the memory-mapped file (`mmap` / `MapViewOfFile`) on the CPU backend, Byte-level BPE (90 `tokenizer.ggml.pre` names, among them those of Llama 3, Qwen, Mistral, DeepSeek, Falcon, StarCoder, Command-R and GPT-4o), SentencePiece, Gemma 4, WordPiece (BERT), Unigram (T5, XLM-RoBERTa) and RWKV tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
+  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), `qwen3` (per-head Q/K RMSNorm & NeoX RoPE), and the encoders `bert` and `nomic-bert` (only for embeddings and reranking) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `TQ1_0`/`TQ2_0`, and `MXFP4` weights, tied embeddings, `rope_freqs.weight`, split GGUF files, weights used directly from the memory-mapped file (`mmap` / `MapViewOfFile`) on the CPU backend, Byte-level BPE (90 `tokenizer.ggml.pre` names, among them those of Llama 3, Qwen, Mistral, DeepSeek, Falcon, StarCoder, Command-R and GPT-4o), SentencePiece, Gemma 4, WordPiece (BERT), Unigram (T5, XLM-RoBERTa) and RWKV tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
 - **Zero-Copy & Graph Fusion (`ggml-hexagon`-style)**:
   - `rpcmem`-backed `IDeviceBuffer` exposing DMA-BUF `fd` via `GetDmaFd()`.
   - Fusion lowering pass merges `RmsNorm -> Mul` into `HTP_OP_RMS_NORM_MUL` and `SiLU -> Mul` into `HTP_OP_GLU_SWIGLU`.
@@ -340,19 +340,38 @@ says which one to use. The vectors have length 1 unless you add `--no-normalize`
 In C++, `sdk::EmbedTexts` does this for a list of texts, and `IEmbeddingExt`, queried from an `IInferenceContext`, for a
 batch of tokens. The sequences in the context stay as they are, but the context needs free cells for the texts.
 
-- **Models:** decoders such as Qwen3-Embedding, and the encoders BERT (such as BGE, E5 and MiniLM) and Nomic-BERT.
-  Rerankers are not supported yet.
+- **Models:** decoders such as Qwen3-Embedding, and the encoders BERT (such as BGE, E5 and MiniLM), XLM-RoBERTa (such
+  as BGE-M3) and Nomic-BERT.
 - **Encoders** have no KV cache and do not write text. Each token sees the whole text, so a text can not be longer than
   the model allows (512 tokens for BERT), nor than `ContextExParams::max_ubatch_tokens`.
 - **Prefixes:** some models expect one before each text, such as `search_query: ` for Nomic. lite-npu does not add it.
 - **Accuracy:** the int8 mode, which is on by default, rounds more than usual at the first token of some models. This can
   change `cls` and `mean` vectors noticeably, as in `llama.cpp`. `LITENPU_DISABLE_INT8_ACT=1` avoids it.
 
+### Reranking
+`--rerank` scores how relevant each `--document` is for `--prompt`, and shows the best one first:
+
+```bash
+./build/litenpu_cli --model bge-reranker-v2-m3-Q4_K_M.gguf --backend cpu --rerank --prompt "What is a panda?" \
+  --document "it is a bear" --document "The giant panda is a bear species endemic to China." --embd-output scores.json
+```
+
+This needs a model that is made for it: a BERT or XLM-RoBERTa cross-encoder, such as BGE-Reranker, or Qwen3-Reranker.
+In C++, `sdk::Rerank` does the same. `IRerankExt`, queried from an `IModel`, combines a query and a document into the
+tokens that the model expects, and `IEmbeddingExt` with `PoolingType::Rank` scores them.
+
+- **Scores** are what the model says, without changes. For BGE-Reranker they are any number, and for Qwen3-Reranker between
+  0 and 1. Only compare scores of the same model.
+- **Safety:** neither a query nor a document can add control tokens, whatever it spells.
+- **MiniLM:** `llama.cpp` leaves a layer out when it converts BERT cross-encoders such as `ms-marco-MiniLM-L6-v2` (not
+  XLM-RoBERTa ones). The scores of such files are of little use, here as there.
+- **Not supported:** ModernBERT and Jina rerankers.
+
 ### Sliding-window attention
 
 If a GGUF file with the `llama` architecture sets `llama.attention.sliding_window`, each token attends only to that many recent positions. The KV cache still holds the whole context.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt`, `IEmbeddingExt`, `IEncoderGraphExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt`, `IEmbeddingExt`, `IEncoderGraphExt`, `IRerankExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

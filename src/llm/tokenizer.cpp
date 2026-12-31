@@ -229,6 +229,7 @@ bool GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
   unk_id_ = 0;
   add_bos_default_ = !IsQwen(gguf);
   add_eos_default_ = false;
+  pair_separator_id_ = -1;
   clean_spaces_ = false;
   add_space_prefix_ = true;
   space_only_at_start_ = false;
@@ -319,6 +320,9 @@ bool GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
   if (const auto* v = gguf.FindMeta("tokenizer.ggml.unknown_token_id")) unk_id_ = v->AsI32(0);
   if (const auto* v = gguf.FindMeta("tokenizer.ggml.add_bos_token")) add_bos_default_ = v->AsBool(add_bos_default_);
   if (const auto* v = gguf.FindMeta("tokenizer.ggml.add_eos_token")) add_eos_default_ = v->AsBool(add_eos_default_);
+  if (GetBool(gguf, "tokenizer.ggml.add_sep_token", false)) {
+    if (const auto* v = gguf.FindMeta("tokenizer.ggml.seperator_token_id")) pair_separator_id_ = v->AsI32(-1);
+  }
   if (const auto* v = gguf.FindMeta("tokenizer.ggml.clean_spaces")) clean_spaces_ = v->AsBool(clean_spaces_);
   // These two have to be there, whatever the file says.
   if (kind_ == TokenizerKind::CharacterBpe || kind_ == TokenizerKind::WordPiece) add_bos_default_ = true;

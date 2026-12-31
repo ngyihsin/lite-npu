@@ -603,18 +603,18 @@ static_assert(offsetof(BatchDesc, token_ids) == 8);
 
 // How the vectors of a text's tokens become one vector for the text.
 enum class PoolingType : uint32_t {
-  Default = 0,  // what the model file says, or None
+  Default = 0,  // what the model file says, or else Rank if it has a classification head, or else None
   None = 1,     // one vector for each token
   Mean = 2,
   Cls = 3,      // the first token
   Last = 4,
-  Rank = 5,     // a score instead of a vector; not supported yet
+  Rank = 5,     // scores from the classification head of a reranker, instead of a vector
 };
 
 struct EmbeddingParams {
   uint32_t struct_size = sizeof(EmbeddingParams);
   PoolingType pooling = PoolingType::Default;
-  uint32_t normalize = 1;  // scale each vector to length 1
+  uint32_t normalize = 1;  // scale each vector to length 1; not used for Rank
 };
 static_assert(std::is_standard_layout_v<EmbeddingParams> && std::is_trivially_copyable_v<EmbeddingParams>);
 static_assert(offsetof(EmbeddingParams, normalize) == 8 && sizeof(EmbeddingParams) == 12);

@@ -109,6 +109,14 @@ struct LoadedModelData {
   xpcom::ComPtr<ITensor> embd_norm;
   xpcom::ComPtr<ITensor> embd_norm_bias;
   std::vector<LayerWeights> layers;
+  // The classification head of a reranker: an optional layer with tanh, and one that gives the scores.
+  xpcom::ComPtr<ITensor> cls;
+  xpcom::ComPtr<ITensor> cls_bias;
+  xpcom::ComPtr<ITensor> cls_out;
+  xpcom::ComPtr<ITensor> cls_out_bias;
+  uint32_t n_classes = 0;  // 0 = no head that is supported
+  bool cls_softmax = false;
+  std::string pair_template;  // with {query} and {document}
   xpcom::ComPtr<ITensor> output_norm;
   xpcom::ComPtr<ITensor> output_weight;
 };
@@ -284,9 +292,16 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
       std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
     }
-    const PoolingType pooling = p.pooling == PoolingType::Default ? model_->pooling : p.pooling;
+    PoolingType pooling = p.pooling == PoolingType::Default ? model_->pooling : p.pooling;
     if (pooling > PoolingType::Rank) return xpcom::Result::ErrInvalidArg;
-    if (pooling == PoolingType::Rank || (!model_->causal && !model_->encoder)) return xpcom::Result::ErrNotImplemented;
+    if (!model_->causal && !model_->encoder) return xpcom::Result::ErrNotImplemented;
+    const bool rank = pooling == PoolingType::Rank;
+    if (rank) {
+      if (model_->n_classes == 0u) return xpcom::Result::ErrNotImplemented;
+      // The head gets the vector of a token that has seen the whole text.
+      pooling = model_->encoder ? PoolingType::Cls : PoolingType::Last;
+      p.normalize = 0;
+    }
     return Guard([&] {
       BatchDesc d{};
       std::vector<BatchToken> batch;
@@ -348,6 +363,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         }
         for (size_t k = 0; k < n_embd; ++k) embeddings[row * n_embd + k] = static_cast<float>(sum[k] * scale);
       }
+      if (rank) XPCOM_TRY(Classify(embeddings));
+      embedding_size_ = rank ? model_->n_classes : model_->info.n_embd;
       embeddings_ = std::move(embeddings);
       text_rows_ = std::move(text_rows);
       token_rows_ = std::move(token_rows);
@@ -765,7 +782,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   xpcom::Result CopyEmbedding(int32_t row, MutableFloatSlice out) const {
-    const size_t n = model_->info.n_embd;
+    const size_t n = embedding_size_;
     if (row < 0) return xpcom::Result::ErrNotFound;
     if (out.data == nullptr || out.length < n) return xpcom::Result::ErrInvalidArg;
     std::copy_n(embeddings_.data() + static_cast<size_t>(row) * n, n, out.data);
@@ -1252,6 +1269,40 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
+  // Applies a layer to vectors on the device.
+  xpcom::Result RunLayer(ITensor* weight, ITensor* bias, bool softmax, std::vector<float>& values) {
+    TensorDesc w{};
+    XPCOM_TRY(weight->GetDesc(&w));
+    const uint32_t n = static_cast<uint32_t>(values.size() / w.ne[0]);
+    xpcom::ComPtr<IComputeGraph> graph;
+    xpcom::ComPtr<ITensor> in, out;
+    XPCOM_TRY(model_->device->CreateGraph(graph.Put()));
+    XPCOM_TRY(graph->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, w.ne[0], n), in.Put()));
+    XPCOM_TRY(in->WriteData(
+        xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(values.data()), values.size() * sizeof(float))));
+    XPCOM_TRY(Project(graph.Get(), weight, bias, in.Get(), out));
+    if (softmax) {
+      xpcom::ComPtr<ITensor> shares;
+      XPCOM_TRY(graph->Softmax(out.Get(), shares.Put()));
+      out = std::move(shares);
+    }
+    XPCOM_TRY(graph->Compile());
+    XPCOM_TRY(graph->Compute());
+    values.resize(static_cast<size_t>(n) * w.ne[1]);
+    XPCOM_TRY(ReadFloats(out.Get(), values.data(), values.size()));
+    AddGraphStats(graph.Get());
+    return xpcom::Result::Ok;
+  }
+
+  // Turns the vectors of texts into their scores.
+  xpcom::Result Classify(std::vector<float>& values) {
+    if (model_->cls) {
+      XPCOM_TRY(RunLayer(model_->cls.Get(), model_->cls_bias.Get(), false, values));
+      for (float& v : values) v = std::tanh(v);
+    }
+    return RunLayer(model_->cls_out.Get(), model_->cls_out_bias.Get(), model_->cls_softmax, values);
+  }
+
   void AddGraphStats(IComputeGraph* graph) {
     GraphProfileStats stats{};
     if (xpcom::Succeeded(graph->GetProfileStats(&stats))) {
@@ -1577,6 +1628,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   std::vector<int32_t> text_rows_;
   std::vector<int32_t> token_rows_;
   std::vector<float> embeddings_;
+  size_t embedding_size_ = 0;
   uint32_t reused_tokens_ = 0;
   uint64_t total_reused_tokens_ = 0;
   // By the last evaluation, all chunks together.
@@ -1662,7 +1714,8 @@ class ChatReplyParserImpl final : public xpcom::Implements<ChatReplyParserImpl, 
 };
 
 class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IChatTemplateExExt,
-                                                         IChatReplyExt, IModelContextExt, ISamplerFactoryExt> {
+                                                         IChatReplyExt, IModelContextExt, ISamplerFactoryExt,
+                                                         IRerankExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -1742,6 +1795,57 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
     XPCOM_TRY(ctx->InitKvCache());
     return ctx->QueryInterface(xpcom::InterfaceId<IInferenceContext>(),
                                reinterpret_cast<void**>(out_context));
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FormatPair(xpcom::StringView query,
+                                              xpcom::StringView document,
+                                              xpcom::IBuffer** out_tokens) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_tokens);
+    *out_tokens = nullptr;
+    try {
+      const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+      std::vector<int32_t> tokens;
+      if (!data_->pair_template.empty()) {
+        // Only what comes from the template can become a control token.
+        std::string text;
+        std::vector<std::pair<size_t, bool>> parts;
+        std::string_view rest = data_->pair_template;
+        const auto add = [&](std::string_view part, bool from_template) {
+          if (part.empty()) return;
+          text += part;
+          parts.emplace_back(text.size(), from_template);
+        };
+        while (!rest.empty()) {
+          const size_t q = rest.find("{query}"), d = rest.find("{document}");
+          const size_t next = std::min(q, d);
+          add(rest.substr(0, next), true);
+          if (next == std::string_view::npos) break;
+          add(q < d ? query.ToStd() : document.ToStd(), false);
+          rest.remove_prefix(next + (q < d ? 7u : 10u));
+        }
+        tokenizer.EncodeMarkedText(text, parts, tokens);
+      } else {
+        const int32_t separator = tokenizer.PairSeparatorId();
+        const bool ends = tokenizer.AddEosByDefault() && tokenizer.EosId() >= 0;
+        if (!ends && separator < 0) return xpcom::Result::ErrNotFound;
+        const auto add = [&](xpcom::StringView text) {
+          std::vector<int32_t> part;  // each is tokenized on its own
+          tokenizer.EncodePlainText(text.ToStd(), part);
+          tokens.insert(tokens.end(), part.begin(), part.end());
+          if (ends) tokens.push_back(tokenizer.EosId());
+        };
+        if (tokenizer.AddBosByDefault() && tokenizer.BosId() >= 0) tokens.push_back(tokenizer.BosId());
+        add(query);
+        if (separator >= 0) tokens.push_back(separator);
+        add(document);
+      }
+      return xpcom::CreateStringBuffer(
+          xpcom::StringView(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(int32_t)), out_tokens);
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetTemplateSource(xpcom::IBuffer** out_source) const override {
@@ -2209,6 +2313,9 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       const std::string* source = meta != nullptr ? meta->AsString() : nullptr;
       if (source != nullptr) jinja->source = *source;
     }
+    if (const auto* v = gguf.FindMeta("tokenizer.chat_template.rerank")) {
+      if (const auto* source = v->AsString()) data->pair_template = *source;
+    }
     data->info.bos_token_id = data->tokenizer.BosId();
     data->info.eos_token_id = data->tokenizer.EosId();
     data->info.vocab_size = static_cast<uint32_t>(data->tokenizer.VocabSize());
@@ -2302,6 +2409,30 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     }
 
     XPCOM_TRY(UploadTensor(target, *embd_ti, data->token_embd));
+    // The classification head of a reranker. Without one, or with one that works in another way, there are no scores.
+    if (const llm::GgufTensorInfo* scores = gguf.FindTensor("cls.output.weight")) {
+      const auto text_is = [&](const char* key, std::string_view expected) {
+        const auto* v = gguf.FindMeta(arch + key);
+        return v == nullptr || (v->AsString() != nullptr && *v->AsString() == expected);
+      };
+      const auto* pooled = gguf.FindMeta(arch + ".classifier.pooling_type");
+      const bool first_token = pooled == nullptr || pooled->AsU32() == 2u;
+      const llm::GgufTensorInfo* dense = gguf.FindTensor("cls.weight");
+      const uint64_t n_embd = data->info.n_embd;
+      if (scores->ne[0] != n_embd || (dense != nullptr && (dense->ne[0] != n_embd || dense->ne[1] != n_embd))) {
+        return xpcom::Result::ErrInvalidArg;
+      }
+      if (gguf.FindMeta(arch + ".pooling_type") == nullptr) data->pooling = PoolingType::Rank;
+      if (first_token && text_is(".classifier.activation", "tanh") && gguf.FindTensor("cls.norm.weight") == nullptr) {
+        XPCOM_TRY(optional_tensor("cls.weight", data->cls));
+        XPCOM_TRY(optional_tensor("cls.bias", data->cls_bias));
+        XPCOM_TRY(require_tensor("cls.output.weight", data->cls_out));
+        XPCOM_TRY(optional_tensor("cls.output.bias", data->cls_out_bias));
+        data->n_classes = static_cast<uint32_t>(scores->ne[1]);
+        data->cls_softmax = arch == "qwen3";
+      }
+    }
+
     data->layers.resize(data->info.n_layers);
     if (data->encoder) {
       if (gguf.FindTensor("dense_2.weight") != nullptr) return xpcom::Result::ErrNotImplemented;

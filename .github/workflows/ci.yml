@@ -145,9 +145,13 @@ jobs:
           file build/litenpu_cli | grep -q "/system/bin/linker64"
 
   real-gguf-e2e:
-    name: Linux / Real GGUF E2E
+    name: Linux / Real GGUF E2E (${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [models, weights]  # both use the same downloads
     steps:
       - uses: actions/checkout@v7
       - name: Configure
@@ -161,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-real-gguf
-          key: real-gguf-v5-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert
+          key: real-gguf-v6-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank
       - name: Download and verify pinned GGUF models and llama.cpp reference binaries
         run: |
           set -euo pipefail
@@ -208,6 +212,12 @@ jobs:
           download_file \
             "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/0188c9bf409793f810680a5a431e7b899c46104c/nomic-embed-text-v1.5.Q4_K_M.gguf" \
             "$CACHE_DIR/nomic-embed-text-v1.5.Q4_K_M.gguf"
+          download_file \
+            "https://huggingface.co/sinjab/bge-reranker-base-Q4_K_M-GGUF/resolve/f32c8bf1390fddd7cf2dc1830c598dbc5700c8ea/bge-reranker-base-Q4_K_M.gguf" \
+            "$CACHE_DIR/bge-reranker-base-Q4_K_M.gguf"
+          download_file \
+            "https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/a02f48bb4f057028298c21fa033da2b30d7742d5/qwen3-reranker-0.6b-q8_0.gguf" \
+            "$CACHE_DIR/qwen3-reranker-0.6b-q8_0.gguf"
 
           # Verify SHA-256 checksums on every run (both fresh downloads and cache hits) before extracting or loading.
           (
@@ -222,6 +232,8 @@ jobs:
           06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439  Qwen3-Embedding-0.6B-Q8_0.gguf
           ec38e8da142596baa913124ae50550de284b6916bf59577ef2f0cb9660c2f514  bge-small-en-v1.5-q8_0.gguf
           d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac  nomic-embed-text-v1.5.Q4_K_M.gguf
+          954e09a08ae26f39497aad78ede79349dd2097cd7887dc68124df9dc6e8d1ac6  bge-reranker-base-Q4_K_M.gguf
+          22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48  qwen3-reranker-0.6b-q8_0.gguf
           EOF
           )
 
@@ -229,11 +241,13 @@ jobs:
           mkdir -p "$LLAMA_EXTRACT_DIR"
           tar -xzf "$CACHE_DIR/llama-b13800-bin-ubuntu-x64.tar.gz" -C "$LLAMA_EXTRACT_DIR"
       - name: Cache llama.cpp's test vocabularies
+        if: matrix.part == 'weights'
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-vocabularies
           key: vocabularies-v2-b13800
       - name: Compare the tokens of 18 vocabularies with llama.cpp
+        if: matrix.part == 'weights'
         run: |
           set -euo pipefail
           VOCAB_DIR="$HOME/.cache/litenpu-vocabularies"
@@ -317,6 +331,7 @@ jobs:
             --llama-tokenize "$LLAMA_DIR/llama-tokenize" --test-tokenizer ./build/test_tokenizer
       # Exact comparisons need the F32 activation mode. The default int8 mode is checked further down.
       - name: Verify real GGUF models against llama.cpp
+        if: matrix.part == 'models'
         env:
           LITENPU_DISABLE_INT8_ACT: "1"
         run: |
@@ -370,6 +385,7 @@ jobs:
       # Qwen3 covers per-head Q/K normalization; Llama 3.2 covers rope_freqs.weight, whose effect grows with
       # position and so needs a long prompt. Both are compared with an F32 reference (see the script).
       - name: Verify Qwen3 and Llama 3.2, and the accuracy of int8 activations
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
@@ -399,6 +415,7 @@ jobs:
             rm -rf "$F32_DIR"  # Up to 5 GB per model.
           done
       - name: Verify embeddings against llama.cpp
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
@@ -416,9 +433,28 @@ jobs:
           verify Qwen3-Embedding-0.6B-Q8_0.gguf last 0.998
           verify bge-small-en-v1.5-q8_0.gguf cls 0.999
           verify nomic-embed-text-v1.5.Q4_K_M.gguf mean 0.996
+      - name: Verify the scores of rerankers against llama.cpp
+        if: matrix.part == 'models'
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+          F32="${RUNNER_TEMP:-/tmp}/rerank-f32.gguf"
+          verify() {  # model, and the largest differences without and with int8 activations
+            local model="$HOME/.cache/litenpu-real-gguf/$1"
+            echo "== $1"
+            LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/llama-quantize" --allow-requantize "$model" "$F32" F32 > /dev/null
+            local common=(--litenpu-cli ./build/litenpu_cli --llama-dir "$LLAMA_DIR" --model "$model"
+              --reference-model "$F32")
+            LITENPU_DISABLE_INT8_ACT=1 python3 scripts/verify_rerank.py "${common[@]}" --max-difference "$2"
+            python3 scripts/verify_rerank.py "${common[@]}" --max-difference "$3"
+            rm "$F32"
+          }
+          verify bge-reranker-base-Q4_K_M.gguf 0.01 0.3
+          verify qwen3-reranker-0.6b-q8_0.gguf 0.001 0.02
       # Made from the Q4_K_M file, so that nothing more has to be downloaded. The models are worse than usual, but
       # both programs run the same weights.
       - name: Verify Q2_K, Q3_K, IQ4_NL and IQ4_XS weights against llama.cpp
+        if: matrix.part == 'weights'
         run: |
           set -euo pipefail
           LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
@@ -436,6 +472,7 @@ jobs:
 
       # Both programs must write the same file, byte for byte. Stories15M has rows that are too short for K-quants.
       - name: Compare litenpu_quantize with llama-quantize
+        if: matrix.part == 'weights'
         run: |
           set -euo pipefail
           LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
@@ -473,6 +510,7 @@ jobs:
       # One file with four layers in each format, because making a file is slow. These formats need an importance
       # matrix; a small one will do, as both programs run the same weights.
       - name: Verify IQ1, IQ2 and IQ3 weights against llama.cpp
+        if: matrix.part == 'weights'
         run: |
           set -euo pipefail
           LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
@@ -504,6 +542,7 @@ jobs:
       # TQ1_0 and TQ2_0 are for models trained with weights of -1, 0 and 1. A few layers are enough here: more would
       # ruin this model.
       - name: Verify TQ1_0, TQ2_0 and MXFP4 weights against llama.cpp
+        if: matrix.part == 'weights'
         run: |
           set -euo pipefail
           LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
@@ -527,6 +566,7 @@ jobs:
             --prompt-file tests/data/long_prompt.txt --positions 16
           rm -rf "$WORK_DIR"
       - name: Verify chat formats against llama.cpp
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           for model in qwen2.5-0.5b-instruct-q4_k_m Qwen3-0.6B-Q4_K_M Llama-3.2-1B-Instruct-Q4_K_M; do
@@ -537,6 +577,7 @@ jobs:
           done
       # The templates of other models, with the vocabulary of this one.
       - name: Verify other chat templates against llama.cpp
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           TEMPLATE_DIR="${RUNNER_TEMP:-/tmp}/litenpu-chat-templates"
@@ -565,6 +606,7 @@ jobs:
             --no-tools google-gemma-2-2b-it.jinja "${args[@]}"
       # Three formats: Hermes, Hermes after reasoning, and Llama 3 JSON.
       - name: Verify tool calls by real models
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           cache="$HOME/.cache/litenpu-real-gguf"
@@ -575,6 +617,7 @@ jobs:
               --model "$cache/$model.gguf" --no-result
           done
       - name: Verify that real models follow a JSON Schema
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           cache="$HOME/.cache/litenpu-real-gguf"
@@ -582,6 +625,7 @@ jobs:
             python3 scripts/verify_json_schema.py --litenpu-runner ./build/test_real_gguf --model "$cache/$model.gguf"
           done
       - name: Verify strict tool calls by real models
+        if: matrix.part == 'models'
         run: |
           set -euo pipefail
           cache="$HOME/.cache/litenpu-real-gguf"
@@ -589,6 +633,7 @@ jobs:
             python3 scripts/verify_strict_tool_calls.py --litenpu-runner ./build/test_real_gguf --model "$cache/$model.gguf"
           done
       - name: Smoke-test litenpu_cli on real GGUF
+        if: matrix.part == 'models'
         run: |
           # The second answer needs the first turn.
           printf 'My name is Alice. Remember it.\nWhat is my name? Answer in one word.\n/stats\n/quit\n' |

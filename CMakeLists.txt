@@ -400,6 +400,7 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_gguf_llama PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_batch tests/test_batch.cpp src/llm/kv_cells.cpp)
   target_link_libraries(test_batch PRIVATE litenpu_gguf_tools)
+  set_tests_properties(test_batch PROPERTIES TIMEOUT 180)  # slow with a sanitizer
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
   target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_samplers tests/test_samplers.cpp)
@@ -416,6 +417,7 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp
     src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp
     src/llm/unicode.cpp)
+  set_tests_properties(test_tokenizer PROPERTIES TIMEOUT 180)  # slow with a sanitizer
 
   litenpu_add_test(test_chat_reply tests/test_chat_reply.cpp src/llm/chat_reply.cpp src/llm/json.cpp)
   litenpu_add_test(test_jinja tests/test_jinja.cpp src/llm/jinja.cpp src/llm/json.cpp src/llm/pre_tokenizer.cpp

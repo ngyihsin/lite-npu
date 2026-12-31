@@ -62,6 +62,8 @@ class GgufTokenizer {
   int32_t UnkId() const noexcept { return unk_id_; }
   bool AddBosByDefault() const noexcept { return add_bos_default_; }
   bool AddEosByDefault() const noexcept { return add_eos_default_; }
+  // The token to add between two texts of a pair, besides the end token of the first, or -1.
+  int32_t PairSeparatorId() const noexcept { return pair_separator_id_; }
   size_t VocabSize() const noexcept { return vocab_.size(); }
 
  private:
@@ -122,6 +124,7 @@ class GgufTokenizer {
   int32_t unk_id_ = 0;
   bool add_bos_default_ = true;
   bool add_eos_default_ = false;
+  int32_t pair_separator_id_ = -1;
   bool clean_spaces_ = false;
   bool add_space_prefix_ = true;
   bool space_only_at_start_ = false;  // add it only before text that starts a prompt, and has no space itself

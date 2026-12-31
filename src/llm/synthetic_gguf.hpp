@@ -40,6 +40,12 @@ struct SyntheticLlamaConfig {
   int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
   bool causal = true;
   bool joint_qkv = false;       // only for nomic-bert: one matrix instead of three
+  uint32_t n_classes = 0;       // of the classification head of a reranker; 0 = no head
+  bool classifier_dense = false;       // the layer before the scores
+  std::string classifier_activation;   // empty = omit metadata key
+  bool single_token_type = false;      // only for encoders, as in XLM-RoBERTa
+  std::string rerank_template;
+  int32_t separator_token_id = -1;     // < 0 = omit; otherwise also sets add_sep_token
   std::vector<std::string> custom_vocab;
   std::vector<std::string> custom_merges;
   std::vector<float> custom_scores;

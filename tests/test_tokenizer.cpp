@@ -626,6 +626,18 @@ TEST_CASE(OtherVocabulariesTakeLinearTime) {
   }
 }
 
+TEST_CASE(PairSeparatorOnlyWhenTheFileAsks) {
+  // BERT files name the token but turn it off, because the end token is the same one.
+  for (const int mode : {0, 1, 2, 3}) {
+    GgufFile file = MakeFile("bert", {{"[UNK]", 0, kUnknown}, {"[CLS]", 0, kControl}, {"[SEP]", 0, kControl}, {"a"}});
+    if (mode != 3) Set(file, "seperator_token_id", int32_t{2});
+    if (mode != 0) Set(file, "add_sep_token", mode != 1);
+    GgufTokenizer t;
+    ASSERT_TRUE(t.InitFromGguf(file));
+    EXPECT_EQ(t.PairSeparatorId(), mode == 2 ? 2 : -1);
+  }
+}
+
 TEST_CASE(CleanSpacesOnlyWhenTheFileAsks) {
   const std::string text = "It 's a test , he said . \" ' ok ' \" We 're done ! I 'd go .";
   for (const bool clean : {false, true}) {

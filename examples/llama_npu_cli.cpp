@@ -247,6 +247,9 @@ void PrintUsage(const char* argv0) {
       << "  --pooling <type>          none, mean, cls or last, instead of what the model says\n"
       << "  --no-normalize            Do not scale the vectors to length 1\n"
       << "  --embd-output <file>      Write the vectors to this file as JSON\n"
+      << "  --rerank                  Sort each --document (repeatable) by how relevant it is for --prompt.\n"
+      << "                            --embd-output then writes the scores\n"
+      << "  --document <text>         A text for --rerank\n"
       << "Chat:\n"
       << "  --chat                    Talk to the model; reads messages from standard input\n"
       << "  --system <text>           System message\n"
@@ -268,6 +271,79 @@ bool ParsePooling(const std::string& name, litenpu::PoolingType& out) {
   return false;
 }
 
+// Makes the context large enough for some texts, which are evaluated together if there is room.
+void FitContext(litenpu::IModel* model, size_t longest, size_t total, size_t n_texts, litenpu::ContextExParams& p) {
+  if (p.max_seq_len == 0u) p.max_seq_len = static_cast<uint32_t>(std::max(longest, std::min<size_t>(total, 4096u)));
+  p.max_sequences = static_cast<uint32_t>(std::min<size_t>(n_texts, 64u));
+  litenpu::ModelInfo info{};
+  if (xpcom::Succeeded(model->GetModelInfo(&info)) && litenpu::llm::IsEncoderArchitecture(info.architecture)) {
+    // These need a whole text at once.
+    p.max_ubatch_tokens = std::max(p.max_ubatch_tokens, static_cast<uint32_t>(longest));
+  }
+}
+
+// Sorts the documents by their scores for the query.
+int RunRerank(litenpu::IModel* model,
+              litenpu::ContextExParams cparams,
+              const std::string& query,
+              const std::vector<std::string>& documents,
+              const std::string& path) {
+  using namespace litenpu;
+  size_t longest = 0, total = 0;
+  for (const std::string& document : documents) {
+    std::vector<int32_t> tokens;
+    const xpcom::Result hr = sdk::TokenizePair(model, query, document, tokens);
+    if (xpcom::Failed(hr)) {
+      std::cerr << "This model is not a reranker (" << xpcom::ResultToString(hr) << ").\n";
+      return 1;
+    }
+    longest = std::max(longest, tokens.size());
+    total += tokens.size();
+  }
+  FitContext(model, longest, total, documents.size(), cparams);
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto ctx = sdk::CreateContextEx(model, cparams, &hr);
+  if (!ctx) {
+    std::cerr << "Failed to create context: " << xpcom::ResultToString(hr) << "\n";
+    return 1;
+  }
+  std::vector<float> scores;
+  hr = sdk::Rerank(ctx.Get(), model, query, documents, cparams.max_sequences, scores);
+  if (xpcom::Failed(hr)) {
+    if (hr == xpcom::Result::ErrNotImplemented) {
+      std::cerr << "This model is not a reranker.\n";
+    } else if (hr == xpcom::Result::ErrOutOfRange) {
+      std::cerr << "A document is too long for the model or for --ctx-len.\n";
+    } else {
+      std::cerr << "Failed to score the documents: " << xpcom::ResultToString(hr) << "\n";
+    }
+    return 1;
+  }
+  std::vector<size_t> order(scores.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+  std::cout << "=== Scores ===\n";
+  for (size_t i : order) {
+    char number[32];
+    std::snprintf(number, sizeof(number), "%10.4f", static_cast<double>(scores[i]));
+    std::cout << number << "  " << i + 1 << ": " << documents[i] << "\n";
+  }
+  if (path.empty()) return 0;
+  std::ofstream out(path, std::ios::binary);
+  out.precision(9);  // enough to read the same floats
+  out << "{\"object\":\"list\",\"results\":[";
+  for (size_t i = 0; i < order.size(); ++i) {
+    out << (i > 0u ? "," : "") << "\n{\"index\":" << order[i] << ",\"relevance_score\":" << scores[order[i]] << "}";
+  }
+  out << "\n]}\n";
+  out.close();
+  if (!out) {
+    std::cerr << "Cannot write " << path << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 // Makes a vector for each text, or for each of its tokens without pooling. Shows how similar the texts are, and writes
 // the vectors to a file if it has a name.
 int RunEmbedding(litenpu::IModel* model,
@@ -286,19 +362,10 @@ int RunEmbedding(litenpu::IModel* model,
     }
     lengths[i] = tokens.size();
   }
-  if (cparams.max_seq_len == 0u) {
-    size_t total = 0;
-    for (size_t n : lengths) total += n;
-    cparams.max_seq_len = static_cast<uint32_t>(std::max(*std::max_element(lengths.begin(), lengths.end()),
-                                                         std::min<size_t>(total, 4096u)));
-  }
-  cparams.max_sequences = static_cast<uint32_t>(std::min<size_t>(texts.size(), 64u));
+  FitContext(model, *std::max_element(lengths.begin(), lengths.end()),
+             std::accumulate(lengths.begin(), lengths.end(), size_t{0}), texts.size(), cparams);
   ModelInfo info{};
-  if (xpcom::Succeeded(model->GetModelInfo(&info)) && llm::IsEncoderArchitecture(info.architecture)) {
-    // These need a whole text at once.
-    const size_t longest = *std::max_element(lengths.begin(), lengths.end());
-    cparams.max_ubatch_tokens = std::max(cparams.max_ubatch_tokens, static_cast<uint32_t>(longest));
-  }
+  (void)model->GetModelInfo(&info);
   xpcom::Result hr = xpcom::Result::Ok;
   auto ctx = sdk::CreateContextEx(model, cparams, &hr);
   auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx.Get());
@@ -308,6 +375,10 @@ int RunEmbedding(litenpu::IModel* model,
   }
   PoolingType pooling = params.pooling;
   if (pooling == PoolingType::Default) (void)embed->GetDefaultPooling(&pooling);
+  if (pooling == PoolingType::Rank) {
+    std::cerr << "This model scores documents. Use --rerank, or choose a --pooling type.\n";
+    return 1;
+  }
   if (pooling == PoolingType::None) {
     for (size_t i = 0; i < texts.size() && xpcom::Succeeded(hr); ++i) {
       std::vector<int32_t> tokens;
@@ -866,6 +937,8 @@ int main(int argc, char** argv) {
   SamplerParams& sampling = options.sampling.params;
   bool own_breakers = false;
   bool embedding = false;
+  bool rerank = false;
+  std::vector<std::string> documents;
   EmbeddingParams embedding_params{};
   std::string embedding_output;
   std::vector<std::string> prompts;
@@ -890,6 +963,10 @@ int main(int argc, char** argv) {
     }
     if (arg == "--embedding") {
       embedding = true;
+      continue;
+    }
+    if (arg == "--rerank") {
+      rerank = true;
       continue;
     }
     if (arg == "--no-normalize") {
@@ -938,6 +1015,8 @@ int main(int argc, char** argv) {
       text(prompt);
       has_prompt = true;
       if (ok) prompts.push_back(prompt);
+    } else if (arg == "--document") {
+      if (ok) documents.emplace_back(value);
     } else if (arg == "--pooling") {
       ok = ok && ParsePooling(value, embedding_params.pooling);
     } else if (arg == "--embd-output") {
@@ -1053,7 +1132,11 @@ int main(int argc, char** argv) {
     }
   }
   if (max_tokens == 0) max_tokens = chat ? 512 : 16;
-  if (ctx_len == 0 && !embedding) ctx_len = chat ? 2048 : 256;
+  if (rerank && (documents.empty() || !has_prompt)) {
+    std::cerr << "--rerank needs --prompt and at least one --document.\n";
+    return 1;
+  }
+  if (ctx_len == 0 && !embedding && !rerank) ctx_len = chat ? 2048 : 256;
   if (chat && !has_temp) sampling.temperature = 0.7f;
   options.gen.max_new_tokens = max_tokens;
   const std::vector<xpcom::StringView> stop_views(options.stops.begin(), options.stops.end());
@@ -1156,13 +1239,14 @@ int main(int argc, char** argv) {
     cparams.k_cache_type = k_type;
     cparams.v_cache_type = v_type;
 
+    if (rerank) return RunRerank(model.Get(), cparams, prompt, documents, embedding_output);
     if (embedding) {
       if (prompts.empty()) prompts.push_back(prompt);
       return RunEmbedding(model.Get(), cparams, prompts, embedding_params, embedding_output);
     }
 
     if (llm::IsEncoderArchitecture(mi.architecture)) {
-      std::cerr << "This model does not write text. Use --embedding.\n";
+      std::cerr << "This model does not write text. Use --embedding or --rerank.\n";
       return 1;
     }
 
