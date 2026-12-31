@@ -18,6 +18,7 @@
 #include <tuple>
 #include <vector>
 
+#include "llm/architecture.hpp"
 #include "llm/gguf.hpp"
 #include "llm/chat_prompt.hpp"
 #include "llm/chat_reply.hpp"
@@ -43,10 +44,6 @@ void CopyCString(char* dst, size_t dst_size, const std::string& src) noexcept {
   dst[n] = '\0';
 }
 
-bool ArchitectureUsesNeoxRope(const std::string& arch) noexcept {
-  return arch == "qwen2" || arch == "qwen3" || llm::IsEncoderArchitecture(arch);
-}
-
 struct LayerWeights {
   // In encoders, the norms are after the attention and after the FFN.
   xpcom::ComPtr<ITensor> attn_norm;
@@ -66,6 +63,10 @@ struct LayerWeights {
   xpcom::ComPtr<ITensor> w_gate;
   xpcom::ComPtr<ITensor> w_up;
   xpcom::ComPtr<ITensor> w_down;
+  // Only in some models: the norms after the attention and after the FFN.
+  xpcom::ComPtr<ITensor> attn_post_norm;
+  xpcom::ComPtr<ITensor> ffn_post_norm;
+  bool windowed = false;  // sees only LoadedModelData::sliding_window positions
   // Only in encoders. w_gate is not set in BERT.
   xpcom::ComPtr<ITensor> attn_norm_bias;
   xpcom::ComPtr<ITensor> ffn_norm_bias;
@@ -73,17 +74,26 @@ struct LayerWeights {
   xpcom::ComPtr<ITensor> down_bias;
 };
 
+struct RopeFrequencies {
+  float base = 10000.0f;
+  float scale = 1.0f;
+};
+
 struct LoadedModelData {
+  const llm::Architecture* arch = nullptr;
   xpcom::ComPtr<INpuDevice> device;
   ModelInfo info{};
   uint32_t head_dim = 0;
   uint32_t rope_n_dims = 0;
-  float rope_freq_scale = 1.0f;
-  uint32_t sliding_window = 0;  // positions each token attends to; 0 = all
+  RopeFrequencies rope;
+  RopeFrequencies window_rope;  // of the layers with a window
+  uint32_t sliding_window = 0;  // positions each token attends to in these layers
+  float attention_scale = 0.0f;     // 0 = 1/sqrt(head_dim)
+  float attention_soft_cap = 0.0f;  // 0 = none, also below
+  float logit_soft_cap = 0.0f;
   bool causal = true;
   bool encoder = false;
   PoolingType pooling = PoolingType::None;
-  bool rope_neox = false;
   bool tied_embeddings = false;
   llm::GgufTokenizer tokenizer;
   // Made for the first grammar.
@@ -860,6 +870,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   // The rows that each token sees, for IBatchGraphExt::FlashAttentionRuns.
   void ListRows(const BatchToken* batch,
                 uint32_t n_tok,
+                uint32_t window,  // 0 = none
                 std::vector<int32_t>& out_runs,
                 std::vector<int32_t>& out_rows) const {
     std::vector<size_t> sizes(cells_.SequenceCount());  // how many tokens of a sequence are seen
@@ -875,9 +886,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     for (uint32_t i = 0; i < n_tok; ++i) {
       const BatchToken& t = batch[i];
-      const size_t skip = model_->sliding_window > 0u ? cells_.Get(t.seq).CountBefore(
-                                                            int64_t{t.position} - model_->sliding_window + 1)
-                                                      : 0u;
+      const size_t skip = window > 0u ? cells_.Get(t.seq).CountBefore(int64_t{t.position} - window + 1) : 0u;
       out_rows.insert(out_rows.end(), {first_run[t.seq], static_cast<int32_t>(skip),
                                        static_cast<int32_t>(t.index + 1u - skip)});
     }
@@ -935,30 +944,53 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     const int32_t start_pos = batch[0].position;
     const bool simple = IsSimple(batch, n_tok);
     xpcom::ComPtr<IBatchGraphExt> lists;
-    xpcom::ComPtr<ITensor> positions, runs, rows;
+    xpcom::ComPtr<ITensor> positions, runs;
+    xpcom::ComPtr<ITensor> rows[2];  // without and with the window
     if (!simple) {
       lists = xpcom::QueryInterface<IBatchGraphExt>(graph.Get());
       if (!lists) return xpcom::Result::ErrNotImplemented;
       std::vector<int32_t> position_list(n_tok);
       for (uint32_t i = 0; i < n_tok; ++i) position_list[i] = batch[i].position;
-      std::vector<int32_t> run_list, row_list;
-      ListRows(batch, n_tok, run_list, row_list);
       XPCOM_TRY(upload(position_list, TensorDesc::Make1D(DataType::I32, n_tok), positions));
-      XPCOM_TRY(upload(run_list, TensorDesc::Make2D(DataType::I32, 2, run_list.size() / 2u), runs));
-      XPCOM_TRY(upload(row_list, TensorDesc::Make2D(DataType::I32, 3, n_tok), rows));
+      for (const LayerWeights& lw : model_->layers) {
+        xpcom::ComPtr<ITensor>& list = rows[lw.windowed ? 1 : 0];
+        if (list) continue;
+        std::vector<int32_t> run_list, row_list;
+        ListRows(batch, n_tok, lw.windowed ? model_->sliding_window : 0u, run_list, row_list);
+        if (!runs) XPCOM_TRY(upload(run_list, TensorDesc::Make2D(DataType::I32, 2, run_list.size() / 2u), runs));
+        XPCOM_TRY(upload(row_list, TensorDesc::Make2D(DataType::I32, 3, n_tok), list));
+      }
     }
+    // Only for models that need it.
+    auto decoder = xpcom::QueryInterface<IDecoderGraphExt>(graph.Get());
+    if (!decoder && (model_->attention_soft_cap > 0.0f || model_->logit_soft_cap > 0.0f)) {
+      return xpcom::Result::ErrNotImplemented;
+    }
+    auto encoder = xpcom::QueryInterface<IEncoderGraphExt>(graph.Get());
+    if (!encoder && model_->arch->gelu) return xpcom::Result::ErrNotImplemented;
+    const auto normalize = [&](const xpcom::ComPtr<ITensor>& x, ITensor* weight, xpcom::ComPtr<ITensor>& out) {
+      xpcom::ComPtr<ITensor> norm, scaled;
+      XPCOM_TRY(graph->RmsNorm(x.Get(), mi.rms_norm_eps, norm.Put()));
+      XPCOM_TRY(graph->Mul(norm.Get(), weight, scaled.Put()));
+      out = std::move(scaled);
+      return xpcom::Result::Ok;
+    };
 
     // Embedding lookup -> [n_embd, n_tok].
     xpcom::ComPtr<ITensor> h;
     XPCOM_TRY(graph->GetRows(model_->token_embd.Get(), tok_tensor.Get(), h.Put()));
+    if (model_->arch->scaled_embeddings) {
+      xpcom::ComPtr<ITensor> scaled;
+      XPCOM_TRY(graph->Scale(h.Get(), std::sqrt(static_cast<float>(mi.n_embd)), scaled.Put()));
+      h = std::move(scaled);
+    }
 
     for (uint32_t l = 0; l < mi.n_layers; ++l) {
       const LayerWeights& lw = model_->layers[l];
 
       // Attention RMSNorm + scale (automatically fused into HTP_OP_RMS_NORM_MUL on Hexagon).
-      xpcom::ComPtr<ITensor> norm, attn_in;
-      XPCOM_TRY(graph->RmsNorm(h.Get(), mi.rms_norm_eps, norm.Put()));
-      XPCOM_TRY(graph->Mul(norm.Get(), lw.attn_norm.Get(), attn_in.Put()));
+      xpcom::ComPtr<ITensor> attn_in;
+      XPCOM_TRY(normalize(h, lw.attn_norm.Get(), attn_in));
 
       // Q, K, V projections (+ optional Qwen2 biases).
       xpcom::ComPtr<ITensor> q_flat, k_flat, v_flat;
@@ -991,24 +1023,15 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(MakeReshapedView(
           dev, v_flat.Get(), TensorDesc::Make3D(DataType::F32, head_dim, mi.n_kv_heads, n_tok), v_3d));
 
-      // Optional Qwen3 per-head Q/K RMSNorm before RoPE.
-      if (lw.q_norm) {
-        xpcom::ComPtr<ITensor> qn, qs;
-        XPCOM_TRY(graph->RmsNorm(q_3d.Get(), mi.rms_norm_eps, qn.Put()));
-        XPCOM_TRY(graph->Mul(qn.Get(), lw.q_norm.Get(), qs.Put()));
-        q_3d = std::move(qs);
-      }
-      if (lw.k_norm) {
-        xpcom::ComPtr<ITensor> kn, ks;
-        XPCOM_TRY(graph->RmsNorm(k_3d.Get(), mi.rms_norm_eps, kn.Put()));
-        XPCOM_TRY(graph->Mul(kn.Get(), lw.k_norm.Get(), ks.Put()));
-        k_3d = std::move(ks);
-      }
+      // Optional Qwen3 and Gemma 3 per-head Q/K RMSNorm before RoPE.
+      if (lw.q_norm) XPCOM_TRY(normalize(q_3d, lw.q_norm.Get(), q_3d));
+      if (lw.k_norm) XPCOM_TRY(normalize(k_3d, lw.k_norm.Get(), k_3d));
 
       // Apply RoPE (interleaved for Llama, NeoX half-split for Qwen2/Qwen3).
       xpcom::ComPtr<ITensor> q_rope, k_rope;
-      XPCOM_TRY(ApplyRoPE(graph.Get(), q_3d.Get(), start_pos, positions.Get(), q_rope));
-      XPCOM_TRY(ApplyRoPE(graph.Get(), k_3d.Get(), start_pos, positions.Get(), k_rope));
+      const RopeFrequencies& rope = RopeOf(lw);
+      XPCOM_TRY(ApplyRoPE(graph.Get(), q_3d.Get(), rope, start_pos, positions.Get(), q_rope));
+      XPCOM_TRY(ApplyRoPE(graph.Get(), k_3d.Get(), rope, start_pos, positions.Get(), k_rope));
 
       if (RotatesCache(params_.k_cache_type)) {
         XPCOM_TRY(Rotate(graph.Get(), q_rope));
@@ -1024,14 +1047,21 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       FlashAttnParams fa{};
       fa.start_pos = start_pos;
       fa.kv_len = start_pos + static_cast<int32_t>(n_tok);
-      fa.scale = 0.0f;
+      fa.scale = model_->attention_scale;
       fa.causal = 1u;
+      const float soft_cap = model_->attention_soft_cap;
 
       xpcom::ComPtr<ITensor> attn_3d, attn_2d, attn_proj, h_after_attn;
-      if (!simple) {
+      if (!simple && soft_cap > 0.0f) {
+        FlashAttnRunsParams fr{};
+        fr.scale = fa.scale;
+        fr.soft_cap = soft_cap;
+        XPCOM_TRY(decoder->FlashAttentionRunsEx(q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), runs.Get(),
+                                                rows[lw.windowed ? 1 : 0].Get(), &fr, attn_3d.Put()));
+      } else if (!simple) {
         XPCOM_TRY(lists->FlashAttentionRuns(q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), runs.Get(),
-                                            rows.Get(), 0.0f, attn_3d.Put()));
-      } else if (model_->sliding_window == 0u) {
+                                            rows[lw.windowed ? 1 : 0].Get(), fa.scale, attn_3d.Put()));
+      } else if (!lw.windowed && soft_cap <= 0.0f) {
         XPCOM_TRY(graph->FlashAttention(
             q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa, attn_3d.Put()));
       } else {
@@ -1040,7 +1070,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         FlashAttnExParams fx{};
         fx.start_pos = fa.start_pos;
         fx.kv_len = fa.kv_len;
-        fx.window = model_->sliding_window;
+        fx.scale = fa.scale;
+        fx.window = lw.windowed ? model_->sliding_window : 0u;
+        fx.soft_cap = soft_cap;
         XPCOM_TRY(ext->FlashAttentionEx(
             q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), &fx, attn_3d.Put()));
       }
@@ -1053,20 +1085,21 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         XPCOM_TRY(graph->Add(attn_proj.Get(), lw.bo.Get(), ob.Put()));
         attn_proj = std::move(ob);
       }
+      if (lw.attn_post_norm) XPCOM_TRY(normalize(attn_proj, lw.attn_post_norm.Get(), attn_proj));
       XPCOM_TRY(graph->Add(h.Get(), attn_proj.Get(), h_after_attn.Put()));
 
       // FFN RMSNorm + scale (fuses into HTP_OP_RMS_NORM_MUL on Hexagon).
-      xpcom::ComPtr<ITensor> ffn_norm, ffn_in;
-      XPCOM_TRY(graph->RmsNorm(h_after_attn.Get(), mi.rms_norm_eps, ffn_norm.Put()));
-      XPCOM_TRY(graph->Mul(ffn_norm.Get(), lw.ffn_norm.Get(), ffn_in.Put()));
+      xpcom::ComPtr<ITensor> ffn_in;
+      XPCOM_TRY(normalize(h_after_attn, lw.ffn_norm.Get(), ffn_in));
 
-      // SwiGLU FFN: SiLU(W_gate * x) * (W_up * x) (fuses into HTP_OP_GLU_SWIGLU on Hexagon).
-      xpcom::ComPtr<ITensor> gate, up, silu_g, ffn_act, ffn_down, h_next;
+      // SwiGLU FFN: SiLU(W_gate * x) * (W_up * x) (fuses into HTP_OP_GLU_SWIGLU on Hexagon). Gemma has GELU instead.
+      xpcom::ComPtr<ITensor> gate, up, active, ffn_act, ffn_down, h_next;
       XPCOM_TRY(graph->MulMat(lw.w_gate.Get(), ffn_in.Get(), gate.Put()));
       XPCOM_TRY(graph->MulMat(lw.w_up.Get(), ffn_in.Get(), up.Put()));
-      XPCOM_TRY(graph->SiLU(gate.Get(), silu_g.Put()));
-      XPCOM_TRY(graph->Mul(silu_g.Get(), up.Get(), ffn_act.Put()));
+      XPCOM_TRY(model_->arch->gelu ? encoder->GELU(gate.Get(), active.Put()) : graph->SiLU(gate.Get(), active.Put()));
+      XPCOM_TRY(graph->Mul(active.Get(), up.Get(), ffn_act.Put()));
       XPCOM_TRY(graph->MulMat(lw.w_down.Get(), ffn_act.Get(), ffn_down.Put()));
+      if (lw.ffn_post_norm) XPCOM_TRY(normalize(ffn_down, lw.ffn_post_norm.Get(), ffn_down));
       XPCOM_TRY(graph->Add(h_after_attn.Get(), ffn_down.Get(), h_next.Put()));
 
       h = std::move(h_next);
@@ -1075,9 +1108,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     xpcom::ComPtr<ITensor> results;
     if (!outputs.empty()) {
       // Final norm + scale (fuses into HTP_OP_RMS_NORM_MUL on Hexagon).
-      xpcom::ComPtr<ITensor> out_n, out_scaled, chosen;
-      XPCOM_TRY(graph->RmsNorm(h.Get(), mi.rms_norm_eps, out_n.Put()));
-      XPCOM_TRY(graph->Mul(out_n.Get(), model_->output_norm.Get(), out_scaled.Put()));
+      xpcom::ComPtr<ITensor> out_scaled, chosen;
+      XPCOM_TRY(normalize(h, model_->output_norm.Get(), out_scaled));
 
       const uint32_t first = static_cast<uint32_t>(outputs.front());
       const uint32_t n_out = static_cast<uint32_t>(outputs.size());
@@ -1093,6 +1125,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       }
       if (kind == OutputKind::Logits) {
         XPCOM_TRY(graph->MulMat(model_->output_weight.Get(), chosen.Get(), results.Put()));
+        if (const float cap = model_->logit_soft_cap; cap > 0.0f) {
+          xpcom::ComPtr<ITensor> small, bent, capped;
+          XPCOM_TRY(graph->Scale(results.Get(), 1.0f / cap, small.Put()));
+          XPCOM_TRY(decoder->Tanh(small.Get(), bent.Put()));
+          XPCOM_TRY(graph->Scale(bent.Get(), cap, capped.Put()));
+          results = std::move(capped);
+        }
       } else {
         results = std::move(chosen);
       }
@@ -1226,8 +1265,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(MakeReshapedView(dev, v_flat.Get(), kv_shape, v));
       if (!model_->position_embd) {
         xpcom::ComPtr<ITensor> q_rope, k_rope;
-        XPCOM_TRY(ApplyRoPE(graph.Get(), q.Get(), 0, positions.Get(), q_rope));
-        XPCOM_TRY(ApplyRoPE(graph.Get(), k.Get(), 0, positions.Get(), k_rope));
+        XPCOM_TRY(ApplyRoPE(graph.Get(), q.Get(), model_->rope, 0, positions.Get(), q_rope));
+        XPCOM_TRY(ApplyRoPE(graph.Get(), k.Get(), model_->rope, 0, positions.Get(), k_rope));
         q = std::move(q_rope);
         k = std::move(k_rope);
       }
@@ -1405,7 +1444,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     const uint32_t heads = model_->info.n_kv_heads;
     xpcom::ComPtr<IComputeGraph> graph;
     XPCOM_TRY(dev->CreateGraph(graph.Put()));
-    for (const LayerKv& kv : kv_cache_) {
+    for (size_t l = 0; l < kv_cache_.size(); ++l) {
+      const LayerKv& kv = kv_cache_[l];
       for (const llm::KvCells::Move& move : moves) {
         const uint32_t n = move.count;
         if (move.from != move.to) {
@@ -1422,7 +1462,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         xpcom::ComPtr<ITensor> one_pos, turned;
         XPCOM_TRY(MakeReshapedView(dev, k.Get(), TensorDesc::Make3D(DataType::F32, head_dim, uint64_t{n} * heads, 1),
                                    one_pos));
-        XPCOM_TRY(ApplyRoPE(graph.Get(), one_pos.Get(), distance, nullptr, turned));
+        XPCOM_TRY(ApplyRoPE(graph.Get(), one_pos.Get(), RopeOf(model_->layers[l]), distance, nullptr, turned));
         k = nullptr;
         XPCOM_TRY(MakeReshapedView(dev, turned.Get(), TensorDesc::Make3D(DataType::F32, head_dim, heads, n), k));
         if (RotatesCache(params_.k_cache_type)) XPCOM_TRY(Rotate(graph.Get(), k));
@@ -1433,15 +1473,23 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return graph->Compute();
   }
 
+  const RopeFrequencies& RopeOf(const LayerWeights& layer) const noexcept {
+    return layer.windowed ? model_->window_rope : model_->rope;
+  }
+
   // positions is a tensor with one for each token, or null if they follow start_pos.
-  xpcom::Result ApplyRoPE(
-      IComputeGraph* graph, ITensor* x, int32_t start_pos, ITensor* positions, xpcom::ComPtr<ITensor>& out) const {
+  xpcom::Result ApplyRoPE(IComputeGraph* graph,
+                          ITensor* x,
+                          const RopeFrequencies& frequencies,
+                          int32_t start_pos,
+                          ITensor* positions,
+                          xpcom::ComPtr<ITensor>& out) const {
     RoPEParams rope{};
     rope.start_pos = start_pos;
-    rope.freq_base = model_->info.rope_freq_base;
-    rope.freq_scale = model_->rope_freq_scale;
+    rope.freq_base = frequencies.base;
+    rope.freq_scale = frequencies.scale;
     rope.n_dims = model_->rope_n_dims;
-    rope.SetNeox(model_->rope_neox);
+    rope.SetNeox(model_->arch->neox_rope);
     if (positions != nullptr) {
       auto batch = xpcom::QueryInterface<IBatchGraphExt>(graph);
       if (!batch) return xpcom::Result::ErrNotImplemented;
@@ -2229,17 +2277,38 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     return ex;
   }
 
+  // Which layers have the sliding window: a list in the file, or of each n layers all but the last one.
+  static xpcom::Result ChooseWindowedLayers(const llm::GgufFile& gguf,
+                                            const std::string& arch,
+                                            LoadedModelData& data) {
+    uint32_t pattern = data.arch->window_pattern;
+    if (const auto* v = gguf.FindMeta(arch + ".attention.sliding_window_pattern"); v != nullptr && pattern != 0u) {
+      if (const auto* list = v->AsI32Array()) {
+        if (list->size() < data.layers.size()) return xpcom::Result::ErrInvalidArg;
+        for (size_t l = 0; l < data.layers.size(); ++l) data.layers[l].windowed = (*list)[l] != 0;
+        return xpcom::Result::Ok;
+      }
+      pattern = v->AsU32(pattern);
+    }
+    for (size_t l = 0; l < data.layers.size(); ++l) {
+      data.layers[l].windowed = pattern == 0u || l % pattern + 1u < pattern;
+    }
+    return xpcom::Result::Ok;
+  }
+
   static xpcom::Result LoadParsed(const llm::GgufFile& gguf, const WeightTarget& target, IModel** out_model) {
     INpuDevice* device = target.device;
     const auto* arch_mv = gguf.FindMeta("general.architecture");
     const std::string arch = (arch_mv && arch_mv->AsString()) ? *arch_mv->AsString() : "llama";
-    if (!llm::IsSupportedArchitecture(arch)) {
+    const llm::Architecture* traits = llm::FindArchitecture(arch);
+    if (traits == nullptr) {
       return xpcom::Result::ErrNotImplemented;
     }
 
     auto data = std::make_shared<LoadedModelData>();
     data->device = device;
-    data->encoder = llm::IsEncoderArchitecture(arch);
+    data->arch = traits;
+    data->encoder = traits->encoder;
 
     const auto* name_mv = gguf.FindMeta("general.name");
     const std::string name = (name_mv && name_mv->AsString()) ? *name_mv->AsString() : "unnamed";
@@ -2286,15 +2355,25 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     if (const auto* v = find_arch_meta("rope.scaling.factor")) {
       const float factor = v->AsF32(1.0f);
       if (factor > 0.0f) {
-        data->rope_freq_scale = 1.0f / factor;
+        data->rope.scale = 1.0f / factor;
       }
     }
-    // Mistral models use the llama architecture. Qwen files are left alone: their configurations name a window
-    // size even though the window is switched off.
-    if (arch == "llama") {
-      if (const auto* v = gguf.FindMeta("llama.attention.sliding_window")) data->sliding_window = v->AsU32();
+    data->rope.base = data->info.rope_freq_base;
+    data->window_rope = data->rope;
+    if (traits->window_rope_base > 0.0f) data->window_rope = {traits->window_rope_base, 1.0f};
+    if (const auto* v = gguf.FindMeta(arch + ".rope.freq_base_swa")) data->window_rope.base = v->AsF32();
+    if (traits->has_window) {
+      const auto* v = gguf.FindMeta(arch + ".attention.sliding_window");
+      data->sliding_window = v != nullptr ? v->AsU32() : traits->default_window;
     }
-    data->rope_neox = ArchitectureUsesNeoxRope(arch);
+    const auto cap_of = [&](const char* key, float otherwise) {
+      const auto* v = gguf.FindMeta(arch + key);
+      return v != nullptr ? v->AsF32() : otherwise;
+    };
+    if (traits->attention_soft_cap > 0.0f) {
+      data->attention_soft_cap = cap_of(".attn_logit_softcapping", traits->attention_soft_cap);
+    }
+    if (traits->scaled_embeddings) data->logit_soft_cap = cap_of(".final_logit_softcapping", traits->logit_soft_cap);
     if (const auto* v = find_arch_meta("attention.causal")) data->causal = v->AsBool(true);
     if (const auto* v = find_arch_meta("pooling_type")) {
       constexpr PoolingType kTypes[] = {
@@ -2382,6 +2461,10 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       return xpcom::Result::ErrInvalidArg;
     }
 
+    if (data->info.n_layers == traits->n_layers_of_wide_scale) {
+      data->attention_scale = 1.0f / std::sqrt(static_cast<float>(data->info.n_embd / data->info.n_heads));
+    }
+
     data->rope_n_dims = data->head_dim;
     if (const auto* v = find_arch_meta("rope.dimension_count")) {
       const uint32_t rd = v->AsU32(0);
@@ -2434,6 +2517,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     }
 
     data->layers.resize(data->info.n_layers);
+    if (data->sliding_window > 0u) XPCOM_TRY(ChooseWindowedLayers(gguf, arch, *data));
     if (data->encoder) {
       if (gguf.FindTensor("dense_2.weight") != nullptr) return xpcom::Result::ErrNotImplemented;
       if (arch == "bert") XPCOM_TRY(require_tensor("position_embd.weight", data->position_embd));
@@ -2488,8 +2572,14 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       *out_model = model.Detach();
       return xpcom::Result::Ok;
     }
+    // Embedding models made from Gemma 3 have more layers after the last one.
+    if (gguf.FindTensor("dense_2.weight") != nullptr) return xpcom::Result::ErrNotImplemented;
     for (uint32_t l = 0; l < data->info.n_layers; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
+      if (traits->post_norms) {
+        XPCOM_TRY(require_tensor(p + "post_attention_norm.weight", data->layers[l].attn_post_norm));
+        XPCOM_TRY(require_tensor(p + "post_ffw_norm.weight", data->layers[l].ffn_post_norm));
+      }
       XPCOM_TRY(require_tensor(p + "attn_norm.weight", data->layers[l].attn_norm));
       XPCOM_TRY(require_tensor(p + "attn_q.weight", data->layers[l].wq));
       XPCOM_TRY(require_tensor(p + "attn_k.weight", data->layers[l].wk));

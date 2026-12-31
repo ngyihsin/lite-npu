@@ -260,11 +260,18 @@ TEST_CASE(SequencesMatchContextsOfTheirOwn) {
   {
     int checked = 0;
     for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
-      for (uint32_t window : {0u, 5u}) {
+      for (const char* arch : {"llama", "llama with a window", "gemma2", "gemma3"}) {
+        const uint32_t window = std::strcmp(arch, "llama") == 0 ? 0u : 5u;
+        const bool gemma = arch[0] == 'g';
         llm::SyntheticLlamaConfig cfg{};
         cfg.n_embd = 128;  // heads of 32, for the quantized caches
         cfg.sliding_window = window;
-        if (window > 0u) {
+        if (gemma) {
+          cfg.architecture = arch;
+          cfg.sliding_window_pattern = 2;  // one layer with the window and one without
+          cfg.attention_soft_cap = 2.0f;
+        }
+        if (window > 0u && !gemma) {
           for (int i = 0; i < 16; ++i) cfg.rope_freqs.push_back(1.0f + 0.5f * static_cast<float>(i));
         }
         Model m(backend, cfg);

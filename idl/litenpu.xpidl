@@ -40,6 +40,7 @@ interface IBatchGraphExt;
 interface IEmbeddingExt;
 interface IEncoderGraphExt;
 interface IRerankExt;
+interface IDecoderGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -503,4 +504,14 @@ interface IRerankExt : ISupports {
   /// model expects them. Neither can contain control tokens, whatever it spells. out_tokens has int32 values. Fails
   /// with ErrNotFound if the model has no way to combine two texts.
   Result FormatPair(in StringView query, in StringView document, out IBuffer* out_tokens) const;
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph. What decoders other than Llama need besides the rest.
+[uuid("8f10a100-1111-4000-8000-000000000026")]
+interface IDecoderGraphExt : ISupports {
+  /// The hyperbolic tangent of an F32 tensor.
+  Result Tanh(in ITensor* x, out ITensor* out_tensor);
+
+  /// IBatchGraphExt::FlashAttentionRuns with more options. Fields beyond params->struct_size take their defaults.
+  Result FlashAttentionRunsEx(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in ITensor* runs, in ITensor* rows, in FlashAttnRunsParams* params, out ITensor* out_tensor);
 };

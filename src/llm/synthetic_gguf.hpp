@@ -35,8 +35,16 @@ struct SyntheticLlamaConfig {
   int32_t add_bos_token = -1;  // < 0 = omit metadata key, 0 = false, > 0 = true
   bool add_eos_token = false;  // false = omit metadata key
   std::string rope_scaling_type;
+  float rope_scaling_factor = 0.0f;  // 0 = omit
   std::vector<float> rope_freqs;
   uint32_t sliding_window = 0;  // 0 = omit metadata key
+  uint32_t sliding_window_pattern = 0;  // so here
+  std::vector<bool> windowed_layers;    // and so here; the same key, as a list
+  float attention_soft_cap = -1.0f;     // < 0 = omit
+  float logit_soft_cap = -1.0f;         // < 0 = omit
+  float window_rope_freq_base = 0.0f;   // 0 = omit
+  uint32_t head_dim = 0;                // 0 = n_embd / n_heads
+  bool random_norms = false;            // otherwise all norm weights are 1
   int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
   bool causal = true;
   bool joint_qkv = false;       // only for nomic-bert: one matrix instead of three

@@ -114,6 +114,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/core/cpu_backend.cpp
   src/core/runtime.cpp
   src/qnn/qnn_engine.cpp
+  src/llm/architecture.cpp
   src/llm/gguf.cpp
   src/llm/pre_tokenizer.cpp
   src/llm/unicode.cpp
@@ -301,6 +302,7 @@ if(LITENPU_BUILD_EXAMPLES OR LITENPU_BUILD_TESTS)
     src/llm/gguf_quantize.cpp
     src/llm/importance_matrix.cpp
     src/llm/synthetic_gguf.cpp
+    src/llm/architecture.cpp
     src/llm/gguf.cpp
     src/core/thread_pool.cpp
     ${LITENPU_QUANT_SOURCES}
@@ -405,6 +407,8 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_samplers tests/test_samplers.cpp)
   target_link_libraries(test_samplers PRIVATE litenpu_gguf_tools)
+  litenpu_add_test(test_architectures tests/test_architectures.cpp)
+  target_link_libraries(test_architectures PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_grammar tests/test_grammar.cpp)
   target_link_libraries(test_grammar PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_json_schema tests/test_json_schema.cpp)
@@ -415,7 +419,7 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_qnn_qhpi tests/test_qnn_qhpi.cpp ${LITENPU_QUANT_SOURCES})
 
   litenpu_add_test(test_tokenizer tests/test_tokenizer.cpp
-    src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp
+    src/llm/architecture.cpp src/llm/gguf.cpp src/llm/pre_tokenizer.cpp src/llm/tokenizer.cpp
     src/llm/unicode.cpp)
   set_tests_properties(test_tokenizer PROPERTIES TIMEOUT 180)  # slow with a sanitizer
 

@@ -165,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-real-gguf
-          key: real-gguf-v6-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank
+          key: real-gguf-v7-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3
       - name: Download and verify pinned GGUF models and llama.cpp reference binaries
         run: |
           set -euo pipefail
@@ -218,6 +218,10 @@ jobs:
           download_file \
             "https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/a02f48bb4f057028298c21fa033da2b30d7742d5/qwen3-reranker-0.6b-q8_0.gguf" \
             "$CACHE_DIR/qwen3-reranker-0.6b-q8_0.gguf"
+          # Under Google's Gemma terms of use, not an open-source licence.
+          download_file \
+            "https://huggingface.co/ggml-org/gemma-3-270m-it-GGUF/resolve/e7647be17ae1108f2f605ed061ca0608b171afff/gemma-3-270m-it-Q8_0.gguf" \
+            "$CACHE_DIR/gemma-3-270m-it-Q8_0.gguf"
 
           # Verify SHA-256 checksums on every run (both fresh downloads and cache hits) before extracting or loading.
           (
@@ -234,6 +238,7 @@ jobs:
           d4e388894e09cf3816e8b0896d81d265b55e7a9fff9ab03fe8bf4ef5e11295ac  nomic-embed-text-v1.5.Q4_K_M.gguf
           954e09a08ae26f39497aad78ede79349dd2097cd7887dc68124df9dc6e8d1ac6  bge-reranker-base-Q4_K_M.gguf
           22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48  qwen3-reranker-0.6b-q8_0.gguf
+          0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3  gemma-3-270m-it-Q8_0.gguf
           EOF
           )
 
@@ -364,7 +369,8 @@ jobs:
           for model in stories15M-q4_0 SmolLM2-135M-Q4_K_M qwen2.5-0.5b-instruct-q4_k_m; do
             ./build/test_real_gguf --model "$CACHE_DIR/$model.gguf" --batch --tokens 12 \
               --prompt "Once upon a time" --prompt "The capital of France is" --prompt "Hello" \
-              --prompt "A list of colors: red, green, blue, yellow, orange,"
+              --prompt "A list of colors: red, green, blue, yellow, orange," --prompt "The sun was" \
+              --prompt "In the garden" --prompt "One day, a big dog" --prompt "It was dark and"
           done
 
           # The same model in several files, with and without weights in the first one.
@@ -414,6 +420,31 @@ jobs:
             ./build/test_real_gguf --model "$CACHE_DIR/$model.gguf" --prompt "The capital of France is" --tokens 8
             rm -rf "$F32_DIR"  # Up to 5 GB per model.
           done
+      # Gemma 3 has a window of 512 tokens in most layers, so the prompt has to be longer than that.
+      - name: Verify Gemma 3
+        if: matrix.part == 'models'
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP:-/tmp}/litenpu-gemma"
+          mkdir -p "$WORK_DIR"
+          cat tests/data/long_prompt.txt tests/data/long_prompt.txt > "$WORK_DIR/prompt.txt"
+          model="$HOME/.cache/litenpu-real-gguf/gemma-3-270m-it-Q8_0.gguf"
+          common=(
+            --litenpu-runner ./build/test_real_gguf
+            --llama-dir "${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+            --model "$model"
+            --reference-f32-dir "$WORK_DIR"
+          )
+          export LITENPU_DISABLE_INT8_ACT=1
+          python3 scripts/verify_real_gguf.py "${common[@]}" --prompt "The capital of France is" --tokens 8
+          python3 scripts/verify_real_gguf.py "${common[@]}" \
+            --prompt-file "$WORK_DIR/prompt.txt" --min-prompt-tokens 600 --tokens 24 --no-parity --skip-tokenizer-stress
+          python3 scripts/verify_int8_accuracy.py "${common[@]}" --prompt-file "$WORK_DIR/prompt.txt"
+          unset LITENPU_DISABLE_INT8_ACT
+          ./build/test_real_gguf --model "$model" --batch --tokens 12 \
+            --prompt "Once upon a time" --prompt "The capital of France is" --prompt "Hello" \
+            --prompt "A list of colors: red, green, blue, yellow, orange,"
+          rm -rf "$WORK_DIR"
       - name: Verify embeddings against llama.cpp
         if: matrix.part == 'models'
         run: |
