@@ -301,6 +301,7 @@ inline xpcom::Result EmbedTexts(IInferenceContext* ctx,
                                 EmbeddingParams params,
                                 std::vector<std::vector<float>>& out_embeddings) {
   out_embeddings.clear();
+  XPCOM_ENSURE_ARG_POINTER(model);
   auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx);
   auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx);
   if (!embed || !cache) return xpcom::Result::ErrNoInterface;

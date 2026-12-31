@@ -104,7 +104,7 @@ struct ModelShape {
 ModelShape ReadShape(const GgufFile& gguf) {
   const auto* arch_value = gguf.FindMeta("general.architecture");
   const std::string* arch = arch_value != nullptr ? arch_value->AsString() : nullptr;
-  if (arch == nullptr || !IsSupportedArchitecture(*arch)) {
+  if (arch == nullptr || !IsSupportedArchitecture(*arch) || IsEncoderArchitecture(*arch)) {
     Fail("unsupported model architecture" + (arch != nullptr ? " " + *arch : std::string()));
   }
   const auto number = [&](const char* key, uint32_t otherwise) {

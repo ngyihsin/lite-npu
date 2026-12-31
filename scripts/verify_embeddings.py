@@ -2,7 +2,7 @@
 """Compares the embeddings of litenpu_cli with those of llama-server, for all pooling types.
 
 With LITENPU_DISABLE_INT8_ACT=1 and a reference converted to F32, they must be almost equal. Without, both programs round
-the activations of quantized models, which changes the first token of some models a lot. So this only suits "last" then.
+the activations of quantized models, which changes the first token of some decoders a lot. So this only suits "last" then.
 
 Texts in one batch must also give exactly the same vectors as one after another.
 """
@@ -23,6 +23,7 @@ TEXTS = [
     "Gravity is a force that attracts two bodies towards each other.",
     "Schwerkraft zieht Körper an. 重力 🌍",
     "a",
+    " ".join(f"Item {i} costs {i * i} dollars." for i in range(1, 25)),
 ]
 
 
