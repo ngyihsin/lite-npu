@@ -140,7 +140,7 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
     return base == DataType::Q8_0 || shape.falcon ? DataType::Q8_0 : DataType::Q6_K;
   }
   if (shape.eight_experts) {
-    for (const char* part : {"attn_v.weight", "attn_qkv.weight", "attn_k.weight"}) {
+    for (const char* part : {"attn_v.weight", "attn_qkv.weight", "attn_kv_b.weight", "attn_k.weight"}) {
       if (Contains(name, part)) return DataType::Q8_0;
     }
     if (Contains(name, "attn_output.weight")) {
@@ -149,7 +149,7 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
       return more ? DataType::Q5_K : base;
     }
   }
-  if (Contains(name, "attn_v.weight") || Contains(name, "attn_qkv.weight")) {
+  if (Contains(name, "attn_v.weight") || Contains(name, "attn_qkv.weight") || Contains(name, "attn_kv_b.weight")) {
     const bool shared = shape.heads_per_kv_head >= 4u;
     DataType type = base;
     if (mix == Mix::Q2_K_S && shared) type = DataType::Q4_K;

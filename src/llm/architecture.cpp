@@ -30,7 +30,7 @@ constexpr Architecture Qwen(const char* name) {
 constexpr Architecture Qwen2Moe() {
   Architecture a = Qwen("qwen2moe");
   a.experts = Architecture::Experts::Required;
-  a.shared_expert = true;
+  a.shared_expert = Architecture::SharedExpert::Gated;
   return a;
 }
 
@@ -46,6 +46,22 @@ constexpr Architecture Olmoe() {
   a.neox_rope = true;
   a.experts = Architecture::Experts::Required;
   a.whole_qk_norm = true;
+  return a;
+}
+
+constexpr Architecture DeepSeek() {
+  Architecture a = Named("deepseek");
+  a.experts = Architecture::Experts::Required;
+  a.shared_expert = Architecture::SharedExpert::Plain;
+  a.scaled_experts = true;
+  return a;
+}
+
+// Also DeepSeek-V2.5, V3 and R1.
+constexpr Architecture DeepSeek2() {
+  Architecture a = DeepSeek();
+  a.name = "deepseek2";
+  a.latent_attention = true;
   return a;
 }
 
@@ -163,7 +179,7 @@ constexpr Architecture Cohere2() {
 constexpr std::array kArchitectures = {
     Llama(),   Qwen("qwen2"), Qwen("qwen3"), Qwen2Moe(), Qwen3Moe(),      Olmoe(),  GptOss(),
     Gemma(),   Gemma2(),      Gemma3(),      Phi3(),     StarCoder2(),    GptNeoX(), Falcon(),
-    CommandR(), Cohere2(),    Encoder("bert"), Encoder("nomic-bert"),
+    CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"),
 };
 
 }  // namespace

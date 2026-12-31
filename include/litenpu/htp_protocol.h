@@ -81,11 +81,14 @@ enum HtpOpCode {
   HTP_OP_UNARY_SIGMOID = 21,    // src: x
   HTP_OP_UNARY_QUICK_GELU = 22,  // src: x
   HTP_OP_CLAMP = 23,            // src: x; params[0]: lowest value, params[1]: highest value
-  // src: scores [n_experts, n_tokens]; dst: ids [n_selected, n_tokens], weights [n_selected, n_tokens];
-  // params[0]: ExpertGating, params[1]: normalize, params[2]: scale
+  // src: scores [n_experts, n_tokens], optional bias [n_experts]; dst: ids [n_selected, n_tokens], weights [n_selected, n_tokens];
+  // params[0]: ExpertGating, params[1]: normalize, params[2]: scale, params[3]: number of groups, params[4]: number of
+  // groups used
   HTP_OP_SELECT_EXPERTS = 24,
   HTP_OP_MUL_MAT_ID = 25,       // src: weights [n_in, n_out, n_experts], x [n_in, 1 or n_selected, n_tokens], ids
   HTP_OP_SUM_EXPERTS = 26,      // src: x [n, n_selected, n_tokens], weights [n_selected, n_tokens]
+  HTP_OP_SLICE_ROWS = 27,       // src: x; params[0]: the first value of each row that is copied
+  HTP_OP_JOIN_ROWS = 28,        // src: a, b
   HTP_OP_COUNT
 };
 

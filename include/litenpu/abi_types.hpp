@@ -450,6 +450,7 @@ struct FlashAttnExParams {
   // Scores become soft_cap * tanh(score / soft_cap); 0 = no cap. Only for graphs that have IDecoderGraphExt, since
   // others ignore this field.
   float soft_cap = 0.0f;
+  uint32_t reserved = 0;
   // One F32 score for each head, or null. It takes part in the softmax as if the token saw one more row, whose value is
   // zero. Only for graphs that have IExpertGraphExt, since others ignore this field.
   ITensor* sinks = nullptr;
@@ -640,10 +641,16 @@ struct SelectExpertsParams {
   ExpertGating gating = ExpertGating::Softmax;
   uint32_t normalize = 0;  // 1 = divide the weights of each token by their sum
   float scale = 1.0f;      // factor for the weights, after that
+  // The rest is only for graphs that have IRowGraphExt, since others ignore it.
+  // The experts are in n_groups groups of the same size, and only those in the n_groups_used best groups can be selected.
+  // The two best experts of a group count. 0 or 1 = no groups.
+  uint32_t n_groups = 0;
+  uint32_t n_groups_used = 0;
+  uint32_t reserved = 0;
+  ITensor* bias = nullptr;  // F32 [n_experts], or null; added for the selection, but not for the weights
 };
 
 // How the vectors of a text's tokens become one vector for the text.
-
 enum class PoolingType : uint32_t {
   Default = 0,  // what the model file says, or else Rank if it has a classification head, or else None
   None = 1,     // one vector for each token

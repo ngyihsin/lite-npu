@@ -60,6 +60,20 @@ struct SyntheticLlamaConfig {
   uint32_t n_experts = 0;                // 0 = one FFN in each layer
   uint32_t n_experts_used = 0;
   uint32_t n_ff_experts = 0;             // 0 = n_ff
+  uint32_t n_shared_experts = 1;         // for the DeepSeek models
+  uint32_t n_dense_layers = 0;           // the first ones, which have no experts; 0 = omit
+  float expert_scale = 0.0f;             // 0 = omit
+  int32_t expert_norm = -1;              // < 0 = omit metadata key
+  uint32_t expert_gating = 0;            // 1 = softmax, 2 = sigmoid, 0 = omit
+  float expert_bias_spread = 0.0f;       // of the bias for the selection of experts; 0 = none
+  // Latent attention, for deepseek2. rope_dims must also be set.
+  uint32_t latent_rank = 0;
+  uint32_t q_rank = 0;                   // 0 = one matrix for the queries
+  uint32_t latent_k_dim = 0;             // of each head
+  uint32_t latent_v_dim = 0;
+  bool joint_latent = false;             // one matrix for keys and values, as in older files
+  float yarn_log_multiplier = 0.0f;      // 0 = omit
+  uint32_t n_extra_layers = 0;           // of n_layers, only for predicting more tokens; 0 = omit
   bool random_norms = false;            // otherwise all norm weights are 1
   int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
   bool causal = true;

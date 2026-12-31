@@ -190,7 +190,7 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 
 class CpuComputeGraph final
     : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt,
-                               IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt> {
+                               IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt, IRowGraphExt> {
  public:
   CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
       : device_(std::move(device)), pool_(pool) {}
@@ -345,7 +345,17 @@ class CpuComputeGraph final
     if (p.gating > ExpertGating::SelectedSoftmax) return xpcom::Result::ErrNotImplemented;
     TensorDesc sd{};
     XPCOM_TRY(scores->GetDesc(&sd));
-    if (p.n_selected == 0u || p.n_selected > sd.ne[0]) return xpcom::Result::ErrInvalidArg;
+    const uint64_t n_experts = sd.ne[0];
+    if (p.n_selected == 0u || p.n_selected > n_experts) return xpcom::Result::ErrInvalidArg;
+    if (p.n_groups > 1u && (n_experts % p.n_groups != 0u || p.n_groups_used > p.n_groups ||
+                            p.n_selected > n_experts / p.n_groups * p.n_groups_used)) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    if (p.bias != nullptr) {
+      TensorDesc bd{};
+      XPCOM_TRY(p.bias->GetDesc(&bd));
+      if (bd.dtype != DataType::F32 || bd.ElementCount() != n_experts) return xpcom::Result::ErrInvalidArg;
+    }
     xpcom::ComPtr<ITensor> ids;
     xpcom::ComPtr<ITensor> weights;
     XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::I32, p.n_selected, sd.ne[1]), ids.Put()));
@@ -355,7 +365,13 @@ class CpuComputeGraph final
     desc.params[0] = static_cast<int32_t>(p.gating);
     desc.params[1] = p.normalize != 0u ? 1 : 0;
     desc.params[2] = PackFloatParam(p.scale);
-    RecordOpWithDesc(desc, {scores}, {ids.Get(), weights.Get()});
+    desc.params[3] = static_cast<int32_t>(p.n_groups);
+    desc.params[4] = static_cast<int32_t>(p.n_groups_used);
+    if (p.bias != nullptr) {
+      RecordOpWithDesc(desc, {scores, p.bias}, {ids.Get(), weights.Get()});
+    } else {
+      RecordOpWithDesc(desc, {scores}, {ids.Get(), weights.Get()});
+    }
     *out_ids = ids.Detach();
     *out_weights = weights.Detach();
     return xpcom::Result::Ok;
@@ -389,6 +405,39 @@ class CpuComputeGraph final
     if (wd.ne[0] != xd.ne[1] || wd.ne[1] != xd.ne[2]) return xpcom::Result::ErrInvalidArg;
     XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[2]), out_tensor));
     RecordOp(HTP_OP_SUM_EXPERTS, {x, weights}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SliceRows(ITensor* x,
+                                             uint32_t first,
+                                             uint32_t count,
+                                             ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    if (count == 0u || uint64_t{first} + count > xd.ne[0]) return xpcom::Result::ErrInvalidArg;
+    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, xd.rank, count, xd.ne[1], xd.ne[2], xd.ne[3]), out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_SLICE_ROWS;
+    desc.params[0] = static_cast<int32_t>(first);
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) JoinRows(ITensor* a, ITensor* b, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(a);
+    XPCOM_ENSURE_ARG_POINTER(b);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc ad{}, bd{};
+    XPCOM_TRY(a->GetDesc(&ad));
+    XPCOM_TRY(b->GetDesc(&bd));
+    for (int i = 1; i < 4; ++i) {
+      if (ad.ne[i] != bd.ne[i]) return xpcom::Result::ErrInvalidArg;
+    }
+    XPCOM_TRY(CreateNodeTensor(
+        TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0] + bd.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]), out_tensor));
+    RecordOp(HTP_OP_JOIN_ROWS, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
 
@@ -558,9 +607,10 @@ class CpuComputeGraph final
     if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
     FlashAttnExParams p{};
     std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
-    TensorDesc qd{};
+    TensorDesc qd{}, vd{};
     XPCOM_TRY(q->GetDesc(&qd));
-    TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, qd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
+    XPCOM_TRY(v_cache->GetDesc(&vd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, vd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
     XPCOM_TRY(CreateNodeTensor(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN;
@@ -603,9 +653,10 @@ class CpuComputeGraph final
     if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
     FlashAttnRunsParams p{};
     std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
-    TensorDesc qd{};
+    TensorDesc qd{}, vd{};
     XPCOM_TRY(q->GetDesc(&qd));
-    TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, qd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
+    XPCOM_TRY(v_cache->GetDesc(&vd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, vd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
     XPCOM_TRY(CreateNodeTensor(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN_RUNS;

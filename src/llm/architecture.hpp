@@ -29,8 +29,15 @@ struct Architecture {
   Experts experts = Experts::None;
   bool normalized_experts = false;       // their weights are divided by their sum
   bool softmax_after_selection = false;  // over the scores of the chosen experts, not of all
-  bool shared_expert = false;            // one more FFN that works on every token, with a gate of its own
+  // One more FFN that works on every token. It can have a gate of its own.
+  enum class SharedExpert : uint8_t { None, Gated, Plain };
+  SharedExpert shared_expert = SharedExpert::None;
+  bool scaled_experts = false;  // the file can have a factor for their weights, and the first layers can have none
   bool clamped_glu = false;              // quick_gelu(min(gate * x, 7)) * (clamp(up * x, -7, 7) + 1)
+
+  // Multi-head latent attention: keys and values are made from one short vector for each token. The file then also says
+  // how the weights of the experts are calculated.
+  bool latent_attention = false;
 
   bool whole_qk_norm = false;  // the norms of Q and K are over all heads together
   bool attention_sinks = false;

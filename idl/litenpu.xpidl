@@ -43,6 +43,7 @@ interface IRerankExt;
 interface IDecoderGraphExt;
 interface IUnaryGraphExt;
 interface IExpertGraphExt;
+interface IRowGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -545,4 +546,16 @@ interface IExpertGraphExt : ISupports {
 
   /// Limits each value of an F32 tensor to a range.
   Result Clamp(in ITensor* x, in float lowest, in float highest, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph. Copies parts of rows of F32 tensors. A row has the
+/// values along the first dimension. In graphs that have this interface, the rows of v_cache can also have another
+/// length than those of k_cache. The result of the attention then has the length of the values.
+[uuid("8f10a100-1111-4000-8000-000000000029")]
+interface IRowGraphExt : ISupports {
+  /// count values of each row, starting with the one at first.
+  Result SliceRows(in ITensor* x, in uint32 first, in uint32 count, out ITensor* out_tensor);
+
+  /// Each row of a, followed by the same row of b. All other dimensions of the two are the same.
+  Result JoinRows(in ITensor* a, in ITensor* b, out ITensor* out_tensor);
 };
