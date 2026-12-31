@@ -276,23 +276,51 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   const auto add_bias = [&](const std::string& name, uint32_t len) {
     if (all_biases) tensors.push_back(make_vec(name + ".bias", len, 0.0f, true, cfg.bias_spread));
   };
-  // One matrix for each expert, and their biases.
-  const auto add_experts = [&](const std::string& name, uint32_t cols, uint32_t rows) {
-    tensors.push_back(make_matrix(name + ".weight", cols, rows * cfg.n_experts, cfg.weight_type));
+  const auto add_matrices = [&](const std::string& name, uint32_t cols, uint32_t rows, uint32_t count) {
+    tensors.push_back(make_matrix(name + ".weight", cols, rows * count, cfg.weight_type));
     tensors.back().n_dims = 3;
     tensors.back().ne[1] = rows;
-    tensors.back().ne[2] = cfg.n_experts;
+    tensors.back().ne[2] = count;
+  };
+  // One matrix for each expert, and their biases.
+  const auto add_experts = [&](const std::string& name, uint32_t cols, uint32_t rows) {
+    add_matrices(name, cols, rows, cfg.n_experts);
     if (!all_biases) return;
     tensors.push_back(make_vec(name + ".bias", rows * cfg.n_experts, 0.0f, true, cfg.bias_spread));
     tensors.back().n_dims = 2;
     tensors.back().ne[0] = rows;
     tensors.back().ne[1] = cfg.n_experts;
   };
+  const auto add_latent_attention = [&](const std::string& p) {
+    const uint32_t heads = cfg.n_heads, plain = cfg.latent_k_dim - cfg.rope_dims;
+    const auto add = [&](const char* name, uint32_t cols, uint32_t rows) {
+      tensors.push_back(make_matrix(p + name + ".weight", cols, rows, cfg.weight_type));
+    };
+    if (cfg.q_rank != 0u) {
+      add("attn_q_a", cfg.n_embd, cfg.q_rank);
+      add_rms_norm(p + "attn_q_a_norm.weight", cfg.q_rank);
+      add("attn_q_b", cfg.q_rank, cfg.latent_k_dim * heads);
+    } else {
+      add("attn_q", cfg.n_embd, cfg.latent_k_dim * heads);
+    }
+    add("attn_kv_a_mqa", cfg.n_embd, cfg.latent_rank + cfg.rope_dims);
+    add_rms_norm(p + "attn_kv_a_norm.weight", cfg.latent_rank);
+    if (cfg.joint_latent) {
+      add("attn_kv_b", cfg.latent_rank, (plain + cfg.latent_v_dim) * heads);
+    } else {
+      add_matrices(p + "attn_k_b", plain, cfg.latent_rank, heads);
+      add_matrices(p + "attn_v_b", cfg.latent_rank, cfg.latent_v_dim, heads);
+    }
+    add("attn_output", cfg.latent_v_dim * heads, cfg.n_embd);
+  };
+  const bool deepseek = arch == "deepseek" || arch == "deepseek2";
   for (uint32_t l = 0; l < cfg.n_layers && !encoder; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     add_norm(p + "attn_norm");
     if (cfg.second_attention_norm) add_norm(p + "attn_norm_2");
-    if (cfg.joint_qkv) {
+    if (cfg.latent_rank != 0u) {
+      add_latent_attention(p);
+    } else if (cfg.joint_qkv) {
       add_joint_qkv(p, q_dim);
       add_bias(p + "attn_qkv", q_dim + 2u * kv_dim);
     } else {
@@ -314,25 +342,29 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
       add_rms_norm(p + "attn_q_norm.weight", head_dim, cohere ? cfg.n_heads : 1u);
       add_rms_norm(p + "attn_k_norm.weight", head_dim, cohere ? cfg.n_kv_heads : 1u);
     }
-    tensors.push_back(make_matrix(p + "attn_output.weight", q_dim, cfg.n_embd, cfg.weight_type));
+    if (cfg.latent_rank == 0u) tensors.push_back(make_matrix(p + "attn_output.weight", q_dim, cfg.n_embd, cfg.weight_type));
     add_bias(p + "attn_output", cfg.n_embd);
     if (arch == "gemma2" || arch == "gemma3") {
       add_rms_norm(p + "post_attention_norm.weight", cfg.n_embd);
       add_rms_norm(p + "post_ffw_norm.weight", cfg.n_embd);
     }
     if (!cohere && arch != "falcon") add_norm(p + (gpt_oss ? "post_attention_norm" : "ffn_norm"));
-    if (cfg.n_experts != 0u) {
+    if (cfg.n_experts != 0u && l >= cfg.n_dense_layers) {
       const uint32_t n_ff = cfg.n_ff_experts != 0u ? cfg.n_ff_experts : cfg.n_ff;
       tensors.push_back(make_matrix(p + "ffn_gate_inp.weight", cfg.n_embd, cfg.n_experts, DataType::F32));
       add_bias(p + "ffn_gate_inp", cfg.n_experts);
       add_experts(p + "ffn_gate_exps", cfg.n_embd, n_ff);
       add_experts(p + "ffn_up_exps", cfg.n_embd, n_ff);
       add_experts(p + "ffn_down_exps", n_ff, cfg.n_embd);
-      if (arch != "qwen2moe") continue;
-      tensors.push_back(make_matrix(p + "ffn_gate_inp_shexp.weight", cfg.n_embd, 1, DataType::F32));
-      tensors.push_back(make_matrix(p + "ffn_gate_shexp.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
-      tensors.push_back(make_matrix(p + "ffn_up_shexp.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
-      tensors.push_back(make_matrix(p + "ffn_down_shexp.weight", cfg.n_ff, cfg.n_embd, cfg.weight_type));
+      if (cfg.expert_bias_spread > 0.0f) {
+        tensors.push_back(make_vec(p + "exp_probs_b.bias", cfg.n_experts, 0.0f, true, cfg.expert_bias_spread));
+      }
+      if (arch != "qwen2moe" && !deepseek) continue;
+      const uint32_t shared = deepseek ? n_ff * cfg.n_shared_experts : cfg.n_ff;
+      if (!deepseek) tensors.push_back(make_matrix(p + "ffn_gate_inp_shexp.weight", cfg.n_embd, 1, DataType::F32));
+      tensors.push_back(make_matrix(p + "ffn_gate_shexp.weight", cfg.n_embd, shared, cfg.weight_type));
+      tensors.push_back(make_matrix(p + "ffn_up_shexp.weight", cfg.n_embd, shared, cfg.weight_type));
+      tensors.push_back(make_matrix(p + "ffn_down_shexp.weight", shared, cfg.n_embd, cfg.weight_type));
       continue;
     }
     const bool joint_gate = arch == "phi3";
@@ -415,12 +447,32 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   if (cfg.logit_scale > 0.0f) write_f32(".logit_scale", cfg.logit_scale);
   if (cfg.yarn_beta_fast > 0.0f) write_f32(".rope.scaling.yarn_beta_fast", cfg.yarn_beta_fast);
   if (cfg.yarn_beta_slow > 0.0f) write_f32(".rope.scaling.yarn_beta_slow", cfg.yarn_beta_slow);
+  if (cfg.expert_scale > 0.0f) write_f32(".expert_weights_scale", cfg.expert_scale);
+  if (cfg.yarn_log_multiplier > 0.0f) write_f32(".rope.scaling.yarn_log_multiplier", cfg.yarn_log_multiplier);
+  if (cfg.expert_norm >= 0) {
+    w.WriteKvBool(arch + ".expert_weights_norm", cfg.expert_norm != 0);
+    ++n_kv;
+  }
+  const bool split_latent = !cfg.joint_latent;
+  // Newer files give the sizes of what is cached in the usual keys.
+  const uint32_t cached_k = split_latent && cfg.latent_rank != 0u ? cfg.latent_rank + cfg.rope_dims : cfg.latent_k_dim;
+  const uint32_t cached_v = split_latent ? cfg.latent_rank : cfg.latent_v_dim;
   if (cfg.rope_attention_factor > 0.0f) write_f32(".rope.scaling.attn_factor", cfg.rope_attention_factor);
   for (const auto& [key, value] : {std::pair{".rope.dimension_count", cfg.rope_dims},
                                    std::pair{".rope.scaling.original_context_length", cfg.original_context_length},
                                    std::pair{".expert_count", cfg.n_experts},
                                    std::pair{".expert_used_count", cfg.n_experts_used},
-                                   std::pair{".expert_feed_forward_length", cfg.n_ff_experts}}) {
+                                   std::pair{".expert_feed_forward_length", cfg.n_ff_experts},
+                                   std::pair{".expert_shared_count", deepseek ? cfg.n_shared_experts : 0u},
+                                   std::pair{".leading_dense_block_count", cfg.n_dense_layers},
+                                   std::pair{".expert_gating_func", cfg.expert_gating},
+                                   std::pair{".nextn_predict_layers", cfg.n_extra_layers},
+                                   std::pair{".attention.kv_lora_rank", cfg.latent_rank},
+                                   std::pair{".attention.q_lora_rank", cfg.q_rank},
+                                   std::pair{".attention.key_length", cached_k},
+                                   std::pair{".attention.value_length", cached_v},
+                                   std::pair{".attention.key_length_mla", split_latent ? cfg.latent_k_dim : 0u},
+                                   std::pair{".attention.value_length_mla", split_latent ? cfg.latent_v_dim : 0u}}) {
     if (value == 0u) continue;
     w.WriteKvU32(arch + key, value);
     ++n_kv;

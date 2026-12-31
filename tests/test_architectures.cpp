@@ -48,6 +48,8 @@ struct Expected {
   bool clamped_glu = false;
   std::vector<double> yarn;  // what the RoPE frequencies are multiplied by
   double rope_magnitude = 1.0;
+  bool sigmoid_experts = false;
+  double expert_scale = 1.0;
 };
 
 // Evaluates a decoder with F32 weights, with nothing cached and nothing fast.
@@ -66,7 +68,7 @@ class Reference {
       h.push_back(Row("token_embd.weight", static_cast<size_t>(id)));
       for (double& v : h.back()) v *= e_.embedding_scale;
     }
-    for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
+    for (uint32_t l = 0; l + cfg_.n_extra_layers < cfg_.n_layers; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
       const Rows attention = Attention(p, l, h);
       const Rows before = h;
@@ -118,15 +120,20 @@ class Reference {
 
   // The selected experts, one after another, and the shared one.
   Vector Experts(const std::string& p, const Vector& x) const {
-    const Vector scores = Multiply(p + "ffn_gate_inp.weight", x);
+    Vector scores = Multiply(p + "ffn_gate_inp.weight", x);
+    double total = 0.0, selected = 0.0;
+    for (double& s : scores) {
+      s = e_.sigmoid_experts ? 1.0 / (1.0 + std::exp(-s)) : std::exp(s);
+      total += s;
+    }
+    if (e_.sigmoid_experts) total = 1.0;
+    Vector rank = scores;
+    for (double& r : rank) r /= total;
+    if (Has(p + "exp_probs_b.bias")) Add(rank, Row(p + "exp_probs_b.bias", 0));
     std::vector<size_t> order(scores.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
-    double total = 0.0, selected = 0.0;
-    for (size_t i = 0; i < order.size(); ++i) {
-      total += std::exp(scores[order[i]]);
-      if (i < cfg_.n_experts_used) selected += std::exp(scores[order[i]]);
-    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rank[a] > rank[b]; });
+    for (size_t i = 0; i < cfg_.n_experts_used; ++i) selected += scores[order[i]];
     if (e_.normalized_experts || e_.softmax_after_selection) total = selected;
     Vector sum(x.size());
     for (size_t i = 0; i < cfg_.n_experts_used; ++i) {
@@ -142,14 +149,15 @@ class Reference {
         }
       }
       const Vector out = Multiply(p + "ffn_down_exps.weight", up, e);
-      for (size_t c = 0; c < sum.size(); ++c) sum[c] += std::exp(scores[e]) / total * out[c];
+      for (size_t c = 0; c < sum.size(); ++c) sum[c] += e_.expert_scale * scores[e] / total * out[c];
     }
-    if (Has(p + "ffn_gate_inp_shexp.weight")) {
+    if (Has(p + "ffn_up_shexp.weight")) {
       Vector up = Multiply(p + "ffn_up_shexp.weight", x);
       const Vector gate = Multiply(p + "ffn_gate_shexp.weight", x);
       for (size_t c = 0; c < up.size(); ++c) up[c] *= Activation(gate[c]);
       const Vector out = Multiply(p + "ffn_down_shexp.weight", up);
-      const double weight = 1.0 / (1.0 + std::exp(-Multiply(p + "ffn_gate_inp_shexp.weight", x)[0]));
+      const std::string gate_name = p + "ffn_gate_inp_shexp.weight";
+      const double weight = Has(gate_name) ? 1.0 / (1.0 + std::exp(-Multiply(gate_name, x)[0])) : 1.0;
       for (size_t c = 0; c < sum.size(); ++c) sum[c] += weight * out[c];
     }
     return sum;
@@ -220,7 +228,63 @@ class Reference {
     }
   }
 
+  // As in the paper on DeepSeek-V2: with keys and values for each head.
+  Rows LatentAttention(const std::string& p, const Rows& h) const {
+    const size_t rot = cfg_.rope_dims, k_dim = cfg_.latent_k_dim, plain = k_dim - rot, v_dim = cfg_.latent_v_dim;
+    struct Head {
+      Vector q, k, v;
+    };
+    std::vector<std::vector<Head>> tokens;
+    Rows out;
+    for (size_t i = 0; i < h.size(); ++i) {
+      const Vector x = Norm(h[i], p + "attn_norm.weight");
+      const Vector q = Has(p + "attn_q_a.weight")
+                           ? Multiply(p + "attn_q_b.weight", Norm(Multiply(p + "attn_q_a.weight", x), p + "attn_q_a_norm.weight"))
+                           : Multiply(p + "attn_q.weight", x);
+      const Vector both = Multiply(p + "attn_kv_a_mqa.weight", x);
+      const auto middle = both.begin() + static_cast<std::ptrdiff_t>(cfg_.latent_rank);
+      const Vector latent = Norm(Vector(both.begin(), middle), p + "attn_kv_a_norm.weight");
+      const Vector joint = Has(p + "attn_kv_b.weight") ? Multiply(p + "attn_kv_b.weight", latent) : Vector();
+      tokens.emplace_back(cfg_.n_heads);
+      for (size_t n = 0; n < cfg_.n_heads; ++n) {
+        Head& head = tokens.back()[n];
+        head.q.assign(q.begin() + static_cast<std::ptrdiff_t>(n * k_dim), q.begin() + static_cast<std::ptrdiff_t>((n + 1u) * k_dim));
+        if (joint.empty()) {
+          head.k.resize(plain);
+          for (size_t r = 0; r < cfg_.latent_rank; ++r) {
+            const Vector row = Row(p + "attn_k_b.weight", n * cfg_.latent_rank + r);
+            for (size_t c = 0; c < plain; ++c) head.k[c] += row[c] * latent[r];
+          }
+          head.v = Multiply(p + "attn_v_b.weight", latent, n);
+        } else {
+          const auto at = joint.begin() + static_cast<std::ptrdiff_t>(n * (plain + v_dim));
+          head.k.assign(at, at + static_cast<std::ptrdiff_t>(plain));
+          head.v.assign(at + static_cast<std::ptrdiff_t>(plain), at + static_cast<std::ptrdiff_t>(plain + v_dim));
+        }
+        head.k.insert(head.k.end(), middle, both.end());
+        Rotate(head.q.data() + plain, i, false);
+        Rotate(head.k.data() + plain, i, false);
+      }
+      Vector joined;
+      for (size_t n = 0; n < cfg_.n_heads; ++n) {
+        double total = 0.0;
+        Vector sum(v_dim);
+        for (size_t t = 0; t <= i; ++t) {
+          double score = 0.0;
+          for (size_t d = 0; d < k_dim; ++d) score += tokens[i][n].q[d] * tokens[t][n].k[d];
+          const double weight = std::exp(score * (e_.attention_scale > 0.0 ? e_.attention_scale : 1.0 / std::sqrt(static_cast<double>(k_dim))));
+          total += weight;
+          for (size_t d = 0; d < v_dim; ++d) sum[d] += weight * tokens[t][n].v[d];
+        }
+        for (double s : sum) joined.push_back(s / total);
+      }
+      out.push_back(Multiply(p + "attn_output.weight", joined));
+    }
+    return out;
+  }
+
   Rows Attention(const std::string& p, uint32_t layer, const Rows& h) const {
+    if (cfg_.latent_rank != 0u) return LatentAttention(p, h);
     const bool windowed = e_.windowed(layer);
     Rows q, k, v, out;
     for (size_t i = 0; i < h.size(); ++i) {
@@ -544,6 +608,79 @@ std::vector<Case> ExpertCases() {
   return cases;
 }
 
+llm::SyntheticLlamaConfig LatentModel() {
+  llm::SyntheticLlamaConfig cfg = SmallModel("deepseek2", 3);
+  cfg.head_dim = 0;
+  cfg.n_kv_heads = 1;  // the number that is cached
+  cfg.n_experts = 6;
+  cfg.n_experts_used = 3;
+  cfg.n_ff_experts = 24;
+  cfg.n_shared_experts = 2;
+  cfg.n_dense_layers = 1;
+  cfg.rope_dims = 4;
+  cfg.latent_rank = 12;
+  cfg.latent_k_dim = 14;
+  cfg.latent_v_dim = 6;
+  return cfg;
+}
+
+std::vector<Case> DeepSeekCases() {
+  std::vector<Case> cases;
+  Expected e;
+  e.neox_rope = false;
+  llm::SyntheticLlamaConfig cfg = SmallModel("deepseek", 3);
+  cfg.n_experts = 6;
+  cfg.n_experts_used = 3;
+  cfg.n_ff_experts = 24;
+  cfg.n_shared_experts = 2;
+  cfg.n_dense_layers = 1;
+  cases.push_back({"deepseek", cfg, e});
+  cfg.expert_scale = 0.5f;
+  e.expert_scale = 0.5;
+  cases.push_back({"deepseek with a scale", cfg, e});
+
+  e.expert_scale = 1.0;
+  cfg = LatentModel();
+  cases.push_back({"deepseek2 without a matrix for smaller queries", cfg, e});
+  cfg.joint_latent = true;
+  cfg.n_kv_heads = cfg.n_heads;
+  cfg.q_rank = 10;
+  cases.push_back({"deepseek2 from an older file", cfg, e});
+  cfg.latent_v_dim = 20;  // more than the keys have
+  cases.push_back({"deepseek2 with long values", cfg, e});
+  // V3
+  cfg = LatentModel();
+  cfg.q_rank = 10;
+  cfg.expert_gating = 2;
+  cfg.expert_norm = 1;
+  cfg.expert_scale = 2.5f;
+  cfg.expert_bias_spread = 0.5f;
+  cfg.n_extra_layers = 1;
+  e.sigmoid_experts = e.normalized_experts = true;
+  e.expert_scale = 2.5;
+  cases.push_back({"deepseek2 as V3", cfg, e});
+  cfg.expert_gating = 1;
+  cfg.expert_norm = 0;
+  e.sigmoid_experts = e.normalized_experts = false;
+  cases.push_back({"deepseek2 with a bias and softmax", cfg, e});
+
+  // YaRN, with 4 dimensions, 64 tokens and a factor of 8. With 32 turns, 4 * log(64 / (32 * 2 pi)) / (2 * log(10000)) is
+  // negative, so the ramp starts at 0. With 1 turn it is 0.50, which is rounded up to 1.
+  cfg.rope_scaling_type = "yarn";
+  cfg.rope_scaling_factor = 8.0f;
+  cfg.original_context_length = 64;
+  e.yarn = {1.0, 0.125};
+  e.rope_magnitude = 1.0 + 0.1 * std::log(8.0);
+  e.attention_scale = e.rope_magnitude * e.rope_magnitude / std::sqrt(14.0);
+  cases.push_back({"deepseek2 with YaRN", cfg, e});
+  cfg.yarn_log_multiplier = 0.0707f;  // V2-Lite
+  e.rope_magnitude = 1.0;
+  const double size = 1.0 + double{0.0707f} * std::log(8.0);
+  e.attention_scale = size * size / std::sqrt(14.0);
+  cases.push_back({"deepseek2 with YaRN for the scores", cfg, e});
+  return cases;
+}
+
 }  // namespace
 
 TEST_CASE(ArchitecturesMatchThePlainImplementation) {
@@ -551,6 +688,7 @@ TEST_CASE(ArchitecturesMatchThePlainImplementation) {
     std::vector<Case> cases = GemmaCases();
     for (Case& c : OtherCases()) cases.push_back(std::move(c));
     for (Case& c : ExpertCases()) cases.push_back(std::move(c));
+    for (Case& c : DeepSeekCases()) cases.push_back(std::move(c));
     for (const Case& c : cases) {
       Rows expected;
       for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
@@ -593,6 +731,11 @@ TEST_CASE(ShiftUsesTheRopeOfEachLayer) {
       cfg.long_rope_factors = {1.0f, 2.0f, 5.0f, 9.0f};
       cfg.rope_attention_factor = 1.19f;
       cfg.original_context_length = windowed ? 16 : 32;  // the context has 32
+      configs.push_back(cfg);
+      cfg = LatentModel();  // where only a part of each key has the position
+      cfg.n_layers = 1;
+      cfg.joint_latent = windowed;
+      cfg.n_kv_heads = windowed ? cfg.n_heads : 1u;
       configs.push_back(cfg);
     }
     for (const llm::SyntheticLlamaConfig& cfg : configs) {
@@ -641,6 +784,85 @@ TEST_CASE(FilesWithMissingPartsAreRefused) {
       EXPECT_TRUE(model == nullptr);
       EXPECT_EQ(hr, Result::ErrNotFound);
     }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(LatentVectorsAreCachedInsteadOfKeysAndValues) {
+  {
+    llm::SyntheticLlamaConfig cfg = LatentModel();
+    cfg.latent_rank = 28;  // with the 4 values for the position, the rows can be quantized
+    cfg.latent_k_dim = 40;
+    cfg.latent_v_dim = 32;
+    for (bool joint : {false, true}) {
+      cfg.joint_latent = joint;
+      cfg.n_kv_heads = joint ? cfg.n_heads : 1u;
+      if (joint) cfg.latent_k_dim = 64;
+      Model m(BackendKind::Cpu, cfg);
+      ASSERT_TRUE(m.model != nullptr);
+      std::vector<float> exact(cfg.vocab_size), logits(cfg.vocab_size);
+      for (DataType type : {DataType::F32, DataType::F16, DataType::Q8_0}) {
+        ContextExParams p{};
+        p.max_seq_len = 32;
+        p.k_cache_type = p.v_cache_type = type;
+        auto ctx = sdk::CreateContextEx(m.model.Get(), p);
+        auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx.Get());
+        KvCacheStats stats{};
+        EXPECT_EQ(cache->GetKvCacheStats(&stats), Result::Ok);
+        const uint64_t per_token = joint ? 4u * (ComputeRowBytes(type, 64) + ComputeRowBytes(type, 32)) : ComputeRowBytes(type, 32);
+        EXPECT_EQ(stats.allocated_bytes, 3u * 32u * per_token);
+        EXPECT_EQ(ctx->EvalTokens(Int32Slice(kText.data(), 10)), Result::Ok);
+        // A copy of the state must go on in the same way.
+        xpcom::ComPtr<xpcom::IBuffer> state;
+        EXPECT_EQ(cache->SaveState(state.Put()), Result::Ok);
+        EXPECT_EQ(uint64_t{state->Size()}, 48u + 10u * 4u + 4u * cfg.vocab_size + 3u * 10u * per_token);
+        auto copy = sdk::CreateContextEx(m.model.Get(), p);
+        EXPECT_EQ(xpcom::QueryInterface<IKvCacheExt>(copy.Get())->LoadState(xpcom::ByteSlice(state->Data(), state->Size())),
+                  Result::Ok);
+        std::vector<float> other(cfg.vocab_size);
+        for (auto [c, to] : {std::pair{ctx.Get(), &logits}, std::pair{copy.Get(), &other}}) {
+          EXPECT_EQ(c->EvalTokens(Int32Slice(kText.data() + 10, 6)), Result::Ok);
+          EXPECT_EQ(c->GetLogits(MutableFloatSlice(to->data(), to->size())), Result::Ok);
+        }
+        EXPECT_TRUE(logits == other);
+        if (type == DataType::F32) exact = logits;
+        double worst = 0.0;
+        for (size_t i = 0; i < logits.size(); ++i) worst = std::max(worst, std::fabs(double{logits[i]} - exact[i]));
+        EXPECT_TRUE(worst < (type == DataType::F16 ? 1e-3 : 2e-2));
+        // The type of the values is not used if there are none.
+        p.v_cache_type = DataType::F32;
+        auto mixed = sdk::CreateContextEx(m.model.Get(), p);
+        EXPECT_EQ(xpcom::QueryInterface<IKvCacheExt>(mixed.Get())->GetKvCacheStats(&stats), Result::Ok);
+        EXPECT_EQ(stats.v_cache_type, joint ? DataType::F32 : type);
+      }
+    }
+    // Values that are much longer than the keys, with a result that is known from the F32 cache.
+    cfg.latent_k_dim = 32;
+    cfg.latent_v_dim = 320;
+    Model long_values(BackendKind::Cpu, cfg);
+    std::vector<float> exact(cfg.vocab_size), logits(cfg.vocab_size);
+    for (DataType type : {DataType::F32, DataType::F16, DataType::Q8_0}) {
+      ContextExParams p{};
+      p.max_seq_len = 32;
+      p.v_cache_type = type;
+      auto ctx = sdk::CreateContextEx(long_values.model.Get(), p);
+      EXPECT_EQ(ctx->EvalTokens(Int32Slice(kText.data(), kText.size())), Result::Ok);
+      EXPECT_EQ(ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())), Result::Ok);
+      if (type == DataType::F32) exact = logits;
+      double worst = 0.0;
+      for (size_t i = 0; i < logits.size(); ++i) worst = std::max(worst, std::fabs(double{logits[i]} - exact[i]));
+      EXPECT_TRUE(worst < (type == DataType::F16 ? 1e-3 : 2e-2));
+    }
+    // Keys of 32 values, but values of 20.
+    cfg.latent_k_dim = 32;
+    cfg.latent_v_dim = 20;
+    Model m(BackendKind::Cpu, cfg);
+    ContextExParams p{};
+    p.max_seq_len = 32;
+    p.k_cache_type = DataType::Q8_0;
+    EXPECT_TRUE(sdk::CreateContextEx(m.model.Get(), p) != nullptr);
+    p.v_cache_type = DataType::Q8_0;
+    EXPECT_TRUE(sdk::CreateContextEx(m.model.Get(), p) == nullptr);
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
@@ -715,6 +937,42 @@ TEST_CASE(BadFilesOfOtherArchitecturesAreRefused) {
     EXPECT_EQ(load_without(cfg, "blk.0.attn_k_norm.weight"), Result::ErrNotFound);
     cfg.architecture = "phi3";  // the library knows no such model
     EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
+
+    cfg = LatentModel();
+    cfg.q_rank = 10;
+    for (const char* name : {"blk.0.attn_q_a_norm.weight", "blk.1.attn_q_b.weight", "blk.0.attn_kv_a_mqa.weight",
+                             "blk.2.attn_kv_a_norm.weight", "blk.0.attn_k_b.weight", "blk.1.attn_v_b.weight",
+                             "blk.2.attn_output.weight", "blk.0.ffn_gate.weight", "blk.1.ffn_up_shexp.weight",
+                             "blk.2.ffn_gate_shexp.weight", "blk.1.ffn_down_shexp.weight"}) {
+      EXPECT_EQ(load_without(cfg, name), Result::ErrNotFound);
+    }
+    const auto load_changed = [&](auto&& change) {
+      llm::SyntheticLlamaConfig changed = LatentModel();
+      change(changed);
+      return load(changed);
+    };
+    using Config = llm::SyntheticLlamaConfig;
+    EXPECT_EQ(load_changed([](Config& c) { c.rope_dims = 0; }), Result::ErrInvalidArg);
+    EXPECT_EQ(load_changed([](Config& c) { c.n_extra_layers = 3; }), Result::ErrInvalidArg);
+    EXPECT_EQ(load_changed([](Config& c) { c.n_extra_layers = 2; }), Result::Ok);
+    EXPECT_EQ(load_changed([](Config& c) { c.expert_gating = 3; }), Result::ErrNotImplemented);
+    EXPECT_EQ(load_changed([](Config& c) { c.rope_scaling_type = "linear", c.rope_scaling_factor = 2.0f; }),
+              Result::ErrNotImplemented);
+    // Files whose metadata does not fit to the matrices.
+    Model latent(BackendKind::Cpu, LatentModel());
+    for (const std::string key : {"attention.kv_lora_rank", "attention.key_length_mla", "attention.value_length_mla",
+                                  "rope.dimension_count", "attention.head_count"}) {
+      for (const uint8_t value : {uint8_t{0}, uint8_t{2}, uint8_t{60}}) {
+        std::vector<uint8_t> gguf = latent.gguf;
+        const auto place = std::search(gguf.begin(), gguf.end(), key.begin(), key.end());
+        ASSERT_TRUE(place != gguf.end());
+        *(place + static_cast<std::ptrdiff_t>(key.size() + 4u)) = value;
+        Result hr = Result::Ok;
+        auto model = sdk::LoadModelFromMemory(latent.rt.Get(), latent.dev.Get(),
+                                              xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr);
+        EXPECT_TRUE(model == nullptr && (hr == Result::ErrInvalidArg || hr == Result::ErrNotFound));
+      }
+    }
 
     // Another number of experts than the matrices have.
     cfg = SmallModel("llama", 1);
@@ -1018,6 +1276,141 @@ TEST_CASE(ExpertGraphOperationsFollowTheirFormulas) {
       EXPECT_EQ(ext->MulMatId(tm.Get(), tx.Get(), tb.Get(), a.Put()), Result::Ok);
       EXPECT_EQ(graph->Compile(), Result::Ok);
       EXPECT_TRUE(xpcom::Failed(graph->Compute()));
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(RowGraphOperationsFollowTheirFormulas) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      Model m(backend, SmallModel("llama", 1));
+      const auto make = [&](TensorDesc desc, const std::vector<float>& data) {
+        xpcom::ComPtr<IDeviceBuffer> buffer;
+        xpcom::ComPtr<ITensor> tensor;
+        const auto size = static_cast<size_t>(desc.ByteSize());
+        EXPECT_EQ(m.dev->AllocateBuffer(size, 0u, buffer.Put()), Result::Ok);
+        EXPECT_EQ(m.dev->CreateTensor(desc, buffer.Get(), tensor.Put()), Result::Ok);
+        EXPECT_EQ(tensor->WriteData(xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(data.data()), size)), Result::Ok);
+        return tensor;
+      };
+      const auto numbers = [](size_t n, float first) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = first + static_cast<float>(i);
+        return v;
+      };
+      const auto run = [&](size_t n, auto&& build) {
+        xpcom::ComPtr<IComputeGraph> graph;
+        xpcom::ComPtr<ITensor> out;
+        std::vector<float> values(n);
+        EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+        EXPECT_EQ(build(graph.Get(), out.Put()), Result::Ok);
+        EXPECT_EQ(graph->Compile(), Result::Ok);
+        EXPECT_EQ(graph->Compute(), Result::Ok);
+        EXPECT_EQ(out->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(values.data()), n * sizeof(float))), Result::Ok);
+        return values;
+      };
+      auto a = make(TensorDesc::Make3D(DataType::F32, 5, 2, 3), numbers(30, 0.0f));
+      auto b = make(TensorDesc::Make3D(DataType::F32, 2, 2, 3), numbers(12, 100.0f));
+      const auto part = run(12, [&](IComputeGraph* g, ITensor** out) {
+        return xpcom::QueryInterface<IRowGraphExt>(g)->SliceRows(a.Get(), 3, 2, out);
+      });
+      const auto joined = run(42, [&](IComputeGraph* g, ITensor** out) {
+        return xpcom::QueryInterface<IRowGraphExt>(g)->JoinRows(a.Get(), b.Get(), out);
+      });
+      for (size_t r = 0; r < 6u; ++r) {
+        for (size_t i = 0; i < 2u; ++i) EXPECT_EQ(part[r * 2u + i], static_cast<float>(r * 5u + 3u + i));
+        for (size_t i = 0; i < 7u; ++i) {
+          EXPECT_EQ(joined[r * 7u + i], i < 5u ? static_cast<float>(r * 5u + i) : static_cast<float>(100u + r * 2u + i - 5u));
+        }
+      }
+      xpcom::ComPtr<IComputeGraph> graph;
+      xpcom::ComPtr<ITensor> out;
+      EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+      auto ext = xpcom::QueryInterface<IRowGraphExt>(graph.Get());
+      auto other = make(TensorDesc::Make3D(DataType::F32, 2, 3, 2), numbers(12, 0.0f));
+      EXPECT_EQ(ext->SliceRows(a.Get(), 4, 2, out.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->SliceRows(a.Get(), 0xFFFFFFFFu, 2, out.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->SliceRows(a.Get(), 0, 0, out.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->SliceRows(nullptr, 0, 1, out.Put()), Result::ErrInvalidPointer);
+      EXPECT_EQ(ext->JoinRows(a.Get(), other.Get(), out.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->JoinRows(a.Get(), nullptr, out.Put()), Result::ErrInvalidPointer);
+
+      // Attention with values of three numbers for keys of two. Equal scores, so the result is the mean of the values.
+      auto q = make(TensorDesc::Make3D(DataType::F32, 2, 1, 1), {0.0f, 0.0f});
+      auto k = make(TensorDesc::Make3D(DataType::F32, 2, 1, 2), {1.0f, 2.0f, 3.0f, 4.0f});
+      auto v = make(TensorDesc::Make3D(DataType::F32, 3, 1, 2), {1.0f, 2.0f, 3.0f, 5.0f, 8.0f, 13.0f});
+      const auto mean = run(3, [&](IComputeGraph* g, ITensor** result) {
+        FlashAttnParams p{};
+        p.start_pos = 1;
+        p.kv_len = 2;
+        p.causal = 1;
+        return g->FlashAttention(q.Get(), k.Get(), v.Get(), p, result);
+      });
+      EXPECT_TRUE(mean == (std::vector<float>{3.0f, 5.0f, 8.0f}));
+
+      // Six experts in three groups. The logistic function of the scores is 0.9, 0.1, 0.6, 0.6, 0.7 and 0.4.
+      const auto logit = [](double p) { return static_cast<float>(std::log(p / (1.0 - p))); };
+      auto scores = make(TensorDesc::Make2D(DataType::F32, 6, 1), {logit(0.9), logit(0.1), logit(0.6), logit(0.6), logit(0.7), logit(0.4)});
+      auto bias = make(TensorDesc::Make1D(DataType::F32, 6), {0.0f, 0.0f, 0.0f, 0.0f, -0.25f, 0.4f});
+      SelectExpertsParams p{};
+      p.n_selected = 2;
+      p.gating = ExpertGating::Sigmoid;
+      const auto select = [&](std::vector<int32_t> expected_ids, const Vector& expected) {
+        xpcom::ComPtr<IComputeGraph> g;
+        xpcom::ComPtr<ITensor> ids, weights;
+        EXPECT_EQ(m.dev->CreateGraph(g.Put()), Result::Ok);
+        EXPECT_EQ(xpcom::QueryInterface<IExpertGraphExt>(g.Get())->SelectExperts(scores.Get(), &p, ids.Put(), weights.Put()), Result::Ok);
+        EXPECT_EQ(g->Compile(), Result::Ok);
+        EXPECT_EQ(g->Compute(), Result::Ok);
+        std::vector<int32_t> got(2);
+        std::vector<float> w(2);
+        EXPECT_EQ(ids->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(got.data()), 8)), Result::Ok);
+        EXPECT_EQ(weights->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(w.data()), 8)), Result::Ok);
+        EXPECT_TRUE(got == expected_ids);
+        for (size_t i = 0; i < 2u; ++i) EXPECT_TRUE(std::fabs(w[i] - expected[i]) < 1e-6);
+      };
+      select({0, 4}, {0.9, 0.7});
+      p.bias = bias.Get();  // which makes them 0.9, 0.1, 0.6, 0.6, 0.45 and 0.8, but the weights stay
+      select({0, 5}, {0.9, 0.4});
+      p.n_groups = 3;  // their two best experts have 1.0, 1.2 and 1.25 together
+      p.n_groups_used = 1;
+      select({5, 4}, {0.4, 0.7});
+      p.n_groups_used = 2;
+      select({5, 2}, {0.4, 0.6});
+      p.gating = ExpertGating::Softmax;  // of 9, 1/9, 1.5, 1.5, 7/3 and 2/3, so 15.111 in total
+      p.bias = nullptr;
+      p.n_groups_used = 1;
+      select({0, 1}, {9.0 / (136.0 / 9.0), 1.0 / 136.0});
+      p.gating = ExpertGating::Sigmoid;
+      p.bias = bias.Get();
+      p.struct_size = offsetof(SelectExpertsParams, n_groups);  // as an older application
+      select({0, 4}, {0.9, 0.7});
+      p.struct_size = sizeof(p);
+
+      // The best expert after the bias has a much lower score than the other one.
+      scores = make(TensorDesc::Make2D(DataType::F32, 2, 1), {0.0f, 200.0f});
+      bias = make(TensorDesc::Make1D(DataType::F32, 2), {2.0f, 0.0f});
+      p = {};
+      p.n_selected = 2;
+      p.bias = bias.Get();
+      select({0, 1}, {0.0, 1.0});
+      scores = make(TensorDesc::Make2D(DataType::F32, 6, 1), std::vector<float>(6, 0.0f));
+
+      auto experts = xpcom::QueryInterface<IExpertGraphExt>(graph.Get());
+      xpcom::ComPtr<ITensor> ids, weights;
+      const auto refused = [&](uint32_t groups, uint32_t used, uint32_t selected, ITensor* added) {
+        p.n_groups = groups;
+        p.n_groups_used = used;
+        p.n_selected = selected;
+        p.bias = added;
+        return experts->SelectExperts(scores.Get(), &p, ids.Put(), weights.Put()) == Result::ErrInvalidArg;
+      };
+      EXPECT_TRUE(refused(4, 1, 1, nullptr));  // 6 experts are not 4 groups
+      EXPECT_TRUE(refused(3, 0, 1, nullptr));
+      EXPECT_TRUE(refused(3, 4, 1, nullptr));
+      EXPECT_TRUE(refused(3, 1, 3, nullptr));  // a group has only 2
+      EXPECT_TRUE(refused(0, 0, 2, b.Get()));  // 12 values
     }
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);

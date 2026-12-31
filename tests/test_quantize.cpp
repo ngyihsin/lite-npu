@@ -350,6 +350,34 @@ TEST_CASE(EightExpertsHaveTheirOwnMix) {
   }
 }
 
+// The matrix for keys and values in older DeepSeek files is as sensitive as that for values.
+TEST_CASE(LatentAttentionHasItsOwnMix) {
+  const TempFolder folder("litenpu_test_quantize_latent_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  for (const auto& [experts, joint, first] :
+       {std::tuple{2u, true, DataType::Q6_K}, std::tuple{8u, true, DataType::Q8_0}, std::tuple{2u, false, DataType::Q4_K}}) {
+    llm::SyntheticLlamaConfig cfg = WideModel(1);
+    cfg.architecture = "deepseek2";
+    cfg.n_heads = cfg.n_kv_heads = 1;
+    cfg.n_experts = experts;
+    cfg.n_experts_used = 1;
+    cfg.n_ff_experts = 256;
+    cfg.latent_rank = cfg.rope_dims = 256;
+    cfg.latent_k_dim = 512;
+    cfg.latent_v_dim = 32;
+    cfg.joint_latent = joint;
+    cfg.expert_bias_spread = 0.1f;
+    WriteFile(in, llm::BuildSyntheticLlamaGguf(cfg));
+    Parsed q;
+    ASSERT_TRUE(llm::QuantizeGguf(Options(in, out, "Q4_K_M"), nullptr) && Parse(out, q));
+    EXPECT_EQ(q.TypeOf(joint ? "blk.0.attn_kv_b.weight" : "blk.0.attn_k_b.weight"), first);
+    EXPECT_EQ(q.TypeOf("blk.0.attn_kv_a_mqa.weight"), DataType::Q4_K);
+    EXPECT_EQ(q.TypeOf("blk.0.attn_kv_a_norm.weight"), DataType::F32);
+    EXPECT_EQ(q.TypeOf("blk.0.exp_probs_b.bias"), DataType::F32);
+  }
+}
+
 // Each expert is converted as it would be alone, with its own part of the matrix.
 TEST_CASE(EachExpertHasItsOwnImportance) {
   const TempFolder folder("litenpu_test_quantize_experts_imatrix_");

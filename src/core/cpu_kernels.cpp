@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "core/quant.hpp"
@@ -648,6 +649,9 @@ HtpStatus ExecSelectExperts(const KernelTensorView& scores,
                             ExpertGating gating,
                             bool normalize,
                             float scale,
+                            uint32_t n_groups,
+                            uint32_t n_groups_used,
+                            const KernelTensorView* bias,  // or null
                             const KernelTensorView& ids,
                             const KernelTensorView& weights) {
   const uint32_t n_experts = scores.ne[0];
@@ -656,18 +660,56 @@ HtpStatus ExecSelectExperts(const KernelTensorView& scores,
   if (!IsContiguousF32(scores) || !IsContiguousF32(weights) || !SameShape(ids, weights) || scores.data == nullptr ||
       ids.data == nullptr || weights.data == nullptr || ids.dtype != DataType::I32 || n_selected == 0u ||
       n_selected > n_experts || ids.ne[1] != n_tokens || ElementCount(ids) != size_t{n_selected} * n_tokens ||
-      ElementCount(scores) != size_t{n_experts} * n_tokens) {
+      ElementCount(scores) != size_t{n_experts} * n_tokens ||
+      (bias != nullptr && (bias->data == nullptr || !IsContiguousF32(*bias) || ElementCount(*bias) != n_experts))) {
     return HTP_STATUS_INVAL_PARAMS;
   }
+  const bool grouped = n_groups > 1u;
+  const uint32_t per_group = grouped ? n_experts / n_groups : n_experts;
+  if (grouped && (n_experts % n_groups != 0u || n_groups_used == 0u || n_groups_used > n_groups ||
+                  n_selected > n_groups_used * per_group)) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  constexpr float kLowest = -std::numeric_limits<float>::infinity();
+  std::vector<float> rank(n_experts);
+  std::vector<std::pair<float, uint32_t>> groups(grouped ? n_groups : 0u);
   std::vector<int32_t> order(n_experts);
   for (uint32_t t = 0; t < n_tokens; ++t) {
     const float* score = static_cast<const float*>(scores.data) + size_t{t} * n_experts;
     int32_t* id = static_cast<int32_t*>(ids.data) + size_t{t} * n_selected;
     float* weight = static_cast<float*>(weights.data) + size_t{t} * n_selected;
-    // All kinds of gating keep the order, so that the scores can be compared themselves. NaN counts as the lowest.
-    const auto key = [&](int32_t i) {
-      return std::isnan(score[i]) ? -std::numeric_limits<float>::infinity() : score[i];
-    };
+    std::copy_n(score, n_experts, rank.begin());
+    // All kinds of gating keep the order. So the results are only needed if something is added to them.
+    if (bias != nullptr || grouped) {
+      if (gating == ExpertGating::Sigmoid) {
+        for (float& r : rank) r = 1.0f / (1.0f + std::exp(-r));
+      } else if (gating == ExpertGating::Softmax) {
+        const float highest = *std::max_element(rank.begin(), rank.end());
+        double sum = 0.0;
+        for (float& r : rank) sum += double{r = std::exp(r - highest)};
+        for (float& r : rank) r = static_cast<float>(r / sum);
+      }
+      for (uint32_t i = 0; bias != nullptr && i < n_experts; ++i) rank[i] += static_cast<const float*>(bias->data)[i];
+    }
+    for (float& r : rank) {
+      if (std::isnan(r)) r = kLowest;
+    }
+    if (grouped) {
+      for (uint32_t g = 0; g < n_groups; ++g) {
+        const float* of_group = rank.data() + size_t{g} * per_group;
+        float best = of_group[0], second = per_group > 1u ? kLowest : 0.0f;
+        for (uint32_t i = 1; i < per_group; ++i) {
+          second = std::max(second, std::min(best, of_group[i]));
+          best = std::max(best, of_group[i]);
+        }
+        groups[g] = {-(best + second), g};
+      }
+      std::sort(groups.begin(), groups.end());
+      for (uint32_t i = n_groups_used; i < n_groups; ++i) {
+        std::fill_n(rank.begin() + static_cast<std::ptrdiff_t>(size_t{groups[i].second} * per_group), per_group, kLowest);
+      }
+    }
+    const auto key = [&](int32_t i) { return rank[static_cast<size_t>(i)]; };
     std::iota(order.begin(), order.end(), 0);
     std::partial_sort(order.begin(), order.begin() + n_selected, order.end(), [&](int32_t a, int32_t b) {
       return key(a) != key(b) ? key(a) > key(b) : a < b;
@@ -676,9 +718,11 @@ HtpStatus ExecSelectExperts(const KernelTensorView& scores,
     if (gating == ExpertGating::Sigmoid) {
       for (uint32_t i = 0; i < n_selected; ++i) weight[i] = 1.0f / (1.0f + std::exp(-score[id[i]]));
     } else {
-      const float highest = score[id[0]];
+      const uint32_t n_summed = gating == ExpertGating::Softmax ? n_experts : n_selected;
+      float highest = score[id[0]];
+      for (uint32_t i = 1; i < n_summed; ++i) highest = std::max(highest, score[order[i]]);
       double sum = 0.0;
-      for (uint32_t i = 0; i < (gating == ExpertGating::Softmax ? n_experts : n_selected); ++i) {
+      for (uint32_t i = 0; i < n_summed; ++i) {
         sum += double{std::exp(score[order[i]] - highest)};
       }
       for (uint32_t i = 0; i < n_selected; ++i) weight[i] = static_cast<float>(std::exp(score[id[i]] - highest) / sum);
@@ -784,6 +828,46 @@ HtpStatus ExecSumExperts(const KernelTensorView& x,
         for (size_t c = 0; c < n; ++c) sum[c] += weight * expert[c];
       }
     }
+  });
+  return HTP_STATUS_OK;
+}
+
+// Calls copy(row) for each row of a tensor with rows of n values.
+template <typename Copy>
+void ForEachRow(const KernelTensorView& t, ThreadPool* pool, Copy&& copy) {
+  const size_t rows = ElementCount(t) / std::max(t.ne[0], 1u);
+  ParallelFor(pool, rows, MinChunkItems(0.1 * t.ne[0]), [&](size_t begin, size_t end) {
+    for (size_t r = begin; r < end; ++r) copy(r);
+  });
+}
+
+bool SameRows(const KernelTensorView& a, const KernelTensorView& b) {
+  return a.ne[1] == b.ne[1] && a.ne[2] == b.ne[2] && a.ne[3] == b.ne[3];
+}
+
+HtpStatus ExecSliceRows(const KernelTensorView& x, int32_t first, const KernelTensorView& out, ThreadPool* pool) {
+  if (!IsContiguousF32(x) || !IsContiguousF32(out) || x.data == nullptr || out.data == nullptr || !SameRows(x, out) ||
+      first < 0 || uint64_t{static_cast<uint32_t>(first)} + out.ne[0] > x.ne[0]) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const float* from = static_cast<const float*>(x.data) + first;
+  auto* to = static_cast<float*>(out.data);
+  ForEachRow(out, pool, [&](size_t r) { std::copy_n(from + r * x.ne[0], out.ne[0], to + r * out.ne[0]); });
+  return HTP_STATUS_OK;
+}
+
+HtpStatus ExecJoinRows(
+    const KernelTensorView& a, const KernelTensorView& b, const KernelTensorView& out, ThreadPool* pool) {
+  if (!IsContiguousF32(a) || !IsContiguousF32(b) || !IsContiguousF32(out) || a.data == nullptr || b.data == nullptr ||
+      out.data == nullptr || !SameRows(a, b) || !SameRows(a, out) || uint64_t{a.ne[0]} + b.ne[0] != out.ne[0]) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* pa = static_cast<const float*>(a.data);
+  const auto* pb = static_cast<const float*>(b.data);
+  auto* to = static_cast<float*>(out.data);
+  ForEachRow(out, pool, [&](size_t r) {
+    std::copy_n(pa + r * a.ne[0], a.ne[0], to + r * out.ne[0]);
+    std::copy_n(pb + r * b.ne[0], b.ne[0], to + r * out.ne[0] + a.ne[0]);
   });
   return HTP_STATUS_OK;
 }
@@ -955,9 +1039,10 @@ bool AttentionFits(const KernelTensorView& q,
   const uint32_t n_heads = q.ne[1];
   const uint32_t n_kv_heads = k_cache.ne[1];
   return head_dim != 0 && n_heads != 0 && n_kv_heads != 0 && (n_heads % n_kv_heads) == 0 &&
-         k_cache.ne[0] == head_dim && v_cache.ne[0] == head_dim && v_cache.ne[1] == n_kv_heads &&
+         k_cache.ne[0] == head_dim && v_cache.ne[0] != 0u && v_cache.ne[0] == out.ne[0] && out.ne[1] == n_heads &&
+         out.ne[2] == q.ne[2] && v_cache.ne[1] == n_kv_heads &&
          DataTypeBlockBytes(k_cache.dtype) != 0u && DataTypeBlockBytes(v_cache.dtype) != 0u &&
-         head_dim % DataTypeBlockSize(k_cache.dtype) == 0u && head_dim % DataTypeBlockSize(v_cache.dtype) == 0u &&
+         head_dim % DataTypeBlockSize(k_cache.dtype) == 0u && v_cache.ne[0] % DataTypeBlockSize(v_cache.dtype) == 0u &&
          k_cache.dtype != DataType::I32 && v_cache.dtype != DataType::I32;
 }
 
@@ -980,6 +1065,7 @@ void Attend(const KernelTensorView& q,
             ThreadPool* pool,
             ForEachRange&& for_each_range) {
   const uint32_t head_dim = q.ne[0];
+  const uint32_t value_dim = v_cache.ne[0];
   const uint32_t n_heads = q.ne[1];
   const uint32_t n_tok = q.ne[2];
   if (scale <= 0.0f) {
@@ -995,8 +1081,8 @@ void Attend(const KernelTensorView& q,
     float acc_stack[256];
     std::vector<float> acc_heap;
     float* acc = acc_stack;
-    if (head_dim > 256u) {
-      acc_heap.resize(head_dim);
+    if (value_dim > 256u) {
+      acc_heap.resize(value_dim);
       acc = acc_heap.data();
     }
 
@@ -1013,7 +1099,7 @@ void Attend(const KernelTensorView& q,
       // Online softmax accumulation (FlashAttention-style single pass).
       float row_max = -std::numeric_limits<float>::infinity();
       float row_sum = 0.0f;
-      std::memset(acc, 0, head_dim * sizeof(float));
+      std::memset(acc, 0, value_dim * sizeof(float));
 
       const uint8_t* k_head_base = BytePtr(k_cache) + static_cast<size_t>(kv_h) * k_cache.nb[1];
       const uint8_t* v_head_base = BytePtr(v_cache) + static_cast<size_t>(kv_h) * v_cache.nb[1];
@@ -1030,11 +1116,11 @@ void Attend(const KernelTensorView& q,
           row_max = new_max;
           if (v_cache.dtype == DataType::F32) {
             const auto* v_f32 = reinterpret_cast<const float*>(v_vec);
-            for (uint32_t d = 0; d < head_dim; ++d) {
+            for (uint32_t d = 0; d < value_dim; ++d) {
               acc[d] = acc[d] * alpha + p * v_f32[d];
             }
           } else {
-            VecScaleAdd(v_cache.dtype, v_vec, p, alpha, acc, head_dim);
+            VecScaleAdd(v_cache.dtype, v_vec, p, alpha, acc, value_dim);
           }
         }
       });
@@ -1046,7 +1132,7 @@ void Attend(const KernelTensorView& q,
         const float alpha = std::exp(row_max - new_max);
         inv_sum = alpha / (row_sum * alpha + std::exp(sink - new_max));
       }
-      for (uint32_t d = 0; d < head_dim; ++d) {
+      for (uint32_t d = 0; d < value_dim; ++d) {
         out_vec[d] = acc[d] * inv_sum;
       }
     }
@@ -1200,10 +1286,18 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_SELECT_EXPERTS:
         if (n_srcs < 1 || n_dsts < 2) return HTP_STATUS_INVAL_PARAMS;
         return ExecSelectExperts(srcs[0], static_cast<ExpertGating>(op.params[0]), op.params[1] != 0,
-                                 UnpackFloatParam(op.params[2]), dsts[0], dsts[1]);
+                                 UnpackFloatParam(op.params[2]), static_cast<uint32_t>(op.params[3]),
+                                 static_cast<uint32_t>(op.params[4]), n_srcs >= 2 ? &srcs[1] : nullptr, dsts[0],
+                                 dsts[1]);
       case HTP_OP_MUL_MAT_ID:
         if (n_srcs < 3 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecMulMatId(srcs[0], srcs[1], srcs[2], dsts[0], pool);
+      case HTP_OP_SLICE_ROWS:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecSliceRows(srcs[0], op.params[0], dsts[0], pool);
+      case HTP_OP_JOIN_ROWS:
+        if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecJoinRows(srcs[0], srcs[1], dsts[0], pool);
       case HTP_OP_SUM_EXPERTS:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecSumExperts(srcs[0], srcs[1], dsts[0], pool);
