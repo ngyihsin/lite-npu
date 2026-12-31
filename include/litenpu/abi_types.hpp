@@ -450,6 +450,9 @@ struct FlashAttnExParams {
   // Scores become soft_cap * tanh(score / soft_cap); 0 = no cap. Only for graphs that have IDecoderGraphExt, since
   // others ignore this field.
   float soft_cap = 0.0f;
+  // One F32 score for each head, or null. It takes part in the softmax as if the token saw one more row, whose value is
+  // zero. Only for graphs that have IExpertGraphExt, since others ignore this field.
+  ITensor* sinks = nullptr;
 };
 
 // For IDecoderGraphExt::FlashAttentionRunsEx, in the same way.
@@ -457,6 +460,8 @@ struct FlashAttnRunsParams {
   uint32_t struct_size = sizeof(FlashAttnRunsParams);
   float scale = 0.0f;     // 0 = 1/sqrt(head_dim)
   float soft_cap = 0.0f;  // 0 = no cap
+  uint32_t reserved = 0;
+  ITensor* sinks = nullptr;  // as in FlashAttnExParams
 };
 
 struct GraphProfileStats {
@@ -611,14 +616,33 @@ struct BatchDesc {
 static_assert(std::is_standard_layout_v<BatchDesc> && std::is_trivially_copyable_v<BatchDesc>);
 static_assert(offsetof(BatchDesc, token_ids) == 8);
 
-// How the vectors of a text's tokens become one vector for the text.
 // For IUnaryGraphExt::Unary.
 enum class UnaryOp : uint32_t {
   SiLU = 0,
   Gelu = 1,     // approximated with tanh, as IEncoderGraphExt::GELU
   GeluErf = 2,  // the exact one, x * (1 + erf(x / sqrt(2))) / 2
   Tanh = 3,
+  Sigmoid = 4,
+  QuickGelu = 5,  // x * sigmoid(1.702 * x)
 };
+
+// How a router's scores for the experts become weights. For IExpertGraphExt::SelectExperts.
+enum class ExpertGating : uint32_t {
+  Softmax = 0,          // over all experts
+  Sigmoid = 1,          // for each expert by itself
+  SelectedSoftmax = 2,  // over the selected experts
+};
+
+// For IExpertGraphExt::SelectExperts. Later versions may add fields at the end.
+struct SelectExpertsParams {
+  uint32_t struct_size = sizeof(SelectExpertsParams);
+  uint32_t n_selected = 0;  // for each token
+  ExpertGating gating = ExpertGating::Softmax;
+  uint32_t normalize = 0;  // 1 = divide the weights of each token by their sum
+  float scale = 1.0f;      // factor for the weights, after that
+};
+
+// How the vectors of a text's tokens become one vector for the text.
 
 enum class PoolingType : uint32_t {
   Default = 0,  // what the model file says, or else Rank if it has a classification head, or else None
@@ -1055,6 +1079,8 @@ static_assert(std::is_standard_layout_v<ModelLoadExParams>);
 static_assert(std::is_trivially_copyable_v<ModelLoadExParams>);
 static_assert(std::is_standard_layout_v<WrapMemoryParams>);
 static_assert(std::is_trivially_copyable_v<WrapMemoryParams>);
+static_assert(std::is_standard_layout_v<SelectExpertsParams>);
+static_assert(std::is_trivially_copyable_v<SelectExpertsParams>);
 static_assert(std::is_standard_layout_v<FlashAttnExParams>);
 static_assert(std::is_trivially_copyable_v<FlashAttnExParams>);
 static_assert(std::is_standard_layout_v<KvCacheStats>);

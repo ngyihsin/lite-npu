@@ -90,7 +90,8 @@ bool IsConverted(const GgufTensorInfo& t) {
   // Files may store a vector as a matrix with one row, so the rank does not tell.
   const bool is_matrix = t.ne[1] > 1u || t.ne[2] > 1u || t.ne[3] > 1u;
   return is_matrix && t.name.size() >= kEndSize &&
-         t.name.compare(t.name.size() - kEndSize, kEndSize, kEnd) == 0 && !Contains(t.name, "_norm.weight");
+         t.name.compare(t.name.size() - kEndSize, kEndSize, kEnd) == 0 && !Contains(t.name, "_norm.weight") &&
+         !Contains(t.name, "ffn_gate_inp.weight");
 }
 
 struct ModelShape {
@@ -99,6 +100,7 @@ struct ModelShape {
   bool tied_embeddings = true;
   bool is_70b = false;
   bool falcon = false;
+  bool eight_experts = false;  // Mixtral, whose attention is a small part of the file
   bool has_importance = false;
 };
 
@@ -112,8 +114,8 @@ ModelShape ReadShape(const GgufFile& gguf) {
     const auto* v = gguf.FindMeta(*arch + key);
     return v != nullptr ? v->AsU32(otherwise) : otherwise;
   };
-  if (number(".expert_count", 0) != 0u) Fail("mixture-of-experts models are not supported");
   ModelShape shape;
+  shape.eight_experts = number(".expert_count", 0) == 8u;
   const uint32_t layers = number(".block_count", 0);
   const uint32_t heads = number(".attention.head_count", 0);
   const uint32_t kv_heads = number(".attention.head_count_kv", heads);
@@ -136,6 +138,16 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
 
   if (name == "output.weight" || (shape.tied_embeddings && name == "token_embd.weight")) {
     return base == DataType::Q8_0 || shape.falcon ? DataType::Q8_0 : DataType::Q6_K;
+  }
+  if (shape.eight_experts) {
+    for (const char* part : {"attn_v.weight", "attn_qkv.weight", "attn_k.weight"}) {
+      if (Contains(name, part)) return DataType::Q8_0;
+    }
+    if (Contains(name, "attn_output.weight")) {
+      const bool more = mix == Mix::Q2_K || mix == Mix::Q3_K_S || mix == Mix::Q3_K_M || mix == Mix::Q4_K_S ||
+                        mix == Mix::Q4_K_M || mix == Mix::IQ4_NL || mix == Mix::IQ4_XS;
+      return more ? DataType::Q5_K : base;
+    }
   }
   if (Contains(name, "attn_v.weight") || Contains(name, "attn_qkv.weight")) {
     const bool shared = shape.heads_per_kv_head >= 4u;
@@ -198,7 +210,7 @@ struct PlannedTensor {
   DataType type = DataType::F32;
   uint64_t bytes = 0;
   bool fallback = false;
-  const std::vector<float>* importance = nullptr;
+  const std::vector<float>* importance = nullptr;  // for all columns of the first expert, then of the next one
 };
 
 std::vector<PlannedTensor> PlanTensors(const GgufFile& gguf,
@@ -226,10 +238,11 @@ std::vector<PlannedTensor> PlanTensors(const GgufFile& gguf,
     if (p.type != t.dtype && IsQuantized(p.type)) {
       const bool is_embedding = t.name == "token_embd.weight";
       if (const auto found = importance.columns.find(t.name); found != importance.columns.end()) {
-        if (found->second.size() == t.ne[0]) {
+        const uint64_t columns = t.ne[0] * t.ne[2];
+        if (found->second.size() == columns) {
           p.importance = &found->second;
         } else if (!is_embedding) {
-          Fail("the importance matrix belongs to another model: " + t.name + " has " + std::to_string(t.ne[0]) +
+          Fail("the importance matrix belongs to another model: " + t.name + " has " + std::to_string(columns) +
                " columns, not " + std::to_string(found->second.size()));
         }
       }
@@ -356,7 +369,9 @@ void WriteConverted(const PlannedTensor& p, core::ThreadPool& pool, std::ofstrea
         core::DequantizeRowToF32(t.dtype, source + r * bytes_in, row.data(), cols);
         if (!std::all_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); })) finite = false;
         if (!finite) return;
-        if (!core::QuantizeRowWithImportance(p.type, row.data(), importance, converted.data() + r * bytes_out, cols)) {
+        const uint64_t expert = (first + r) / t.ne[1] % t.ne[2];
+        const float* of_row = importance != nullptr ? importance + expert * cols : nullptr;
+        if (!core::QuantizeRowWithImportance(p.type, row.data(), of_row, converted.data() + r * bytes_out, cols)) {
           encoded = false;
         }
       }

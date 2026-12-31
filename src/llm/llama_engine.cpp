@@ -44,6 +44,27 @@ void CopyCString(char* dst, size_t dst_size, const std::string& src) noexcept {
   dst[n] = '\0';
 }
 
+// YaRN: what the RoPE frequencies are divided by. High ones stay as they are, low ones are multiplied by scale, and there
+// is a ramp between them. beta_fast and beta_slow say where it is: at the frequencies that turn that many times within
+// the original context.
+std::vector<float> YarnFactors(
+    uint32_t n_dims, float base, float scale, uint32_t original_context, float beta_fast, float beta_slow, float ext) {
+  const auto dim_of = [&](float turns) {
+    constexpr float kTwoPi = 6.2831853f;
+    return static_cast<float>(n_dims) * std::log(static_cast<float>(original_context) / (turns * kTwoPi)) /
+           (2.0f * std::log(base));
+  };
+  const float low = std::max(0.0f, std::floor(dim_of(beta_fast)));
+  const float high = std::min(static_cast<float>(n_dims) - 1.0f, std::ceil(dim_of(beta_slow)));
+  std::vector<float> factors(n_dims / 2u);
+  for (size_t i = 0; i < factors.size(); ++i) {
+    const float ramp = std::clamp((static_cast<float>(i) - low) / std::max(0.001f, high - low), 0.0f, 1.0f);
+    const float kept = (1.0f - ramp) * ext;
+    factors[i] = 1.0f / (scale * (1.0f - kept) + kept);
+  }
+  return factors;
+}
+
 struct LayerWeights {
   // In encoders, the norms are after the attention and after the FFN.
   xpcom::ComPtr<ITensor> attn_norm;
@@ -77,6 +98,18 @@ struct LayerWeights {
   xpcom::ComPtr<ITensor> gate_bias;
   xpcom::ComPtr<ITensor> up_bias;
   xpcom::ComPtr<ITensor> down_bias;
+  xpcom::ComPtr<ITensor> sinks;  // [n_heads]
+  // Only in layers with experts, whose matrices are [n_in, n_out, n_experts]. The FFN above is then the shared expert,
+  // if there is one.
+  xpcom::ComPtr<ITensor> router;
+  xpcom::ComPtr<ITensor> router_bias;
+  xpcom::ComPtr<ITensor> experts_gate;
+  xpcom::ComPtr<ITensor> experts_up;
+  xpcom::ComPtr<ITensor> experts_down;
+  xpcom::ComPtr<ITensor> experts_gate_bias;  // [n_out, n_experts], also the other two
+  xpcom::ComPtr<ITensor> experts_up_bias;
+  xpcom::ComPtr<ITensor> experts_down_bias;
+  xpcom::ComPtr<ITensor> shared_gate;  // [n_embd, 1]
 };
 
 struct RopeFrequencies {
@@ -98,6 +131,8 @@ struct LoadedModelData {
   float logit_soft_cap = 0.0f;
   float logit_scale = 1.0f;
   llm::Activation activation = llm::Activation::SiLU;
+  uint32_t n_experts = 0;       // 0 = one FFN in each layer
+  uint32_t n_experts_used = 0;  // for each token
   bool parallel = false;  // the FFN does not see the output of the attention
   bool causal = true;
   bool encoder = false;
@@ -1014,6 +1049,60 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       return graph->SiLU(x.Get(), out.Put());
     };
     const xpcom::ComPtr<ITensor> no_bias;
+    auto mixture = xpcom::QueryInterface<IExpertGraphExt>(graph.Get());
+    if (!mixture && (model_->n_experts > 0u || model_->arch->attention_sinks)) return xpcom::Result::ErrNotImplemented;
+    // The gate and the other half of an FFN, multiplied.
+    const auto combine = [&](const xpcom::ComPtr<ITensor>& gate, const xpcom::ComPtr<ITensor>& up,
+                             xpcom::ComPtr<ITensor>& out) {
+      xpcom::ComPtr<ITensor> active;
+      if (!model_->arch->clamped_glu) {
+        XPCOM_TRY(activate(gate, active));
+        return graph->Mul(active.Get(), up.Get(), out.Put());
+      }
+      if (!unary) return xpcom::Result::ErrNotImplemented;
+      constexpr float kLimit = 7.0f;
+      xpcom::ComPtr<ITensor> low_gate, clamped_up, product;
+      XPCOM_TRY(mixture->Clamp(gate.Get(), -std::numeric_limits<float>::infinity(), kLimit, low_gate.Put()));
+      XPCOM_TRY(unary->Unary(UnaryOp::QuickGelu, low_gate.Get(), active.Put()));
+      XPCOM_TRY(mixture->Clamp(up.Get(), -kLimit, kLimit, clamped_up.Put()));
+      XPCOM_TRY(graph->Mul(active.Get(), clamped_up.Get(), product.Put()));
+      return graph->Add(product.Get(), active.Get(), out.Put());
+    };
+    const auto run_experts = [&](const LayerWeights& lw, const xpcom::ComPtr<ITensor>& in, xpcom::ComPtr<ITensor>& out) {
+      const uint32_t n_used = model_->n_experts_used;
+      xpcom::ComPtr<ITensor> scores, chosen, weights, flat_ids;
+      XPCOM_TRY(multiply(lw.router, in, lw.router_bias, scores));
+      SelectExpertsParams select{};
+      select.n_selected = n_used;
+      select.gating = model_->arch->softmax_after_selection ? ExpertGating::SelectedSoftmax : ExpertGating::Softmax;
+      select.normalize = model_->arch->normalized_experts ? 1u : 0u;
+      XPCOM_TRY(mixture->SelectExperts(scores.Get(), &select, chosen.Put(), weights.Put()));
+      XPCOM_TRY(MakeReshapedView(dev, chosen.Get(), TensorDesc::Make1D(DataType::I32, uint64_t{n_used} * n_tok), flat_ids));
+      // The result is a matrix with a row for each expert of each token.
+      const auto multiply_by_id = [&](const xpcom::ComPtr<ITensor>& weight, const xpcom::ComPtr<ITensor>& bias,
+                                      const xpcom::ComPtr<ITensor>& x, uint32_t rows_per_token,
+                                      xpcom::ComPtr<ITensor>& result) {
+        TensorDesc xd{}, rd{};
+        XPCOM_TRY(x->GetDesc(&xd));
+        xpcom::ComPtr<ITensor> x_3d, product;
+        XPCOM_TRY(MakeReshapedView(dev, x.Get(), TensorDesc::Make3D(DataType::F32, xd.ne[0], rows_per_token, n_tok), x_3d));
+        XPCOM_TRY(mixture->MulMatId(weight.Get(), x_3d.Get(), chosen.Get(), product.Put()));
+        XPCOM_TRY(product->GetDesc(&rd));
+        XPCOM_TRY(MakeReshapedView(dev, product.Get(),
+                                   TensorDesc::Make2D(DataType::F32, rd.ne[0], uint64_t{n_used} * n_tok), result));
+        if (!bias) return xpcom::Result::Ok;
+        xpcom::ComPtr<ITensor> chosen_bias;
+        XPCOM_TRY(graph->GetRows(bias.Get(), flat_ids.Get(), chosen_bias.Put()));
+        return add_bias(result, chosen_bias);
+      };
+      xpcom::ComPtr<ITensor> gate, up, active, down, down_3d;
+      XPCOM_TRY(multiply_by_id(lw.experts_gate, lw.experts_gate_bias, in, 1u, gate));
+      XPCOM_TRY(multiply_by_id(lw.experts_up, lw.experts_up_bias, in, 1u, up));
+      XPCOM_TRY(combine(gate, up, active));
+      XPCOM_TRY(multiply_by_id(lw.experts_down, lw.experts_down_bias, active, n_used, down));
+      XPCOM_TRY(MakeReshapedView(dev, down.Get(), TensorDesc::Make3D(DataType::F32, mi.n_embd, n_used, n_tok), down_3d));
+      return mixture->SumExperts(down_3d.Get(), weights.Get(), out.Put());
+    };
 
     // Embedding lookup -> [n_embd, n_tok].
     xpcom::ComPtr<ITensor> h;
@@ -1058,6 +1147,12 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         v_flat = std::move(vb);
       }
 
+      const bool whole_qk_norm = model_->arch->whole_qk_norm;
+      if (whole_qk_norm) {
+        XPCOM_TRY(normalize(q_flat, lw.q_norm, no_bias, q_flat));
+        XPCOM_TRY(normalize(k_flat, lw.k_norm, no_bias, k_flat));
+      }
+
       // Zero-copy 3D views [head_dim, n_heads/n_kv_heads, n_tok].
       xpcom::ComPtr<ITensor> q_3d, k_3d, v_3d;
       XPCOM_TRY(MakeReshapedView(
@@ -1068,8 +1163,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
           dev, v_flat.Get(), TensorDesc::Make3D(DataType::F32, head_dim, mi.n_kv_heads, n_tok), v_3d));
 
       // Optional Qwen3 and Gemma 3 per-head Q/K RMSNorm before RoPE.
-      if (lw.q_norm) XPCOM_TRY(normalize(q_3d, lw.q_norm, no_bias, q_3d));
-      if (lw.k_norm) XPCOM_TRY(normalize(k_3d, lw.k_norm, no_bias, k_3d));
+      if (lw.q_norm && !whole_qk_norm) XPCOM_TRY(normalize(q_3d, lw.q_norm, no_bias, q_3d));
+      if (lw.k_norm && !whole_qk_norm) XPCOM_TRY(normalize(k_3d, lw.k_norm, no_bias, k_3d));
 
       // Apply RoPE (interleaved for Llama, NeoX half-split for Qwen2/Qwen3).
       xpcom::ComPtr<ITensor> q_rope, k_rope;
@@ -1108,16 +1203,18 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       const float soft_cap = model_->attention_soft_cap;
 
       xpcom::ComPtr<ITensor> attn_3d, attn_2d, attn_proj, h_after_attn;
-      if (!simple && soft_cap > 0.0f) {
+      if (!simple && (soft_cap > 0.0f || lw.sinks)) {
+        if (!decoder) return xpcom::Result::ErrNotImplemented;
         FlashAttnRunsParams fr{};
         fr.scale = fa.scale;
         fr.soft_cap = soft_cap;
+        fr.sinks = lw.sinks.Get();
         XPCOM_TRY(decoder->FlashAttentionRunsEx(q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), runs.Get(),
                                                 rows[lw.windowed ? 1 : 0].Get(), &fr, attn_3d.Put()));
       } else if (!simple) {
         XPCOM_TRY(lists->FlashAttentionRuns(q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), runs.Get(),
                                             rows[lw.windowed ? 1 : 0].Get(), fa.scale, attn_3d.Put()));
-      } else if (!lw.windowed && soft_cap <= 0.0f) {
+      } else if (!lw.windowed && soft_cap <= 0.0f && !lw.sinks) {
         XPCOM_TRY(graph->FlashAttention(
             q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), fa, attn_3d.Put()));
       } else {
@@ -1129,6 +1226,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         fx.scale = fa.scale;
         fx.window = lw.windowed ? model_->sliding_window : 0u;
         fx.soft_cap = soft_cap;
+        fx.sinks = lw.sinks.Get();
         XPCOM_TRY(ext->FlashAttentionEx(
             q_rope.Get(), kv_cache_[l].k.Get(), kv_cache_[l].v.Get(), &fx, attn_3d.Put()));
       }
@@ -1154,16 +1252,27 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
       // SwiGLU FFN: SiLU(W_gate * x) * (W_up * x) (fuses into HTP_OP_GLU_SWIGLU on Hexagon). Some models have GELU
       // instead, or no gate.
-      xpcom::ComPtr<ITensor> gate, up, active, ffn_act, ffn_down, h_next;
-      if (lw.w_gate) XPCOM_TRY(multiply(lw.w_gate, ffn_in, lw.gate_bias, gate));
-      XPCOM_TRY(multiply(lw.w_up, ffn_in, lw.up_bias, up));
-      if (lw.w_gate) {
-        XPCOM_TRY(activate(gate, active));
-        XPCOM_TRY(graph->Mul(active.Get(), up.Get(), ffn_act.Put()));
-      } else {
-        XPCOM_TRY(activate(up, ffn_act));
+      xpcom::ComPtr<ITensor> gate, up, ffn_act, ffn_down, h_next;
+      if (lw.w_up) {
+        if (lw.w_gate) XPCOM_TRY(multiply(lw.w_gate, ffn_in, lw.gate_bias, gate));
+        XPCOM_TRY(multiply(lw.w_up, ffn_in, lw.up_bias, up));
+        XPCOM_TRY(lw.w_gate ? combine(gate, up, ffn_act) : activate(up, ffn_act));
+        XPCOM_TRY(multiply(lw.w_down, ffn_act, lw.down_bias, ffn_down));
       }
-      XPCOM_TRY(multiply(lw.w_down, ffn_act, lw.down_bias, ffn_down));
+      if (lw.router) {
+        xpcom::ComPtr<ITensor> mixed;
+        XPCOM_TRY(run_experts(lw, ffn_in, mixed));
+        if (lw.shared_gate) {
+          if (!unary) return xpcom::Result::ErrNotImplemented;
+          xpcom::ComPtr<ITensor> score, weight, shared, sum;
+          XPCOM_TRY(graph->MulMat(lw.shared_gate.Get(), ffn_in.Get(), score.Put()));
+          XPCOM_TRY(unary->Unary(UnaryOp::Sigmoid, score.Get(), weight.Put()));
+          XPCOM_TRY(graph->Mul(ffn_down.Get(), weight.Get(), shared.Put()));
+          XPCOM_TRY(graph->Add(mixed.Get(), shared.Get(), sum.Put()));
+          mixed = std::move(sum);
+        }
+        ffn_down = std::move(mixed);
+      }
       if (lw.ffn_post_norm) XPCOM_TRY(normalize(ffn_down, lw.ffn_post_norm, no_bias, ffn_down));
       XPCOM_TRY(graph->Add(h_after_attn.Get(), ffn_down.Get(), h_next.Put()));
 
@@ -2425,9 +2534,11 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     if (const auto* v = find_arch_meta("rope.freq_base")) {
       data->info.rope_freq_base = v->AsF32(10000.0f);
     }
+    bool yarn = false;
     if (const auto* v = find_arch_meta("rope.scaling.type")) {
       if (const auto* st = v->AsString()) {
-        if (!st->empty() && *st != "none" && *st != "linear" &&
+        yarn = *st == "yarn";
+        if (!st->empty() && *st != "none" && *st != "linear" && !yarn &&
             !(*st == "longrope" && gguf.FindTensor("rope_factors_long.weight") != nullptr)) {
           return xpcom::Result::ErrNotImplemented;
         }
@@ -2474,6 +2585,14 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       } else {
         return xpcom::Result::ErrNotImplemented;
       }
+    }
+    using Experts = llm::Architecture::Experts;
+    if (const auto* v = gguf.FindMeta(arch + ".expert_count")) data->n_experts = v->AsU32();
+    if (const auto* v = gguf.FindMeta(arch + ".expert_used_count")) data->n_experts_used = v->AsU32();
+    if (data->n_experts > 0u && traits->experts == Experts::None) return xpcom::Result::ErrNotImplemented;
+    if (data->n_experts == 0u && traits->experts == Experts::Required) return xpcom::Result::ErrInvalidArg;
+    if (data->n_experts > 0u && (data->n_experts_used == 0u || data->n_experts_used > data->n_experts)) {
+      return xpcom::Result::ErrInvalidArg;
     }
     data->parallel = traits->parallel;
     if (const auto* v = gguf.FindMeta(arch + ".use_parallel_residual"); v != nullptr && traits->parallel) {
@@ -2600,15 +2719,33 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       if (v == nullptr) v = find_arch_meta("context_length");
       if (v != nullptr) data->original_context = v->AsU32();
     }
-    if (const float magnitude = number_of(".rope.scaling.attn_factor", 1.0f); magnitude != 1.0f) {
+    const auto upload_values = [&](const std::vector<float>& values, xpcom::ComPtr<ITensor>& dst) {
+      const TensorDesc desc = TensorDesc::Make1D(DataType::F32, values.size());
+      xpcom::ComPtr<IDeviceBuffer> buffer;
+      XPCOM_TRY(device->AllocateBuffer(values.size() * sizeof(float), kBufferWeights, buffer.Put()));
+      XPCOM_TRY(device->CreateTensor(desc, buffer.Get(), dst.Put()));
+      return dst->WriteData(
+          xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(values.data()), values.size() * sizeof(float)));
+    };
+    float magnitude = number_of(".rope.scaling.attn_factor", 1.0f);
+    if (yarn) {
+      // The factors depend on the base, so layers with another one would need a list of their own.
+      const float base = data->rope.base;
+      const float ext = number_of(".rope.scaling.yarn_ext_factor", -1.0f);
+      if (data->rope_freqs || data->window_rope.base != base || ext == 0.0f) return xpcom::Result::ErrNotImplemented;
+      if (!(base > 1.0f) || data->original_context == 0u) return xpcom::Result::ErrInvalidArg;
+      XPCOM_TRY(upload_values(YarnFactors(data->rope_n_dims, base, data->rope.scale, data->original_context,
+                                          number_of(".rope.scaling.yarn_beta_fast", 32.0f),
+                                          number_of(".rope.scaling.yarn_beta_slow", 1.0f), ext > 0.0f ? ext : 1.0f),
+                              data->rope_freqs));
+      if (data->rope.scale < 1.0f) magnitude *= 1.0f - 0.1f * std::log(data->rope.scale);
+      data->rope.scale = 1.0f;
+      data->window_rope.scale = 1.0f;
+    }
+    if (magnitude != 1.0f) {
       std::vector<float> factors(data->head_dim, 1.0f);
       std::fill_n(factors.begin(), data->rope_n_dims, magnitude);
-      const TensorDesc desc = TensorDesc::Make1D(DataType::F32, data->head_dim);
-      xpcom::ComPtr<IDeviceBuffer> buffer;
-      XPCOM_TRY(device->AllocateBuffer(factors.size() * sizeof(float), kBufferWeights, buffer.Put()));
-      XPCOM_TRY(device->CreateTensor(desc, buffer.Get(), data->rope_magnitude.Put()));
-      XPCOM_TRY(data->rope_magnitude->WriteData(
-          xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(factors.data()), factors.size() * sizeof(float))));
+      XPCOM_TRY(upload_values(factors, data->rope_magnitude));
     }
 
     // Report dominant weight type from the first attention projection if available (many real
@@ -2724,6 +2861,38 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     const auto load_bias = [&](const std::string& tname, xpcom::ComPtr<ITensor>& bias) {
       return traits->biases ? require_tensor(tname, bias) : optional_tensor(tname, bias);
     };
+    // The shapes are checked here, because the number of experts comes from the metadata.
+    const auto load_experts = [&](const std::string& p, LayerWeights& lw) {
+      const uint64_t n_experts = data->n_experts;
+      const uint64_t n_embd = data->info.n_embd;
+      const auto load = [&](const char* name, uint64_t in, uint64_t out, uint64_t count, xpcom::ComPtr<ITensor>& dst) {
+        const llm::GgufTensorInfo* t = gguf.FindTensor(p + name);
+        if (t == nullptr) return xpcom::Result::ErrNotFound;
+        const bool fits = t->ne[0] == in && t->ne[1] == out && t->ne[2] == count && t->ne[3] == 1u;
+        return fits ? UploadTensor(target, *t, dst) : xpcom::Result::ErrInvalidArg;
+      };
+      const llm::GgufTensorInfo* up = gguf.FindTensor(p + "ffn_up_exps.weight");
+      if (up == nullptr) return xpcom::Result::ErrNotFound;
+      const uint64_t n_ff = up->ne[1];
+      XPCOM_TRY(load("ffn_gate_inp.weight", n_embd, n_experts, 1, lw.router));
+      XPCOM_TRY(load("ffn_gate_exps.weight", n_embd, n_ff, n_experts, lw.experts_gate));
+      XPCOM_TRY(load("ffn_up_exps.weight", n_embd, n_ff, n_experts, lw.experts_up));
+      XPCOM_TRY(load("ffn_down_exps.weight", n_ff, n_embd, n_experts, lw.experts_down));
+      if (traits->biases) {
+        XPCOM_TRY(load("ffn_gate_inp.bias", n_experts, 1, 1, lw.router_bias));
+        XPCOM_TRY(load("ffn_gate_exps.bias", n_ff, n_experts, 1, lw.experts_gate_bias));
+        XPCOM_TRY(load("ffn_up_exps.bias", n_ff, n_experts, 1, lw.experts_up_bias));
+        XPCOM_TRY(load("ffn_down_exps.bias", n_embd, n_experts, 1, lw.experts_down_bias));
+      }
+      if (!traits->shared_expert) {
+        const bool unknown = gguf.FindTensor(p + "ffn_up_shexp.weight") != nullptr;
+        return unknown ? xpcom::Result::ErrNotImplemented : xpcom::Result::Ok;
+      }
+      XPCOM_TRY(load("ffn_gate_inp_shexp.weight", n_embd, 1, 1, lw.shared_gate));
+      XPCOM_TRY(require_tensor(p + "ffn_gate_shexp.weight", lw.w_gate));
+      XPCOM_TRY(require_tensor(p + "ffn_up_shexp.weight", lw.w_up));
+      return require_tensor(p + "ffn_down_shexp.weight", lw.w_down);
+    };
     for (uint32_t l = 0; l < data->info.n_layers; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
       LayerWeights& lw = data->layers[l];
@@ -2731,7 +2900,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       if (traits->shared_norm && gguf.FindTensor(p + "attn_norm_2.weight") != nullptr) {
         XPCOM_TRY(load_norm(p + "attn_norm_2", lw.attn_own_norm, lw.attn_own_norm_bias));
       }
-      if (!traits->shared_norm) XPCOM_TRY(load_norm(p + "ffn_norm", lw.ffn_norm, lw.ffn_norm_bias));
+      if (!traits->shared_norm) XPCOM_TRY(load_norm(p + traits->ffn_norm, lw.ffn_norm, lw.ffn_norm_bias));
       if (traits->post_norms) {
         XPCOM_TRY(require_tensor(p + "post_attention_norm.weight", lw.attn_post_norm));
         XPCOM_TRY(require_tensor(p + "post_ffw_norm.weight", lw.ffn_post_norm));
@@ -2741,6 +2910,12 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       XPCOM_TRY(load_bias(p + "attn_output.bias", lw.bo));
       XPCOM_TRY(optional_tensor(p + "attn_q_norm.weight", lw.q_norm));
       XPCOM_TRY(optional_tensor(p + "attn_k_norm.weight", lw.k_norm));
+      if (traits->whole_qk_norm && (!lw.q_norm || !lw.k_norm)) return xpcom::Result::ErrNotFound;
+      if (traits->attention_sinks) XPCOM_TRY(require_tensor(p + "attn_sinks.weight", lw.sinks));
+      if (data->n_experts > 0u) {
+        XPCOM_TRY(load_experts(p, lw));
+        continue;
+      }
       const llm::GgufTensorInfo* up = gguf.FindTensor(p + "ffn_up.weight");
       if (traits->joint_gate && up != nullptr) {
         const uint64_t half = up->ne[1] / 2u;

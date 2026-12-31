@@ -42,6 +42,7 @@ interface IEncoderGraphExt;
 interface IRerankExt;
 interface IDecoderGraphExt;
 interface IUnaryGraphExt;
+interface IExpertGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -523,4 +524,25 @@ interface IUnaryGraphExt : ISupports {
   /// Applies a function to each value of an F32 tensor. Fails with ErrNotImplemented if the device does not have it,
   /// so that functions can be added later.
   Result Unary(in UnaryOp op, in ITensor* x, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph. What models with a mixture of experts need besides
+/// the rest. n_selected is the number of experts that work on each token.
+[uuid("8f10a100-1111-4000-8000-000000000028")]
+interface IExpertGraphExt : ISupports {
+  /// Selects the experts with the highest scores for each token. scores is [n_experts, n_tokens]. out_ids (I32) and
+  /// out_weights (F32) are both [n_selected, n_tokens]. Fields beyond params->struct_size take their defaults.
+  Result SelectExperts(in ITensor* scores, in SelectExpertsParams* params, out ITensor* out_ids, out ITensor* out_weights);
+
+  /// Multiplies each token by the matrices of its experts. weights is [n_in, n_out, n_experts] and ids is
+  /// [n_selected, n_tokens]. x is [n_in, n_selected, n_tokens], or [n_in, 1, n_tokens] if all experts of a token get the
+  /// same input. The result is [n_out, n_selected, n_tokens].
+  Result MulMatId(in ITensor* weights, in ITensor* x, in ITensor* ids, out ITensor* out_tensor);
+
+  /// For each token, the sum of the outputs of its experts, each times its weight. x is [n, n_selected, n_tokens] and
+  /// weights is [n_selected, n_tokens]. The result is [n, n_tokens].
+  Result SumExperts(in ITensor* x, in ITensor* weights, out ITensor* out_tensor);
+
+  /// Limits each value of an F32 tensor to a range.
+  Result Clamp(in ITensor* x, in float lowest, in float highest, out ITensor* out_tensor);
 };

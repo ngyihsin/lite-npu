@@ -221,7 +221,8 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   };
   const bool cohere = arch == "command-r" || arch == "cohere2";
   const bool norm_biases = arch == "gptneox" || arch == "falcon" || arch == "starcoder2";
-  const bool all_biases = arch == "gptneox" || arch == "starcoder2";
+  const bool gpt_oss = arch == "gpt-oss";
+  const bool all_biases = arch == "gptneox" || arch == "starcoder2" || gpt_oss;
   const bool bert = arch == "bert", encoder = bert || arch == "nomic-bert";
   if (encoder) {
     const auto add_norm = [&](const std::string& name) {
@@ -275,6 +276,18 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   const auto add_bias = [&](const std::string& name, uint32_t len) {
     if (all_biases) tensors.push_back(make_vec(name + ".bias", len, 0.0f, true, cfg.bias_spread));
   };
+  // One matrix for each expert, and their biases.
+  const auto add_experts = [&](const std::string& name, uint32_t cols, uint32_t rows) {
+    tensors.push_back(make_matrix(name + ".weight", cols, rows * cfg.n_experts, cfg.weight_type));
+    tensors.back().n_dims = 3;
+    tensors.back().ne[1] = rows;
+    tensors.back().ne[2] = cfg.n_experts;
+    if (!all_biases) return;
+    tensors.push_back(make_vec(name + ".bias", rows * cfg.n_experts, 0.0f, true, cfg.bias_spread));
+    tensors.back().n_dims = 2;
+    tensors.back().ne[0] = rows;
+    tensors.back().ne[1] = cfg.n_experts;
+  };
   for (uint32_t l = 0; l < cfg.n_layers && !encoder; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     add_norm(p + "attn_norm");
@@ -292,6 +305,11 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
       tensors.push_back(make_vec(p + "attn_k.bias", kv_dim, 0.0f, true, cfg.bias_spread));
       tensors.push_back(make_vec(p + "attn_v.bias", kv_dim, 0.0f, true, cfg.bias_spread));
     }
+    if (arch == "olmoe") {
+      add_rms_norm(p + "attn_q_norm.weight", q_dim);
+      add_rms_norm(p + "attn_k_norm.weight", kv_dim);
+    }
+    if (gpt_oss) tensors.push_back(make_vec(p + "attn_sinks.weight", cfg.n_heads, 0.0f, true, 1.0f));
     if (cfg.qk_norm) {
       add_rms_norm(p + "attn_q_norm.weight", head_dim, cohere ? cfg.n_heads : 1u);
       add_rms_norm(p + "attn_k_norm.weight", head_dim, cohere ? cfg.n_kv_heads : 1u);
@@ -302,7 +320,21 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
       add_rms_norm(p + "post_attention_norm.weight", cfg.n_embd);
       add_rms_norm(p + "post_ffw_norm.weight", cfg.n_embd);
     }
-    if (!cohere && arch != "falcon") add_norm(p + "ffn_norm");
+    if (!cohere && arch != "falcon") add_norm(p + (gpt_oss ? "post_attention_norm" : "ffn_norm"));
+    if (cfg.n_experts != 0u) {
+      const uint32_t n_ff = cfg.n_ff_experts != 0u ? cfg.n_ff_experts : cfg.n_ff;
+      tensors.push_back(make_matrix(p + "ffn_gate_inp.weight", cfg.n_embd, cfg.n_experts, DataType::F32));
+      add_bias(p + "ffn_gate_inp", cfg.n_experts);
+      add_experts(p + "ffn_gate_exps", cfg.n_embd, n_ff);
+      add_experts(p + "ffn_up_exps", cfg.n_embd, n_ff);
+      add_experts(p + "ffn_down_exps", n_ff, cfg.n_embd);
+      if (arch != "qwen2moe") continue;
+      tensors.push_back(make_matrix(p + "ffn_gate_inp_shexp.weight", cfg.n_embd, 1, DataType::F32));
+      tensors.push_back(make_matrix(p + "ffn_gate_shexp.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
+      tensors.push_back(make_matrix(p + "ffn_up_shexp.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
+      tensors.push_back(make_matrix(p + "ffn_down_shexp.weight", cfg.n_ff, cfg.n_embd, cfg.weight_type));
+      continue;
+    }
     const bool joint_gate = arch == "phi3";
     if (!joint_gate && !norm_biases) {
       tensors.push_back(make_matrix(p + "ffn_gate.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
@@ -381,9 +413,14 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   if (cfg.logit_soft_cap >= 0.0f) write_f32(".final_logit_softcapping", cfg.logit_soft_cap);
   if (cfg.window_rope_freq_base > 0.0f) write_f32(".rope.freq_base_swa", cfg.window_rope_freq_base);
   if (cfg.logit_scale > 0.0f) write_f32(".logit_scale", cfg.logit_scale);
+  if (cfg.yarn_beta_fast > 0.0f) write_f32(".rope.scaling.yarn_beta_fast", cfg.yarn_beta_fast);
+  if (cfg.yarn_beta_slow > 0.0f) write_f32(".rope.scaling.yarn_beta_slow", cfg.yarn_beta_slow);
   if (cfg.rope_attention_factor > 0.0f) write_f32(".rope.scaling.attn_factor", cfg.rope_attention_factor);
   for (const auto& [key, value] : {std::pair{".rope.dimension_count", cfg.rope_dims},
-                                   std::pair{".rope.scaling.original_context_length", cfg.original_context_length}}) {
+                                   std::pair{".rope.scaling.original_context_length", cfg.original_context_length},
+                                   std::pair{".expert_count", cfg.n_experts},
+                                   std::pair{".expert_used_count", cfg.n_experts_used},
+                                   std::pair{".expert_feed_forward_length", cfg.n_ff_experts}}) {
     if (value == 0u) continue;
     w.WriteKvU32(arch + key, value);
     ++n_kv;

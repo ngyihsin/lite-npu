@@ -43,6 +43,11 @@ struct Expected {
   double attention_scale = 0.0;
   double attention_cap = 0.0;
   double logit_cap = 0.0;
+  bool normalized_experts = false;
+  bool softmax_after_selection = false;
+  bool clamped_glu = false;
+  std::vector<double> yarn;  // what the RoPE frequencies are multiplied by
+  double rope_magnitude = 1.0;
 };
 
 // Evaluates a decoder with F32 weights, with nothing cached and nothing fast.
@@ -66,10 +71,17 @@ class Reference {
       const Rows attention = Attention(p, l, h);
       const Rows before = h;
       for (size_t i = 0; i < h.size(); ++i) {
-        Add(h[i], Has(p + "post_attention_norm.weight") ? Norm(attention[i], p + "post_attention_norm.weight")
+        const bool norm_of_ffn = Has(p + "attn_sinks.weight");  // the name has another meaning in gpt-oss
+        Add(h[i], Has(p + "post_attention_norm.weight") && !norm_of_ffn ? Norm(attention[i], p + "post_attention_norm.weight")
                                                         : attention[i]);
         const Vector& read = e_.parallel ? before[i] : h[i];
-        const Vector x = Norm(read, p + (Has(p + "ffn_norm.weight") ? "ffn_norm.weight" : "attn_norm.weight"));
+        const Vector x = Norm(read, p + (norm_of_ffn                 ? "post_attention_norm.weight"
+                                         : Has(p + "ffn_norm.weight") ? "ffn_norm.weight"
+                                                                      : "attn_norm.weight"));
+        if (Has(p + "ffn_gate_inp.weight")) {
+          Add(h[i], Experts(p, x));
+          continue;
+        }
         Vector up = Multiply(p + "ffn_up.weight", x);
         Vector gate;
         if (Has(p + "ffn_gate.weight")) {
@@ -104,6 +116,45 @@ class Reference {
     return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / 3.14159265358979) * (x + 0.044715 * x * x * x)));
   }
 
+  // The selected experts, one after another, and the shared one.
+  Vector Experts(const std::string& p, const Vector& x) const {
+    const Vector scores = Multiply(p + "ffn_gate_inp.weight", x);
+    std::vector<size_t> order(scores.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+    double total = 0.0, selected = 0.0;
+    for (size_t i = 0; i < order.size(); ++i) {
+      total += std::exp(scores[order[i]]);
+      if (i < cfg_.n_experts_used) selected += std::exp(scores[order[i]]);
+    }
+    if (e_.normalized_experts || e_.softmax_after_selection) total = selected;
+    Vector sum(x.size());
+    for (size_t i = 0; i < cfg_.n_experts_used; ++i) {
+      const size_t e = order[i];
+      Vector up = Multiply(p + "ffn_up_exps.weight", x, e);
+      const Vector gate = Multiply(p + "ffn_gate_exps.weight", x, e);
+      for (size_t c = 0; c < up.size(); ++c) {
+        if (e_.clamped_glu) {
+          const double g = std::min(gate[c], 7.0);
+          up[c] = g / (1.0 + std::exp(-1.702 * g)) * (std::clamp(up[c], -7.0, 7.0) + 1.0);
+        } else {
+          up[c] *= Activation(gate[c]);
+        }
+      }
+      const Vector out = Multiply(p + "ffn_down_exps.weight", up, e);
+      for (size_t c = 0; c < sum.size(); ++c) sum[c] += std::exp(scores[e]) / total * out[c];
+    }
+    if (Has(p + "ffn_gate_inp_shexp.weight")) {
+      Vector up = Multiply(p + "ffn_up_shexp.weight", x);
+      const Vector gate = Multiply(p + "ffn_gate_shexp.weight", x);
+      for (size_t c = 0; c < up.size(); ++c) up[c] *= Activation(gate[c]);
+      const Vector out = Multiply(p + "ffn_down_shexp.weight", up);
+      const double weight = 1.0 / (1.0 + std::exp(-Multiply(p + "ffn_gate_inp_shexp.weight", x)[0]));
+      for (size_t c = 0; c < sum.size(); ++c) sum[c] += weight * out[c];
+    }
+    return sum;
+  }
+
   Vector Row(const std::string& name, size_t r) const {
     const llm::GgufTensorInfo* t = file_.FindTensor(name);
     EXPECT_TRUE(t != nullptr);
@@ -114,17 +165,17 @@ class Reference {
   }
 
   // With the bias that belongs to the matrix, if there is one.
-  Vector Multiply(const std::string& name, const Vector& x) const {
+  Vector Multiply(const std::string& name, const Vector& x, size_t expert = 0) const {
     const llm::GgufTensorInfo* t = file_.FindTensor(name);
     Vector out;
     for (size_t r = 0; t != nullptr && r < t->ne[1]; ++r) {
-      const Vector row = Row(name, r);
+      const Vector row = Row(name, expert * static_cast<size_t>(t->ne[1]) + r);
       double sum = 0.0;
       for (size_t c = 0; c < row.size(); ++c) sum += row[c] * x[c];
       out.push_back(sum);
     }
     const std::string bias = BiasOf(name);
-    if (Has(bias)) Add(out, Row(bias, 0));
+    if (Has(bias)) Add(out, Row(bias, expert));
     return out;
   }
 
@@ -155,12 +206,12 @@ class Reference {
     const size_t dims = cfg_.rope_dims != 0u ? cfg_.rope_dims : head_dim_;
     const size_t half = dims / 2u;
     const std::vector<float>& factors = e_.long_factors ? cfg_.long_rope_factors : cfg_.short_rope_factors;
-    const double size = cfg_.rope_attention_factor > 0.0f ? double{cfg_.rope_attention_factor} : 1.0;
+    const double size = (cfg_.rope_attention_factor > 0.0f ? double{cfg_.rope_attention_factor} : 1.0) * e_.rope_magnitude;
     for (size_t i = 0; i < half; ++i) {
       const double base = windowed ? e_.window_rope_base : e_.rope_base;
       const double angle = static_cast<double>(position) * (windowed ? e_.window_rope_scale : e_.rope_scale) *
                            std::pow(base, -2.0 * static_cast<double>(i) / static_cast<double>(dims)) /
-                           (factors.empty() ? 1.0 : double{factors[i]});
+                           (factors.empty() ? 1.0 : double{factors[i]}) * (e_.yarn.empty() ? 1.0 : e_.yarn[i]);
       double& a = head[e_.neox_rope ? i : 2u * i];
       double& b = head[e_.neox_rope ? i + half : 2u * i + 1u];
       const double turned = size * (a * std::cos(angle) - b * std::sin(angle));
@@ -206,6 +257,7 @@ class Reference {
           total += weight;
           for (size_t d = 0; d < head_dim_; ++d) joined[head * head_dim_ + d] += weight * v[t][kv + d];
         }
+        if (Has(p + "attn_sinks.weight")) total += std::exp(Row(p + "attn_sinks.weight", 0)[head]);
         for (size_t d = 0; d < head_dim_; ++d) joined[head * head_dim_ + d] /= total;
       }
       out.push_back(Multiply(p + "attn_output.weight", joined));
@@ -432,12 +484,73 @@ std::vector<Case> OtherCases() {
   return cases;
 }
 
+std::vector<Case> ExpertCases() {
+  std::vector<Case> cases;
+  const auto model = [](const char* arch, uint32_t experts, uint32_t used) {
+    llm::SyntheticLlamaConfig cfg = SmallModel(arch, 2);
+    cfg.n_experts = experts;
+    cfg.n_experts_used = used;
+    cfg.n_ff_experts = 24;
+    return cfg;
+  };
+  Expected e;
+  e.neox_rope = false;
+  e.normalized_experts = true;
+  cases.push_back({"mixtral", model("llama", 8, 2), e});
+  cases.push_back({"llama with one expert for a token", model("llama", 4, 1), e});
+  cases.push_back({"llama with all experts", model("llama", 3, 3), e});
+
+  e = {};
+  llm::SyntheticLlamaConfig cfg = model("qwen2moe", 6, 3);
+  cfg.attention_biases = true;
+  cases.push_back({"qwen2moe", cfg, e});
+  cases.push_back({"olmoe", model("olmoe", 6, 3), e});
+  e.normalized_experts = true;
+  cfg = model("qwen3moe", 6, 3);
+  cfg.qk_norm = true;
+  cases.push_back({"qwen3moe", cfg, e});
+
+  e = {};
+  e.softmax_after_selection = true;
+  e.clamped_glu = true;
+  cfg = model("gpt-oss", 6, 3);
+  cfg.n_layers = 4;
+  cfg.bias_spread = 4.0f;  // large enough for the limits of the activation
+  cfg.sliding_window = e.window = 4;
+  e.windowed = [](uint32_t layer) { return layer % 2u == 0u; };
+  cases.push_back({"gpt-oss", cfg, e});
+
+  // YaRN, with 12 dimensions and the base 10000. The ramp goes from dimension 1 to 3 with 256 tokens and
+  // turns from 8 to 0.5: 12 * log(256 / (8 * 2 pi)) / (2 * log(10000)) = 1.06, and 2.87 for 0.5, which is rounded up to 3.
+  cfg.rope_scaling_type = "yarn";
+  cfg.rope_scaling_factor = 4.0f;
+  cfg.original_context_length = 256;
+  cfg.yarn_beta_fast = 8.0f;
+  cfg.yarn_beta_slow = 0.5f;
+  e.yarn = {1.0, 1.0, 0.625, 0.25, 0.25, 0.25};
+  e.rope_magnitude = 1.0 + 0.1 * std::log(4.0);
+  cases.push_back({"gpt-oss with YaRN", cfg, e});
+  cfg = SmallModel("llama", 2);
+  cfg.rope_scaling_type = "yarn";
+  cfg.rope_scaling_factor = 4.0f;
+  cfg.original_context_length = 4096;
+  cfg.rope_attention_factor = 1.25f;
+  e = {};
+  e.neox_rope = false;
+  // With 32 and 1 turns: 1.96 and 4.22, so from 1 to 5.
+  e.yarn = {1.0, 1.0, 1.0 - 0.75 / 4.0, 1.0 - 0.75 / 2.0, 1.0 - 0.75 * 0.75, 0.25};
+  e.rope_magnitude = 1.0 + 0.1 * std::log(4.0);
+  cases.push_back({"llama with YaRN", cfg, e});
+  return cases;
+}
+
 }  // namespace
 
 TEST_CASE(ArchitecturesMatchThePlainImplementation) {
   {
     std::vector<Case> cases = GemmaCases();
     for (Case& c : OtherCases()) cases.push_back(std::move(c));
+    for (Case& c : ExpertCases()) cases.push_back(std::move(c));
     for (const Case& c : cases) {
       Rows expected;
       for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
@@ -575,6 +688,61 @@ TEST_CASE(BadFilesOfOtherArchitecturesAreRefused) {
     EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
 
     EXPECT_EQ(load(SmallModel("cohere2", 2)), Result::ErrInvalidArg);  // no window
+
+    cfg = SmallModel("gpt-oss", 2);
+    cfg.sliding_window = 4;
+    cfg.n_experts = 4;
+    cfg.n_experts_used = 2;
+    for (const char* name : {"blk.0.attn_sinks.weight", "blk.1.post_attention_norm.weight", "blk.0.ffn_gate_inp.weight",
+                             "blk.1.ffn_gate_inp.bias", "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                             "blk.1.ffn_down_exps.weight", "blk.0.ffn_gate_exps.bias", "blk.1.ffn_up_exps.bias",
+                             "blk.1.ffn_down_exps.bias"}) {
+      EXPECT_EQ(load_without(cfg, name), Result::ErrNotFound);
+    }
+    cfg.rope_scaling_type = "yarn";
+    cfg.window_rope_freq_base = 300.0f;
+    cfg.rope_scaling_factor = 4.0f;
+    EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
+    cfg = SmallModel("olmoe", 2);
+    EXPECT_EQ(load(cfg), Result::ErrInvalidArg);  // no experts
+    cfg.n_experts = 4;
+    EXPECT_EQ(load(cfg), Result::ErrInvalidArg);  // 0 of 4
+    cfg.n_experts_used = 5;
+    EXPECT_EQ(load(cfg), Result::ErrInvalidArg);
+    cfg.n_experts_used = 4;
+    EXPECT_EQ(load(cfg), Result::Ok);
+    EXPECT_EQ(load_without(cfg, "blk.1.attn_q_norm.weight"), Result::ErrNotFound);
+    EXPECT_EQ(load_without(cfg, "blk.0.attn_k_norm.weight"), Result::ErrNotFound);
+    cfg.architecture = "phi3";  // the library knows no such model
+    EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
+
+    // Another number of experts than the matrices have.
+    cfg = SmallModel("llama", 1);
+    cfg.n_experts = 4;
+    cfg.n_experts_used = 2;
+    Model good(BackendKind::Cpu, cfg);
+    const std::string key = "llama.expert_count";
+    const auto at = std::search(good.gguf.begin(), good.gguf.end(), key.begin(), key.end());
+    ASSERT_TRUE(at != good.gguf.end());
+    for (const uint8_t count : {uint8_t{3}, uint8_t{5}}) {
+      *(at + static_cast<std::ptrdiff_t>(key.size() + 4u)) = count;
+      Result hr = Result::Ok;
+      auto model = sdk::LoadModelFromMemory(good.rt.Get(), good.dev.Get(),
+                                            xpcom::ByteSlice(good.gguf.data(), good.gguf.size()), {}, &hr);
+      EXPECT_EQ(hr, Result::ErrInvalidArg);
+    }
+    // Matrices for fewer experts than the router has. In the file, the number of dimensions and two sizes follow the name.
+    for (const std::string name : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+      std::vector<uint8_t> gguf = Model(BackendKind::Cpu, cfg).gguf;
+      const auto found = std::search(gguf.begin(), gguf.end(), name.begin(), name.end());
+      ASSERT_TRUE(found != gguf.end());
+      uint8_t& count = *(found + static_cast<std::ptrdiff_t>(name.size() + 4u + 16u));
+      ASSERT_TRUE(count == 4u);
+      count = 3;
+      Result hr = Result::Ok;
+      auto model = sdk::LoadModelFromMemory(good.rt.Get(), good.dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr);
+      EXPECT_EQ(hr, Result::ErrInvalidArg);
+    }
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
@@ -698,6 +866,8 @@ TEST_CASE(DecoderGraphOperationsFollowTheirFormulas) {
           {UnaryOp::Gelu, [pi](double t) { return 0.5 * t * (1.0 + std::tanh(std::sqrt(2.0 / pi) * (t + 0.044715 * t * t * t))); }},
           {UnaryOp::GeluErf, [](double t) { return 0.5 * t * (1.0 + std::erf(t / std::sqrt(2.0))); }},
           {UnaryOp::Tanh, [](double t) { return std::tanh(t); }},
+          {UnaryOp::Sigmoid, [](double t) { return 1.0 / (1.0 + std::exp(-t)); }},
+          {UnaryOp::QuickGelu, [](double t) { return t / (1.0 + std::exp(-1.702 * t)); }},
       };
       for (const auto& function : functions) {
         Vector values;
@@ -721,6 +891,133 @@ TEST_CASE(DecoderGraphOperationsFollowTheirFormulas) {
       EXPECT_EQ(ext->FlashAttentionRunsEx(tq.Get(), tk.Get(), tv.Get(), runs.Get(), rows.Get(), nullptr, out.Put()),
                 Result::ErrInvalidPointer);
       EXPECT_EQ(ext->Tanh(nullptr, out.Put()), Result::ErrInvalidPointer);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(ExpertGraphOperationsFollowTheirFormulas) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      Model m(backend, SmallModel("llama", 1));
+      const auto make = [&](TensorDesc desc, const void* data) {
+        xpcom::ComPtr<IDeviceBuffer> buffer;
+        xpcom::ComPtr<ITensor> tensor;
+        const auto size = static_cast<size_t>(desc.ByteSize());
+        EXPECT_EQ(m.dev->AllocateBuffer(size, 0u, buffer.Put()), Result::Ok);
+        EXPECT_EQ(m.dev->CreateTensor(desc, buffer.Get(), tensor.Put()), Result::Ok);
+        EXPECT_EQ(tensor->WriteData(xpcom::ByteSlice(static_cast<const uint8_t*>(data), size)), Result::Ok);
+        return tensor;
+      };
+      const auto read = [](ITensor* tensor, void* to, size_t size) {
+        EXPECT_EQ(tensor->ReadData(xpcom::MutableByteSlice(static_cast<uint8_t*>(to), size)), Result::Ok);
+      };
+      // Two tokens and four experts. The second token has a tie, which the first of the experts wins.
+      const float scores[] = {0.0f, 2.0f, -1.0f, 1.0f, 3.0f, 0.5f, 3.0f, 3.0f};
+      auto ts = make(TensorDesc::Make2D(DataType::F32, 4, 2), scores);
+      const auto select = [&](SelectExpertsParams p, std::vector<int32_t>& ids, std::vector<float>& weights) {
+        xpcom::ComPtr<IComputeGraph> graph;
+        xpcom::ComPtr<ITensor> out_ids, out_weights;
+        EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+        auto ext = xpcom::QueryInterface<IExpertGraphExt>(graph.Get());
+        EXPECT_EQ(ext->SelectExperts(ts.Get(), &p, out_ids.Put(), out_weights.Put()), Result::Ok);
+        EXPECT_EQ(graph->Compile(), Result::Ok);
+        EXPECT_EQ(graph->Compute(), Result::Ok);
+        ids.resize(4);
+        weights.resize(4);
+        read(out_ids.Get(), ids.data(), 16);
+        read(out_weights.Get(), weights.data(), 16);
+      };
+      const auto expect_weights = [&](SelectExpertsParams p, const Vector& expected) {
+        std::vector<int32_t> ids;
+        std::vector<float> weights;
+        select(p, ids, weights);
+        EXPECT_TRUE(ids == (std::vector<int32_t>{1, 3, 0, 2}));
+        for (size_t i = 0; i < 4u; ++i) EXPECT_TRUE(std::fabs(weights[i] - expected[i]) < 1e-6);
+      };
+      const double all0 = 1.0 + std::exp(2.0) + std::exp(-1.0) + std::exp(1.0);
+      const double all1 = 3.0 * std::exp(3.0) + std::exp(0.5);
+      const double chosen0 = std::exp(2.0) + std::exp(1.0);
+      const auto sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+      SelectExpertsParams p{};
+      p.n_selected = 2;
+      expect_weights(p, {std::exp(2.0) / all0, std::exp(1.0) / all0, std::exp(3.0) / all1, std::exp(3.0) / all1});
+      p.normalize = 1;
+      p.scale = 2.0f;
+      expect_weights(p, {2.0 * std::exp(2.0) / chosen0, 2.0 * std::exp(1.0) / chosen0, 1.0, 1.0});
+      p.struct_size = offsetof(SelectExpertsParams, scale);
+      expect_weights(p, {std::exp(2.0) / chosen0, std::exp(1.0) / chosen0, 0.5, 0.5});
+      p.struct_size = sizeof(p);
+      p.normalize = 0;
+      p.scale = 1.0f;
+      p.gating = ExpertGating::SelectedSoftmax;
+      expect_weights(p, {std::exp(2.0) / chosen0, std::exp(1.0) / chosen0, 0.5, 0.5});
+      p.gating = ExpertGating::Sigmoid;
+      expect_weights(p, {sigmoid(2.0), sigmoid(1.0), sigmoid(3.0), sigmoid(3.0)});
+
+      // Matrices [2, 3, 4], with one input for each token, or one for each of its experts.
+      std::vector<float> matrices(24), inputs = {1.0f, -2.0f, 0.5f, 3.0f, -1.0f, 4.0f, 2.0f, 0.25f};
+      for (size_t i = 0; i < matrices.size(); ++i) matrices[i] = static_cast<float>(i * i % 17u) - 8.0f;
+      const int32_t chosen[] = {3, 0, 3, 2};
+      const float weights[] = {0.5f, 2.0f, -1.0f, 0.25f};
+      auto tm = make(TensorDesc::Make3D(DataType::F32, 2, 3, 4), matrices.data());
+      auto ti = make(TensorDesc::Make2D(DataType::I32, 2, 2), chosen);
+      auto tw = make(TensorDesc::Make2D(DataType::F32, 2, 2), weights);
+      for (uint32_t per_token : {1u, 2u}) {
+        auto tx = make(TensorDesc::Make3D(DataType::F32, 2, per_token, 2), inputs.data());
+        xpcom::ComPtr<IComputeGraph> graph;
+        xpcom::ComPtr<ITensor> product, sum, limited;
+        EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+        auto ext = xpcom::QueryInterface<IExpertGraphExt>(graph.Get());
+        EXPECT_EQ(ext->MulMatId(tm.Get(), tx.Get(), ti.Get(), product.Put()), Result::Ok);
+        EXPECT_EQ(ext->SumExperts(product.Get(), tw.Get(), sum.Put()), Result::Ok);
+        EXPECT_EQ(ext->Clamp(product.Get(), -3.0f, 5.0f, limited.Put()), Result::Ok);
+        EXPECT_EQ(graph->Compile(), Result::Ok);
+        EXPECT_EQ(graph->Compute(), Result::Ok);
+        std::vector<float> got(12), sums(6), clamped(12), expected_sums(6);
+        read(product.Get(), got.data(), 48);
+        read(sum.Get(), sums.data(), 24);
+        read(limited.Get(), clamped.data(), 48);
+        for (size_t job = 0; job < 4u; ++job) {
+          const float* x = inputs.data() + 2u * (per_token == 1u ? job / 2u : job);
+          for (size_t r = 0; r < 3u; ++r) {
+            const float* row = matrices.data() + 6u * static_cast<size_t>(chosen[job]) + 2u * r;
+            const float value = row[0] * x[0] + row[1] * x[1];
+            EXPECT_EQ(got[job * 3u + r], value);
+            EXPECT_EQ(clamped[job * 3u + r], std::clamp(value, -3.0f, 5.0f));
+            expected_sums[job / 2u * 3u + r] += value * weights[job];
+          }
+        }
+        EXPECT_TRUE(sums == expected_sums);
+      }
+
+      xpcom::ComPtr<IComputeGraph> graph;
+      EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+      auto ext = xpcom::QueryInterface<IExpertGraphExt>(graph.Get());
+      xpcom::ComPtr<ITensor> a, b;
+      p = {};
+      EXPECT_EQ(ext->SelectExperts(ts.Get(), &p, a.Put(), b.Put()), Result::ErrInvalidArg);  // none
+      p.n_selected = 5;
+      EXPECT_EQ(ext->SelectExperts(ts.Get(), &p, a.Put(), b.Put()), Result::ErrInvalidArg);
+      p.n_selected = 2;
+      p.gating = static_cast<ExpertGating>(9);
+      EXPECT_EQ(ext->SelectExperts(ts.Get(), &p, a.Put(), b.Put()), Result::ErrNotImplemented);
+      p = {};
+      p.struct_size = 0;
+      EXPECT_EQ(ext->SelectExperts(ts.Get(), &p, a.Put(), b.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->SelectExperts(ts.Get(), nullptr, a.Put(), b.Put()), Result::ErrInvalidPointer);
+      auto tx = make(TensorDesc::Make3D(DataType::F32, 2, 1, 2), inputs.data());
+      auto narrow = make(TensorDesc::Make3D(DataType::F32, 1, 1, 2), inputs.data());
+      EXPECT_EQ(ext->MulMatId(tm.Get(), narrow.Get(), ti.Get(), a.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->MulMatId(tm.Get(), tx.Get(), nullptr, a.Put()), Result::ErrInvalidPointer);
+      EXPECT_EQ(ext->SumExperts(tx.Get(), tw.Get(), a.Put()), Result::ErrInvalidArg);
+      EXPECT_EQ(ext->Clamp(tx.Get(), 1.0f, -1.0f, a.Put()), Result::ErrInvalidArg);
+      // An expert that does not exist.
+      const int32_t bad[] = {3, 0, 4, 2};
+      auto tb = make(TensorDesc::Make2D(DataType::I32, 2, 2), bad);
+      EXPECT_EQ(ext->MulMatId(tm.Get(), tx.Get(), tb.Get(), a.Put()), Result::Ok);
+      EXPECT_EQ(graph->Compile(), Result::Ok);
+      EXPECT_TRUE(xpcom::Failed(graph->Compute()));
     }
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);

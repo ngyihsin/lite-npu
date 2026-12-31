@@ -190,8 +190,7 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 
 class CpuComputeGraph final
     : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt,
-                               IDecoderGraphExt,
-                               IUnaryGraphExt> {
+                               IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt> {
  public:
   CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
       : device_(std::move(device)), pool_(pool) {}
@@ -314,19 +313,97 @@ class CpuComputeGraph final
   XPCOM_METHOD_IMPL(xpcom::Result) Unary(UnaryOp op, ITensor* x, ITensor** out_tensor) override {
     XPCOM_ENSURE_ARG_POINTER(x);
     XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    HtpOpDesc desc{};
     switch (op) {
       case UnaryOp::SiLU: return SiLU(x, out_tensor);
       case UnaryOp::Gelu: return GELU(x, out_tensor);
       case UnaryOp::Tanh: return Tanh(x, out_tensor);
-      case UnaryOp::GeluErf: break;
+      case UnaryOp::GeluErf: desc.opcode = HTP_OP_UNARY_GELU_ERF; break;
+      case UnaryOp::Sigmoid: desc.opcode = HTP_OP_UNARY_SIGMOID; break;
+      case UnaryOp::QuickGelu: desc.opcode = HTP_OP_UNARY_QUICK_GELU; break;
       default: return xpcom::Result::ErrNotImplemented;
     }
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
     XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SelectExperts(ITensor* scores,
+                                                 SelectExpertsParams* params,
+                                                 ITensor** out_ids,
+                                                 ITensor** out_weights) override {
+    XPCOM_ENSURE_ARG_POINTER(scores);
+    XPCOM_ENSURE_ARG_POINTER(params);
+    XPCOM_ENSURE_ARG_POINTER(out_ids);
+    XPCOM_ENSURE_ARG_POINTER(out_weights);
+    if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    SelectExpertsParams p{};
+    std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    if (p.gating > ExpertGating::SelectedSoftmax) return xpcom::Result::ErrNotImplemented;
+    TensorDesc sd{};
+    XPCOM_TRY(scores->GetDesc(&sd));
+    if (p.n_selected == 0u || p.n_selected > sd.ne[0]) return xpcom::Result::ErrInvalidArg;
+    xpcom::ComPtr<ITensor> ids;
+    xpcom::ComPtr<ITensor> weights;
+    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::I32, p.n_selected, sd.ne[1]), ids.Put()));
+    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, p.n_selected, sd.ne[1]), weights.Put()));
     HtpOpDesc desc{};
-    desc.opcode = HTP_OP_UNARY_GELU_ERF;
+    desc.opcode = HTP_OP_SELECT_EXPERTS;
+    desc.params[0] = static_cast<int32_t>(p.gating);
+    desc.params[1] = p.normalize != 0u ? 1 : 0;
+    desc.params[2] = PackFloatParam(p.scale);
+    RecordOpWithDesc(desc, {scores}, {ids.Get(), weights.Get()});
+    *out_ids = ids.Detach();
+    *out_weights = weights.Detach();
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) MulMatId(ITensor* weights,
+                                            ITensor* x,
+                                            ITensor* ids,
+                                            ITensor** out_tensor) override {
+    for (ITensor* t : {weights, x, ids}) XPCOM_ENSURE_ARG_POINTER(t);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc wd{}, xd{}, id{};
+    XPCOM_TRY(weights->GetDesc(&wd));
+    XPCOM_TRY(x->GetDesc(&xd));
+    XPCOM_TRY(ids->GetDesc(&id));
+    if (wd.ne[0] != xd.ne[0] || (xd.ne[1] != 1u && xd.ne[1] != id.ne[0]) || xd.ne[2] != id.ne[1]) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, 3, wd.ne[1], id.ne[0], id.ne[1], 1), out_tensor));
+    RecordOp(HTP_OP_MUL_MAT_ID, {weights, x, ids}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SumExperts(ITensor* x, ITensor* weights, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(weights);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{}, wd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    XPCOM_TRY(weights->GetDesc(&wd));
+    if (wd.ne[0] != xd.ne[1] || wd.ne[1] != xd.ne[2]) return xpcom::Result::ErrInvalidArg;
+    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[2]), out_tensor));
+    RecordOp(HTP_OP_SUM_EXPERTS, {x, weights}, {*out_tensor}, {});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Clamp(ITensor* x, float lowest, float highest, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    if (!(lowest <= highest)) return xpcom::Result::ErrInvalidArg;
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_CLAMP;
+    desc.params[0] = PackFloatParam(lowest);
+    desc.params[1] = PackFloatParam(highest);
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }
@@ -493,7 +570,11 @@ class CpuComputeGraph final
     desc.params[3] = static_cast<int32_t>(p.causal);
     desc.params[4] = static_cast<int32_t>(std::min<uint32_t>(p.window, INT32_MAX));
     desc.params[5] = PackFloatParam(p.soft_cap);
-    RecordOpWithDesc(desc, {q, k_cache, v_cache}, {*out_tensor});
+    if (p.sinks != nullptr) {
+      RecordOpWithDesc(desc, {q, k_cache, v_cache, p.sinks}, {*out_tensor});
+    } else {
+      RecordOpWithDesc(desc, {q, k_cache, v_cache}, {*out_tensor});
+    }
     return xpcom::Result::Ok;
   }
 
@@ -530,7 +611,11 @@ class CpuComputeGraph final
     desc.opcode = HTP_OP_FLASH_ATTN_RUNS;
     desc.params[0] = PackFloatParam(p.scale);
     desc.params[1] = PackFloatParam(p.soft_cap);
-    RecordOpWithDesc(desc, {q, k_cache, v_cache, runs, rows}, {*out_tensor});
+    if (p.sinks != nullptr) {
+      RecordOpWithDesc(desc, {q, k_cache, v_cache, runs, rows, p.sinks}, {*out_tensor});
+    } else {
+      RecordOpWithDesc(desc, {q, k_cache, v_cache, runs, rows}, {*out_tensor});
+    }
     return xpcom::Result::Ok;
   }
 
