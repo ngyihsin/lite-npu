@@ -185,6 +185,13 @@ constexpr Architecture Cohere2() {
   return a;
 }
 
+constexpr Architecture JinaBert2() {
+  Architecture a = Encoder("jina-bert-v2");
+  a.max_alibi_bias = 8.0f;
+  a.activation = Activation::Gelu;
+  return a;
+}
+
 constexpr Architecture ModernBert() {
   Architecture a = Encoder("modern-bert");
   a.pre_norms = true;
@@ -207,7 +214,7 @@ constexpr Architecture Recurrent(const char* name, Recurrence kind) {
 constexpr std::array kArchitectures = {
     Llama(),   Qwen("qwen2"), Qwen("qwen3"), Qwen2Moe(), Qwen3Moe(),      Olmoe(),  GptOss(),
     Gemma(),   Gemma2(),      Gemma3(),      Phi3(),     StarCoder2(),    GptNeoX(), Falcon(),
-    BitNet(),  CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"), ModernBert(),
+    BitNet(),  CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"), ModernBert(), JinaBert2(),
     Recurrent("mamba", Recurrence::Mamba), Recurrent("mamba2", Recurrence::Mamba2),
     Recurrent("rwkv7", Recurrence::Rwkv7),
 };

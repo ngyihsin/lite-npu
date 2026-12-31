@@ -17,6 +17,7 @@ struct Architecture {
   // In encoders: norms before the attention and the FFN, as in decoders, and a joint_gate. A window is then half before
   // the token and half after it.
   bool pre_norms = false;
+  float max_alibi_bias = 0.0f;  // in encoders: scores fall with the distance (ALiBi) instead of RoPE; 0 = RoPE
   Recurrence recurrence = Recurrence::None;  // if there is one, only the norms below apply
   bool neox_rope = false;
   bool scaled_embeddings = false;  // by sqrt(n_embd)

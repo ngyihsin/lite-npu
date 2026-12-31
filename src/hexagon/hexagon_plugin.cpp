@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
+#include "core/biased_attention_graph.hpp"
 #include "core/recurrent_graph.hpp"
 #include "hexagon/fastrpc_driver.hpp"
 #include "hexagon/htp_simulator.hpp"
@@ -278,7 +279,7 @@ class HexagonTensor final : public xpcom::Implements<HexagonTensor, ITensor> {
 class HexagonComputeGraph final
     : public xpcom::Implements<HexagonComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt,
                                IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt, IRowGraphExt,
-                               IRecurrentGraphExt> {
+                               IRecurrentGraphExt, IBiasedAttentionExt> {
  public:
   HexagonComputeGraph(xpcom::ComPtr<INpuDevice> device,
                       std::shared_ptr<HexagonSession> session)
@@ -799,6 +800,17 @@ class HexagonComputeGraph final
     return xpcom::Result::Ok;
   }
 
+  XPCOM_METHOD_IMPL(xpcom::Result) FlashAttentionAlibi(ITensor* q,
+                                                       ITensor* k_cache,
+                                                       ITensor* v_cache,
+                                                       ITensor* runs,
+                                                       ITensor* rows,
+                                                       ITensor* positions,
+                                                       AlibiParams* params,
+                                                       ITensor** out_tensor) override {
+    return core::AddFlashAttentionAlibi(*this, q, k_cache, v_cache, runs, rows, positions, params, out_tensor);
+  }
+
   XPCOM_METHOD_IMPL(xpcom::Result) Compile() override {
     ReleaseCmdBuffer();
     compiled_bufs_.clear();
@@ -873,7 +885,7 @@ class HexagonComputeGraph final
       if (do_hmx &&
           (copy.desc.opcode == HTP_OP_MUL_MAT || copy.desc.opcode == HTP_OP_MUL_MAT_ID ||
            copy.desc.opcode == HTP_OP_FLASH_ATTN ||
-           copy.desc.opcode == HTP_OP_FLASH_ATTN_RUNS)) {
+           copy.desc.opcode == HTP_OP_FLASH_ATTN_RUNS || copy.desc.opcode == HTP_OP_FLASH_ATTN_ALIBI)) {
         copy.desc.flags |= HTP_OPFLAG_USE_HMX;
       } else if (copy.desc.opcode != HTP_OP_NOP) {
         copy.desc.flags |= HTP_OPFLAG_USE_HVX;

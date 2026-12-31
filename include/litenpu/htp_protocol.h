@@ -96,6 +96,7 @@ enum HtpOpCode {
   HTP_OP_CAUSAL_CONV = 32,      // src: x, kernel, runs; dst: out, states
   HTP_OP_SELECTIVE_SCAN = 33,   // src: x, step, a, b, c, runs; dst: out, states
   HTP_OP_RWKV7_SCAN = 34,       // src: r, w, k, v, a and b joined by HTP_OP_JOIN_ROWS, runs; dst: out, states
+  HTP_OP_FLASH_ATTN_ALIBI = 35,  // src: q, k, v, runs [2, n_runs], rows [4, n_tokens], positions [n_rows]; params[0]: scale, [1]: max_bias
   HTP_OP_COUNT
 };
 

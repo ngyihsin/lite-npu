@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
+#include "core/biased_attention_graph.hpp"
 #include "core/recurrent_graph.hpp"
 #include "core/thread_pool.hpp"
 #include "qnn/qnn_engine.hpp"
@@ -192,7 +193,7 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 class CpuComputeGraph final
     : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt,
                                IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt, IRowGraphExt,
-                               IRecurrentGraphExt> {
+                               IRecurrentGraphExt, IBiasedAttentionExt> {
  public:
   CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
       : device_(std::move(device)), pool_(pool) {}
@@ -705,6 +706,17 @@ class CpuComputeGraph final
       RecordOpWithDesc(desc, {q, k_cache, v_cache, runs, rows}, {*out_tensor});
     }
     return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) FlashAttentionAlibi(ITensor* q,
+                                                       ITensor* k_cache,
+                                                       ITensor* v_cache,
+                                                       ITensor* runs,
+                                                       ITensor* rows,
+                                                       ITensor* positions,
+                                                       AlibiParams* params,
+                                                       ITensor** out_tensor) override {
+    return AddFlashAttentionAlibi(*this, q, k_cache, v_cache, runs, rows, positions, params, out_tensor);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Compile() override {
