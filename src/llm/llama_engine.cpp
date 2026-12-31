@@ -2916,7 +2916,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       llm::GgufFile gguf;
       std::string err;
       if (!llm::ParseGguf(gguf_bytes, gguf, &err)) {
-        return xpcom::Result::ErrInvalidArg;
+        return gguf.has_unknown_type ? xpcom::Result::ErrNotImplemented : xpcom::Result::ErrInvalidArg;
       }
       // The other files cannot be found from memory.
       if (llm::IsGgufShard(gguf)) return xpcom::Result::ErrInvalidArg;

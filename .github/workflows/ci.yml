@@ -165,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-real-gguf
-          key: real-gguf-v10-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia-moe-mamba2-rwkv7
+          key: real-gguf-v11-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia-moe-mamba2-rwkv7-modernbert-jina2-bitnet
       - name: Download and verify pinned GGUF models and llama.cpp reference binaries
         run: |
           set -euo pipefail
@@ -234,6 +234,15 @@ jobs:
           download_file \
             "https://huggingface.co/mradermacher/rwkv7-0.1B-g1-GGUF/resolve/f93aaafdb5ec6b7d2c4ad6928681de67090e7699/rwkv7-0.1B-g1.Q4_K_M.gguf" \
             "$CACHE_DIR/rwkv7-0.1B-g1.Q4_K_M.gguf"
+          download_file \
+            "https://huggingface.co/generalinference/granite-embedding-small-english-r2-GGUF/resolve/af326a10e703ae0527b45f12629548d472eaf4bd/granite-embedding-small-english-r2.Q8_0.gguf" \
+            "$CACHE_DIR/granite-embedding-small-english-r2.Q8_0.gguf"
+          download_file \
+            "https://huggingface.co/second-state/jina-embeddings-v2-small-en-GGUF/resolve/ce1d7885a6c52267f47f4793bc312ae5f71e8aca/jina-embeddings-v2-small-en-Q4_K_M.gguf" \
+            "$CACHE_DIR/jina-embeddings-v2-small-en-Q4_K_M.gguf"
+          download_file \
+            "https://huggingface.co/zerolimites/BitNet-TinyDialogues-1.58b/resolve/655f931b7a5d22d0257d1aecf7f5472d85bd131a/gguf/bitnet-tinydialogues-TQ2_0.gguf" \
+            "$CACHE_DIR/bitnet-tinydialogues-TQ2_0.gguf"
 
           # Verify SHA-256 checksums on every run (both fresh downloads and cache hits) before extracting or loading.
           (
@@ -255,6 +264,9 @@ jobs:
           c7aa6863f9a4b3cdf19716e2c95622dcbd3bd06989324bf1ac8e60486ef8e881  stories15M_MOE-Q8_0.gguf
           c5d91a0653794a159f19d60159c362b179b506a206be120f8b63f43013155839  mamba2-130m-hf-q8_0.gguf
           4b271491962023df90ef12d05d0020d0f0d569b80d2cb244ce9423673a2ec9a3  rwkv7-0.1B-g1.Q4_K_M.gguf
+          79d9cf69c434b67d2b6ce0a5aa95af1e528e077ac7a9b5654952c94ca6afad72  granite-embedding-small-english-r2.Q8_0.gguf
+          edcef618c79f2240e0550f791553d517eb4b03548b5f5e0240417385d5be11ca  jina-embeddings-v2-small-en-Q4_K_M.gguf
+          53b4f43754113fcad1078eea4b57b72bb00776d1535f67f39be7b1de4d184249  bitnet-tinydialogues-TQ2_0.gguf
           EOF
           )
 
@@ -507,6 +519,27 @@ jobs:
           unset LITENPU_DISABLE_INT8_ACT
           python3 scripts/verify_int8_accuracy.py "${common[@]}" "${story[@]}"
           rm -rf "$WORK_DIR"
+      # The matrices of the layers only have the values -1, 0 and 1 times a factor. The context has 128 tokens.
+      - name: Verify BitNet
+        if: matrix.part == 'models'
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP:-/tmp}/litenpu-bitnet"
+          mkdir -p "$WORK_DIR"
+          printf '%s' "User: Can you tell me a story about a little dog? Assistant: Once upon a time there was a small" \
+            " brown dog who liked to run in the park with his friends every day." > "$WORK_DIR/prompt.txt"
+          common=(
+            --litenpu-runner ./build/test_real_gguf
+            --llama-dir "${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+            --model "$HOME/.cache/litenpu-real-gguf/bitnet-tinydialogues-TQ2_0.gguf"
+            --reference-f32-dir "$WORK_DIR"
+          )
+          export LITENPU_DISABLE_INT8_ACT=1
+          python3 scripts/verify_real_gguf.py "${common[@]}" --prompt "User: Hello, how are you?" --tokens 24
+          python3 scripts/verify_int8_accuracy.py "${common[@]}" --prompt-file "$WORK_DIR/prompt.txt"
+          unset LITENPU_DISABLE_INT8_ACT
+          python3 scripts/verify_int8_accuracy.py "${common[@]}" --prompt-file "$WORK_DIR/prompt.txt"
+          rm -rf "$WORK_DIR"
       # These keep a state for each sequence instead of a KV cache.
       - name: Verify Mamba 2 and RWKV-7
         if: matrix.part == 'models'
@@ -558,6 +591,8 @@ jobs:
           verify Qwen3-Embedding-0.6B-Q8_0.gguf last 0.998
           verify bge-small-en-v1.5-q8_0.gguf cls 0.999
           verify nomic-embed-text-v1.5.Q4_K_M.gguf mean 0.996
+          verify granite-embedding-small-english-r2.Q8_0.gguf cls 0.999  # ModernBERT
+          verify jina-embeddings-v2-small-en-Q4_K_M.gguf mean 0.999
       - name: Verify the scores of rerankers against llama.cpp
         if: matrix.part == 'models'
         run: |

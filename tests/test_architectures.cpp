@@ -1186,6 +1186,25 @@ TEST_CASE(BadFilesOfOtherArchitecturesAreRefused) {
 
     EXPECT_EQ(load(SmallModel("cohere2", 2)), Result::ErrInvalidArg);  // no window
 
+    // Weights of a type that lite-npu does not know, such as i2_s, are not the same as a broken file.
+    {
+      const std::string name = "blk.0.attn_q.weight";
+      std::vector<uint8_t> gguf = llm::BuildSyntheticLlamaGguf(SmallModel("bitnet", 1));
+      const auto at = std::search(gguf.begin(), gguf.end(), name.begin(), name.end());
+      const auto type = at + static_cast<std::ptrdiff_t>(name.size() + sizeof(uint32_t) + 2u * sizeof(uint64_t));
+      ASSERT_TRUE(at != gguf.end() && *type == 0u);  // F32
+      *type = 36;
+      auto rt = sdk::AcquireRuntime();
+      auto dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+      Result hr = Result::Ok;
+      EXPECT_TRUE(sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr) == nullptr);
+      EXPECT_EQ(hr, Result::ErrNotImplemented);
+      gguf.resize(gguf.size() / 4u);
+      *type = 0;
+      EXPECT_TRUE(sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()), {}, &hr) == nullptr);
+      EXPECT_EQ(hr, Result::ErrInvalidArg);
+    }
+
     cfg = SmallModel("bitnet", 2);
     for (const char* name : {"blk.0.attn_sub_norm.weight", "blk.1.ffn_sub_norm.weight"}) {
       EXPECT_EQ(load_without(cfg, name), Result::ErrNotFound);

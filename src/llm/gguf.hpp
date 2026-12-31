@@ -88,6 +88,7 @@ struct GgufFile {
   std::vector<GgufRawKv> raw_kvs;  // every entry in file order, also those of types that metadata leaves out
   std::vector<GgufTensorInfo> tensors;
   std::unordered_map<std::string, size_t> tensor_index;
+  bool has_unknown_type = false;  // a tensor has a type that is not in DataType, so ParseGguf failed
 
   const GgufMetadataValue* FindMeta(const std::string& key) const;
   const GgufTensorInfo* FindTensor(const std::string& name) const;
