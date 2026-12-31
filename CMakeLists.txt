@@ -411,6 +411,7 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_samplers PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_architectures tests/test_architectures.cpp)
   target_link_libraries(test_architectures PRIVATE litenpu_gguf_tools)
+  set_tests_properties(test_architectures PROPERTIES TIMEOUT 180)  # slow with a sanitizer
   litenpu_add_test(test_recurrent tests/test_recurrent.cpp)
   target_link_libraries(test_recurrent PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_grammar tests/test_grammar.cpp)
