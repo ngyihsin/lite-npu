@@ -189,7 +189,7 @@ class CpuTensor final : public xpcom::Implements<CpuTensor, ITensor> {
 };
 
 class CpuComputeGraph final
-    : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt> {
+    : public xpcom::Implements<CpuComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt> {
  public:
   CpuComputeGraph(xpcom::ComPtr<INpuDevice> device, ThreadPool* pool)
       : device_(std::move(device)), pool_(pool) {}
@@ -278,6 +278,33 @@ class CpuComputeGraph final
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_RMS_NORM;
     desc.params[0] = PackFloatParam(eps);
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) LayerNorm(ITensor* x, float eps, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_LAYER_NORM;
+    desc.params[0] = PackFloatParam(eps);
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GELU(ITensor* x, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_UNARY_GELU;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }

@@ -15,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "llm/gguf.hpp"
@@ -43,10 +44,11 @@ void CopyCString(char* dst, size_t dst_size, const std::string& src) noexcept {
 }
 
 bool ArchitectureUsesNeoxRope(const std::string& arch) noexcept {
-  return arch == "qwen2" || arch == "qwen3";
+  return arch == "qwen2" || arch == "qwen3" || llm::IsEncoderArchitecture(arch);
 }
 
 struct LayerWeights {
+  // In encoders, the norms are after the attention and after the FFN.
   xpcom::ComPtr<ITensor> attn_norm;
   xpcom::ComPtr<ITensor> wq;
   xpcom::ComPtr<ITensor> wk;
@@ -64,6 +66,11 @@ struct LayerWeights {
   xpcom::ComPtr<ITensor> w_gate;
   xpcom::ComPtr<ITensor> w_up;
   xpcom::ComPtr<ITensor> w_down;
+  // Only in encoders. w_gate is not set in BERT.
+  xpcom::ComPtr<ITensor> attn_norm_bias;
+  xpcom::ComPtr<ITensor> ffn_norm_bias;
+  xpcom::ComPtr<ITensor> up_bias;
+  xpcom::ComPtr<ITensor> down_bias;
 };
 
 struct LoadedModelData {
@@ -74,6 +81,7 @@ struct LoadedModelData {
   float rope_freq_scale = 1.0f;
   uint32_t sliding_window = 0;  // positions each token attends to; 0 = all
   bool causal = true;
+  bool encoder = false;
   PoolingType pooling = PoolingType::None;
   bool rope_neox = false;
   bool tied_embeddings = false;
@@ -95,6 +103,11 @@ struct LoadedModelData {
   mutable JinjaTemplate jinja_with_tools;
   xpcom::ComPtr<ITensor> token_embd;
   xpcom::ComPtr<ITensor> rope_freqs;
+  // Only in encoders: what is added to the token embeddings (both optional), and the norm after that.
+  xpcom::ComPtr<ITensor> position_embd;
+  xpcom::ComPtr<ITensor> token_types;
+  xpcom::ComPtr<ITensor> embd_norm;
+  xpcom::ComPtr<ITensor> embd_norm_bias;
   std::vector<LayerWeights> layers;
   xpcom::ComPtr<ITensor> output_norm;
   xpcom::ComPtr<ITensor> output_weight;
@@ -160,6 +173,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       : model_(std::move(model)), params_(params), cells_(params.max_seq_len, size_t{2} * params.max_sequences) {}
 
   xpcom::Result InitKvCache() {
+    if (model_->encoder) return xpcom::Result::Ok;  // needs neither a cache nor logits
     const uint32_t head_dim = model_->head_dim;
     const uint32_t n_kv = model_->info.n_kv_heads;
     const uint32_t max_seq = std::max(params_.max_seq_len, 1u);
@@ -205,6 +219,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) EvalTokens(Int32Slice tokens) override {
+    if (model_->encoder) return xpcom::Result::ErrNotImplemented;
     if (tokens.Empty() || tokens.data == nullptr) {
       return xpcom::Result::ErrInvalidArg;
     }
@@ -228,6 +243,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   XPCOM_METHOD_IMPL(xpcom::Result) EvalBatch(BatchDesc* desc) override {
     XPCOM_ENSURE_ARG_POINTER(desc);
+    if (model_->encoder) return xpcom::Result::ErrNotImplemented;
     return Guard([&] {
       BatchDesc d{};
       std::vector<BatchToken> batch;
@@ -270,7 +286,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
     const PoolingType pooling = p.pooling == PoolingType::Default ? model_->pooling : p.pooling;
     if (pooling > PoolingType::Rank) return xpcom::Result::ErrInvalidArg;
-    if (pooling == PoolingType::Rank || !model_->causal) return xpcom::Result::ErrNotImplemented;
+    if (pooling == PoolingType::Rank || (!model_->causal && !model_->encoder)) return xpcom::Result::ErrNotImplemented;
     return Guard([&] {
       BatchDesc d{};
       std::vector<BatchToken> batch;
@@ -309,7 +325,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         }
         return xpcom::Result::Ok;
       };
-      {
+      if (model_->encoder) {
+        XPCOM_TRY(EvalTexts(batch, texts, add));
+      } else {
         Rollback free_cells(cells_);  // also after success
         XPCOM_TRY(EvalAll(batch, OutputKind::Hidden, add));
       }
@@ -387,6 +405,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetLogits(MutableFloatSlice out_logits) const override {
+    if (logits_.empty()) return xpcom::Result::ErrNotInitialized;
     if (out_logits.data == nullptr || out_logits.length < logits_.size()) {
       return xpcom::Result::ErrOutOfRange;
     }
@@ -599,6 +618,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   XPCOM_METHOD_IMPL(xpcom::Result) SaveState(xpcom::IBuffer** out_state) const override {
     XPCOM_ENSURE_ARG_POINTER(out_state);
     *out_state = nullptr;
+    if (model_->encoder) return xpcom::Result::ErrNotImplemented;
     try {
       StateHeader header{};
       const llm::KvCells::Sequence& s = cells_.Get(0);
@@ -627,6 +647,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) LoadState(xpcom::ByteSlice state) override {
+    if (model_->encoder) return xpcom::Result::ErrNotImplemented;
     // The data may come from a file anyone could have written, so check all of it before changing anything.
     if (state.data == nullptr || state.length < sizeof(StateHeader)) return xpcom::Result::ErrInvalidArg;
     try {
@@ -1065,13 +1086,179 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
     if (results) XPCOM_TRY(take(results.Get(), batch, outputs));
 
-    GraphProfileStats gstats{};
-    if (xpcom::Succeeded(graph->GetProfileStats(&gstats))) {
-      last_fused_ops_ += gstats.fused_node_count;
-      last_dsp_cycles_ += gstats.last_dsp_cycles;
+    AddGraphStats(graph.Get());
+    return xpcom::Result::Ok;
+  }
+
+  // Evaluates checked texts with an encoder, as many at a time as fit in a chunk.
+  xpcom::Result EvalTexts(std::vector<BatchToken>& batch, const std::vector<TextRange>& texts, const OutputFn& take) {
+    last_graphs_ = 0;
+    last_fused_ops_ = 0;
+    last_dsp_cycles_ = 0;
+    std::stable_sort(batch.begin(), batch.end(), [](const BatchToken& a, const BatchToken& b) { return a.seq < b.seq; });
+    const size_t limit = params_.max_ubatch_tokens > 0u ? params_.max_ubatch_tokens : batch.size();
+    std::vector<uint32_t> lengths;
+    for (const TextRange& text : texts) {
+      if (text.count > limit) return xpcom::Result::ErrOutOfRange;
+      if (text.count > 0u) lengths.push_back(text.count);
+    }
+    if (model_->position_embd) {
+      TensorDesc d{};
+      XPCOM_TRY(model_->position_embd->GetDesc(&d));
+      for (const BatchToken& t : batch) {
+        if (static_cast<uint32_t>(t.position) >= d.ne[1]) return xpcom::Result::ErrOutOfRange;
+      }
+    }
+    const BatchToken* at = batch.data();
+    for (size_t next = 0; next < lengths.size();) {
+      const size_t first = next;
+      uint32_t n_tok = 0;
+      while (next < lengths.size() && n_tok + lengths[next] <= limit) n_tok += lengths[next++];
+      XPCOM_TRY(EvalTextChunk(at, n_tok, lengths.data() + first, next - first, take));
+      at += n_tok;
+    }
+    return xpcom::Result::Ok;
+  }
+
+  // x * weight, plus the bias if there is one.
+  static xpcom::Result Project(
+      IComputeGraph* graph, ITensor* weight, ITensor* bias, ITensor* x, xpcom::ComPtr<ITensor>& out) {
+    if (bias == nullptr) return graph->MulMat(weight, x, out.Put());
+    xpcom::ComPtr<ITensor> product;
+    XPCOM_TRY(graph->MulMat(weight, x, product.Put()));
+    return graph->Add(product.Get(), bias, out.Put());
+  }
+
+  // The norm of a + b, or only of a.
+  xpcom::Result AddAndNorm(IComputeGraph* graph,
+                           IEncoderGraphExt* encoder,
+                           ITensor* a,
+                           ITensor* b,
+                           ITensor* weight,
+                           ITensor* bias,
+                           xpcom::ComPtr<ITensor>& out) const {
+    xpcom::ComPtr<ITensor> sum, norm, scaled;
+    if (b != nullptr) XPCOM_TRY(graph->Add(a, b, sum.Put()));
+    XPCOM_TRY(encoder->LayerNorm(b != nullptr ? sum.Get() : a, model_->info.rms_norm_eps, norm.Put()));
+    if (bias == nullptr) return graph->Mul(norm.Get(), weight, out.Put());
+    XPCOM_TRY(graph->Mul(norm.Get(), weight, scaled.Put()));
+    return graph->Add(scaled.Get(), bias, out.Put());
+  }
+
+  // Computes some whole texts, which follow each other.
+  xpcom::Result EvalTextChunk(
+      const BatchToken* batch, uint32_t n_tok, const uint32_t* lengths, size_t n_texts, const OutputFn& take) {
+    const ModelInfo& mi = model_->info;
+    const uint32_t head_dim = model_->head_dim;
+    INpuDevice* dev = model_->device.Get();
+    xpcom::ComPtr<IComputeGraph> graph;
+    XPCOM_TRY(dev->CreateGraph(graph.Put()));
+    auto lists = xpcom::QueryInterface<IBatchGraphExt>(graph.Get());
+    auto encoder = xpcom::QueryInterface<IEncoderGraphExt>(graph.Get());
+    if (!lists || !encoder) return xpcom::Result::ErrNotImplemented;
+    const auto upload = [&](const std::vector<int32_t>& values, TensorDesc desc, xpcom::ComPtr<ITensor>& out) {
+      XPCOM_TRY(graph->CreateNodeTensor(desc, out.Put()));
+      return out->WriteData(
+          xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(values.data()), values.size() * sizeof(int32_t)));
+    };
+
+    std::vector<int32_t> ids, position_list, outputs, run_list, row_list;
+    for (uint32_t i = 0; i < n_tok; ++i) {
+      ids.push_back(batch[i].id);
+      position_list.push_back(batch[i].position);
+      if (batch[i].output >= 0) outputs.push_back(static_cast<int32_t>(i));
+    }
+    // The keys and values of a text are one run, and all its tokens see all of it.
+    int32_t start = 0;
+    for (size_t text = 0; text < n_texts; ++text) {
+      const int32_t count = static_cast<int32_t>(lengths[text]);
+      run_list.insert(run_list.end(), {start, count});
+      for (int32_t i = 0; i < count; ++i) row_list.insert(row_list.end(), {static_cast<int32_t>(text), 0, count});
+      start += count;
+    }
+    xpcom::ComPtr<ITensor> tokens, positions, runs, rows;
+    XPCOM_TRY(upload(ids, TensorDesc::Make1D(DataType::I32, n_tok), tokens));
+    XPCOM_TRY(upload(position_list, TensorDesc::Make1D(DataType::I32, n_tok), positions));
+    XPCOM_TRY(upload(run_list, TensorDesc::Make2D(DataType::I32, 2, static_cast<uint32_t>(n_texts)), runs));
+    XPCOM_TRY(upload(row_list, TensorDesc::Make2D(DataType::I32, 3, n_tok), rows));
+
+    xpcom::ComPtr<ITensor> h;
+    XPCOM_TRY(graph->GetRows(model_->token_embd.Get(), tokens.Get(), h.Put()));
+    if (model_->token_types) {
+      // All tokens are of type 0, the first of two sentences.
+      xpcom::ComPtr<ITensor> zero, type, sum;
+      XPCOM_TRY(upload({0}, TensorDesc::Make1D(DataType::I32, 1), zero));
+      XPCOM_TRY(graph->GetRows(model_->token_types.Get(), zero.Get(), type.Put()));
+      XPCOM_TRY(graph->Add(h.Get(), type.Get(), sum.Put()));
+      h = std::move(sum);
+    }
+    xpcom::ComPtr<ITensor> place, embedded;
+    if (model_->position_embd) XPCOM_TRY(graph->GetRows(model_->position_embd.Get(), positions.Get(), place.Put()));
+    XPCOM_TRY(AddAndNorm(graph.Get(), encoder.Get(), h.Get(), place.Get(), model_->embd_norm.Get(),
+                         model_->embd_norm_bias.Get(), embedded));
+    h = std::move(embedded);
+
+    for (const LayerWeights& lw : model_->layers) {
+      xpcom::ComPtr<ITensor> q_flat, k_flat, v_flat, q, k, v;
+      XPCOM_TRY(Project(graph.Get(), lw.wq.Get(), lw.bq.Get(), h.Get(), q_flat));
+      XPCOM_TRY(Project(graph.Get(), lw.wk.Get(), lw.bk.Get(), h.Get(), k_flat));
+      XPCOM_TRY(Project(graph.Get(), lw.wv.Get(), lw.bv.Get(), h.Get(), v_flat));
+      const TensorDesc kv_shape = TensorDesc::Make3D(DataType::F32, head_dim, mi.n_kv_heads, n_tok);
+      XPCOM_TRY(MakeReshapedView(dev, q_flat.Get(), TensorDesc::Make3D(DataType::F32, head_dim, mi.n_heads, n_tok), q));
+      XPCOM_TRY(MakeReshapedView(dev, k_flat.Get(), kv_shape, k));
+      XPCOM_TRY(MakeReshapedView(dev, v_flat.Get(), kv_shape, v));
+      if (!model_->position_embd) {
+        xpcom::ComPtr<ITensor> q_rope, k_rope;
+        XPCOM_TRY(ApplyRoPE(graph.Get(), q.Get(), 0, positions.Get(), q_rope));
+        XPCOM_TRY(ApplyRoPE(graph.Get(), k.Get(), 0, positions.Get(), k_rope));
+        q = std::move(q_rope);
+        k = std::move(k_rope);
+      }
+
+      xpcom::ComPtr<ITensor> attn, attn_flat, attn_out, attended;
+      XPCOM_TRY(lists->FlashAttentionRuns(q.Get(), k.Get(), v.Get(), runs.Get(), rows.Get(), 0.0f, attn.Put()));
+      XPCOM_TRY(MakeReshapedView(
+          dev, attn.Get(), TensorDesc::Make2D(DataType::F32, head_dim * mi.n_heads, n_tok), attn_flat));
+      XPCOM_TRY(Project(graph.Get(), lw.wo.Get(), lw.bo.Get(), attn_flat.Get(), attn_out));
+      XPCOM_TRY(AddAndNorm(graph.Get(), encoder.Get(), h.Get(), attn_out.Get(), lw.attn_norm.Get(),
+                           lw.attn_norm_bias.Get(), attended));
+
+      xpcom::ComPtr<ITensor> up, active, down, next;
+      XPCOM_TRY(Project(graph.Get(), lw.w_up.Get(), lw.up_bias.Get(), attended.Get(), up));
+      if (lw.w_gate) {
+        xpcom::ComPtr<ITensor> gate, silu;
+        XPCOM_TRY(graph->MulMat(lw.w_gate.Get(), attended.Get(), gate.Put()));
+        XPCOM_TRY(graph->SiLU(gate.Get(), silu.Put()));
+        XPCOM_TRY(graph->Mul(silu.Get(), up.Get(), active.Put()));
+      } else {
+        XPCOM_TRY(encoder->GELU(up.Get(), active.Put()));
+      }
+      XPCOM_TRY(Project(graph.Get(), lw.w_down.Get(), lw.down_bias.Get(), active.Get(), down));
+      XPCOM_TRY(AddAndNorm(graph.Get(), encoder.Get(), attended.Get(), down.Get(), lw.ffn_norm.Get(),
+                           lw.ffn_norm_bias.Get(), next));
+      h = std::move(next);
+    }
+
+    xpcom::ComPtr<ITensor> results;
+    if (!outputs.empty()) {
+      xpcom::ComPtr<ITensor> indices;
+      XPCOM_TRY(upload(outputs, TensorDesc::Make1D(DataType::I32, static_cast<uint32_t>(outputs.size())), indices));
+      XPCOM_TRY(graph->GetRows(h.Get(), indices.Get(), results.Put()));
+    }
+    XPCOM_TRY(graph->Compile());
+    XPCOM_TRY(graph->Compute());
+    if (results) XPCOM_TRY(take(results.Get(), batch, outputs));
+    AddGraphStats(graph.Get());
+    return xpcom::Result::Ok;
+  }
+
+  void AddGraphStats(IComputeGraph* graph) {
+    GraphProfileStats stats{};
+    if (xpcom::Succeeded(graph->GetProfileStats(&stats))) {
+      last_fused_ops_ += stats.fused_node_count;
+      last_dsp_cycles_ += stats.last_dsp_cycles;
     }
     ++last_graphs_;
-    return xpcom::Result::Ok;
   }
 
   struct StateHeader {
@@ -1948,6 +2135,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
 
     auto data = std::make_shared<LoadedModelData>();
     data->device = device;
+    data->encoder = llm::IsEncoderArchitecture(arch);
 
     const auto* name_mv = gguf.FindMeta("general.name");
     const std::string name = (name_mv && name_mv->AsString()) ? *name_mv->AsString() : "unnamed";
@@ -1973,6 +2161,11 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
     }
     if (const auto* v = find_arch_meta("attention.layer_norm_rms_epsilon")) {
       data->info.rms_norm_eps = v->AsF32(1e-5f);
+    }
+    if (data->encoder) {
+      const auto* v = gguf.FindMeta(arch + ".attention.layer_norm_epsilon");
+      if (v == nullptr) return xpcom::Result::ErrInvalidArg;
+      data->info.rms_norm_eps = v->AsF32();
     }
     if (const auto* v = find_arch_meta("rope.freq_base")) {
       data->info.rope_freq_base = v->AsF32(10000.0f);
@@ -2110,6 +2303,60 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
 
     XPCOM_TRY(UploadTensor(target, *embd_ti, data->token_embd));
     data->layers.resize(data->info.n_layers);
+    if (data->encoder) {
+      if (gguf.FindTensor("dense_2.weight") != nullptr) return xpcom::Result::ErrNotImplemented;
+      if (arch == "bert") XPCOM_TRY(require_tensor("position_embd.weight", data->position_embd));
+      XPCOM_TRY(optional_tensor("token_types.weight", data->token_types));
+      XPCOM_TRY(require_tensor("token_embd_norm.weight", data->embd_norm));
+      XPCOM_TRY(optional_tensor("token_embd_norm.bias", data->embd_norm_bias));
+      const uint64_t q_rows = uint64_t{data->head_dim} * data->info.n_heads;
+      const uint64_t kv_rows = uint64_t{data->head_dim} * data->info.n_kv_heads;
+      for (uint32_t l = 0; l < data->info.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        LayerWeights& lw = data->layers[l];
+        // Some files have the three matrices as one, below each other.
+        for (const char* kind : {"weight", "bias"}) {
+          const bool bias = kind[0] == 'b';
+          const llm::GgufTensorInfo* joint = gguf.FindTensor(p + "attn_qkv." + kind);
+          uint64_t first = 0;
+          for (auto [name, rows, dst] : {std::tuple{"attn_q.", q_rows, bias ? &lw.bq : &lw.wq},
+                                         std::tuple{"attn_k.", kv_rows, bias ? &lw.bk : &lw.wk},
+                                         std::tuple{"attn_v.", kv_rows, bias ? &lw.bv : &lw.wv}}) {
+            if (joint == nullptr) {
+              XPCOM_TRY(bias ? optional_tensor(p + name + kind, *dst) : require_tensor(p + name + kind, *dst));
+              continue;
+            }
+            const size_t dim = bias ? 0u : 1u;
+            const uint64_t all = q_rows + 2u * kv_rows;
+            if (joint->ne[dim] != all || joint->ne[2] != 1u || joint->ne[3] != 1u ||
+                joint->ne[1] != (bias ? 1u : all) || (bias && joint->dtype != DataType::F32)) {
+              return xpcom::Result::ErrInvalidArg;
+            }
+            llm::GgufTensorInfo part = *joint;
+            const uint64_t row_bytes = joint->byte_size / all;
+            part.ne[dim] = rows;
+            part.byte_size = rows * row_bytes;
+            part.data_ptr += first * row_bytes;
+            first += rows;
+            XPCOM_TRY(UploadTensor(target, part, *dst));
+          }
+        }
+        XPCOM_TRY(require_tensor(p + "attn_output.weight", lw.wo));
+        XPCOM_TRY(optional_tensor(p + "attn_output.bias", lw.bo));
+        XPCOM_TRY(require_tensor(p + "attn_output_norm.weight", lw.attn_norm));
+        XPCOM_TRY(optional_tensor(p + "attn_output_norm.bias", lw.attn_norm_bias));
+        if (arch != "bert") XPCOM_TRY(require_tensor(p + "ffn_gate.weight", lw.w_gate));
+        XPCOM_TRY(require_tensor(p + "ffn_up.weight", lw.w_up));
+        XPCOM_TRY(optional_tensor(p + "ffn_up.bias", lw.up_bias));
+        XPCOM_TRY(require_tensor(p + "ffn_down.weight", lw.w_down));
+        XPCOM_TRY(optional_tensor(p + "ffn_down.bias", lw.down_bias));
+        XPCOM_TRY(require_tensor(p + "layer_output_norm.weight", lw.ffn_norm));
+        XPCOM_TRY(optional_tensor(p + "layer_output_norm.bias", lw.ffn_norm_bias));
+      }
+      auto model = xpcom::MakeComAs<IModel, LlamaModelImpl>(std::move(data));
+      *out_model = model.Detach();
+      return xpcom::Result::Ok;
+    }
     for (uint32_t l = 0; l < data->info.n_layers; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
       XPCOM_TRY(require_tensor(p + "attn_norm.weight", data->layers[l].attn_norm));

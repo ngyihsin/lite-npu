@@ -780,6 +780,191 @@ TEST_CASE(EmbedTextsFillsTheContext) {
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
 
+llm::SyntheticLlamaConfig EncoderConfig(const std::string& architecture) {
+  llm::SyntheticLlamaConfig cfg{};
+  cfg.architecture = architecture;
+  cfg.n_embd = kEmbd;
+  cfg.context_length = 12;
+  cfg.causal = false;
+  cfg.pooling_type = 1;
+  return cfg;
+}
+
+TEST_CASE(EncodersSeeTheWholeText) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      for (const char* architecture : {"bert", "nomic-bert"}) {
+        Model m(backend, EncoderConfig(architecture));
+        const std::vector<int32_t> a = {1, 5, 9, 13, 4}, b = {7, 19, 2}, c = {33};
+        Embedder e(m.model.Get(), 32, 3);
+        const auto tokens_of = [&](const std::vector<int32_t>& text) {
+          EXPECT_EQ(e.Embed(Of(text, 0, true), PoolingType::None, false), Result::Ok);
+          std::vector<std::vector<float>> out;
+          for (uint32_t i = 0; i < text.size(); ++i) out.push_back(e.OfToken(i));
+          return out;
+        };
+        const auto of_a = tokens_of(a);
+        // Every token depends on every other one, and on their order.
+        for (size_t i = 0; i < a.size(); ++i) {
+          auto changed = a;
+          changed[i] = 50;
+          const auto other = tokens_of(changed);
+          for (size_t k = 0; k < a.size(); ++k) EXPECT_TRUE(other[k] != of_a[k]);
+        }
+        EXPECT_TRUE(tokens_of({1, 9, 5, 13, 4})[0] != of_a[0]);
+
+        std::vector<double> mean(kEmbd);
+        for (const auto& t : of_a) {
+          for (size_t k = 0; k < mean.size(); ++k) mean[k] += t[k] / static_cast<double>(a.size());
+        }
+        EXPECT_EQ(e.Embed(Of(a, 0), PoolingType::Mean, false), Result::Ok);
+        EXPECT_TRUE(Near(e.Of(0), mean));
+        EXPECT_EQ(e.Embed(Of(a, 0), PoolingType::Cls, false), Result::Ok);
+        EXPECT_TRUE(e.Of(0) == of_a.front());
+        EXPECT_EQ(e.Embed(Of(a, 0), PoolingType::Last, false), Result::Ok);
+        EXPECT_TRUE(e.Of(0) == of_a.back());
+
+        // Mixed in one batch, whatever the size of the chunks.
+        sdk::Batch all;
+        for (size_t i = 0; i < a.size(); ++i) {
+          all.Add(a[i], 2);
+          if (i < b.size()) all.Add(b[i], 0);
+          if (i < c.size()) all.Add(c[i], 1);
+        }
+        for (PoolingType type : {PoolingType::Mean, PoolingType::Cls, PoolingType::Last}) {
+          std::vector<std::vector<float>> alone;
+          for (const auto& text : {b, c, a}) {
+            EXPECT_EQ(e.Embed(Of(text, 0), type), Result::Ok);
+            alone.push_back(e.Of(0));
+          }
+          for (uint32_t chunk : {5u, 6u, 8u, 0u}) {
+            Embedder other(m.model.Get(), 9, 3, chunk);
+            EXPECT_EQ(other.Embed(all, type), Result::Ok);
+            for (int32_t i = 0; i < 3; ++i) EXPECT_TRUE(other.Of(i) == alone[static_cast<size_t>(i)]);
+            EXPECT_EQ(other.c.Used(), 0u);
+          }
+        }
+        EXPECT_EQ(e.Embed(all, PoolingType::None, false), Result::Ok);  // the vectors keep the order of the batch
+        EXPECT_EQ(e.embed->GetTokenEmbedding(0, MutableFloatSlice()), Result::ErrNotFound);  // no mask, so no vector
+        sdk::Batch masked;
+        for (size_t i = 0; i < a.size(); ++i) {
+          masked.Add(a[i], 2, true);
+          if (i < b.size()) masked.Add(b[i], 0, false);
+        }
+        EXPECT_EQ(e.Embed(masked, PoolingType::None, false), Result::Ok);
+        EXPECT_TRUE(e.OfToken(0) == of_a[0] && e.OfToken(2) == of_a[1] && e.OfToken(7) == of_a[4]);
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(EncodersOnlyMakeEmbeddings) {
+  {
+    Model m(BackendKind::Cpu, EncoderConfig("bert"));
+    PoolingType pooling = PoolingType::Default;
+    Embedder e(m.model.Get(), 32, 2, 13);
+    EXPECT_EQ(e.embed->GetDefaultPooling(&pooling), Result::Ok);
+    EXPECT_TRUE(pooling == PoolingType::Mean);
+    EXPECT_EQ(e.Embed(Of({1, 2}, 0), PoolingType::Rank), Result::ErrNotImplemented);
+    EXPECT_EQ(e.c.EvalTokens({1, 2}), Result::ErrNotImplemented);
+    EXPECT_EQ(e.c.Eval(Of({1, 2}, 0)), Result::ErrNotImplemented);
+    EXPECT_EQ(e.c.Used(), 0u);
+    std::vector<float> logits(kVocab);
+    EXPECT_EQ(e.c.ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())), Result::ErrNotInitialized);
+    int32_t token = 0;
+    EXPECT_EQ(e.c.ctx->SampleNextToken({}, &token), Result::ErrNotInitialized);
+    xpcom::ComPtr<xpcom::IBuffer> buffer;
+    GenerationStats stats{};
+    const int32_t prompt[] = {1, 2};
+    EXPECT_EQ(e.c.ctx->Generate(Int32Slice(prompt, 2), {}, nullptr, buffer.Put(), &stats), Result::ErrNotImplemented);
+    EXPECT_EQ(e.c.cache->SaveState(buffer.Put()), Result::ErrNotImplemented);
+    const std::vector<uint8_t> state(100);
+    EXPECT_EQ(e.c.cache->LoadState(xpcom::ByteSlice(state.data(), state.size())), Result::ErrNotImplemented);
+    KvCacheStats cache{};
+    EXPECT_EQ(e.c.cache->GetKvCacheStats(&cache), Result::Ok);
+    EXPECT_EQ(cache.allocated_bytes, 0u);
+
+    // The model has 12 positions. A text also has to fit a chunk. A failure keeps the last result.
+    const std::vector<int32_t> longest(12, 3), too_long(13, 3);
+    EXPECT_EQ(e.Embed(Of(longest, 1), PoolingType::Last), Result::Ok);
+    const auto vector = e.Of(1);
+    EXPECT_EQ(e.Embed(Of(too_long, 1), PoolingType::Last), Result::ErrOutOfRange);
+    EXPECT_TRUE(e.Of(1) == vector);
+    EXPECT_EQ(Embedder(m.model.Get(), 32, 1, 11).Embed(Of(longest, 0), PoolingType::Last), Result::ErrOutOfRange);
+    Model rotary(BackendKind::Cpu, EncoderConfig("nomic-bert"));
+    EXPECT_EQ(Embedder(rotary.model.Get(), 32, 1).Embed(Of(too_long, 0), PoolingType::Last), Result::Ok);
+
+    std::vector<std::vector<float>> result;
+    EXPECT_EQ(sdk::EmbedTexts(e.c.ctx.Get(), nullptr, {"a"}, 1, {}, result), Result::ErrInvalidPointer);
+    EXPECT_EQ(sdk::EmbedTexts(e.c.ctx.Get(), m.model.Get(), {"a", "b", "ab"}, 2, {}, result), Result::Ok);
+    EXPECT_EQ(result.size(), size_t{3});
+
+    // One matrix for the queries, keys and values is the same as three.
+    for (uint32_t kv_heads : {4u, 2u}) {
+      auto cfg = EncoderConfig("nomic-bert");
+      cfg.n_kv_heads = kv_heads;
+      Model three(BackendKind::Cpu, cfg);
+      cfg.joint_qkv = true;
+      Model one(BackendKind::Cpu, cfg);
+      Embedder x(three.model.Get(), 32, 1), y(one.model.Get(), 32, 1);
+      EXPECT_EQ(x.Embed(Of({4, 8, 15}, 0), PoolingType::Mean), Result::Ok);
+      EXPECT_EQ(y.Embed(Of({4, 8, 15}, 0), PoolingType::Mean), Result::Ok);
+      EXPECT_TRUE(x.Of(0) == y.Of(0));
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(LayerNormAndGeluFollowTheirFormulas) {
+  {
+    for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+      Model m(backend);
+      Rng rng(5);
+      const uint32_t cols = 37, rows = 300;  // enough for more than one thread
+      std::vector<float> x(cols * rows);
+      for (float& v : x) v = static_cast<float>(rng.Below(20001) - 10000) / 1000.0f;
+      std::fill_n(x.begin(), cols, 2.5f);  // no variance
+      xpcom::ComPtr<IComputeGraph> graph;
+      EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
+      auto ext = xpcom::QueryInterface<IEncoderGraphExt>(graph.Get());
+      EXPECT_TRUE(ext != nullptr);
+      xpcom::ComPtr<ITensor> in, norm, exact, gelu;
+      EXPECT_EQ(graph->CreateNodeTensor(TensorDesc::Make2D(DataType::F32, cols, rows), in.Put()), Result::Ok);
+      EXPECT_EQ(in->WriteData(xpcom::ByteSlice(reinterpret_cast<const uint8_t*>(x.data()), x.size() * 4u)), Result::Ok);
+      EXPECT_EQ(ext->LayerNorm(nullptr, 0.0f, norm.Put()), Result::ErrInvalidPointer);
+      EXPECT_EQ(ext->GELU(in.Get(), nullptr), Result::ErrInvalidPointer);
+      EXPECT_EQ(ext->LayerNorm(in.Get(), 0.5f, norm.Put()), Result::Ok);
+      EXPECT_EQ(ext->LayerNorm(in.Get(), 0.0f, exact.Put()), Result::Ok);
+      EXPECT_EQ(ext->GELU(in.Get(), gelu.Put()), Result::Ok);
+      EXPECT_EQ(graph->Compile(), Result::Ok);
+      EXPECT_EQ(graph->Compute(), Result::Ok);
+      const auto read = [&](ITensor* t) {
+        std::vector<float> out(x.size());
+        EXPECT_EQ(t->ReadData(xpcom::MutableByteSlice(reinterpret_cast<uint8_t*>(out.data()), out.size() * 4u)), Result::Ok);
+        return out;
+      };
+      const auto n = read(norm.Get()), n0 = read(exact.Get()), g = read(gelu.Get());
+      bool ok = true;
+      for (uint32_t r = 0; r < rows; ++r) {
+        const float* v = x.data() + size_t{r} * cols;
+        const double mean = std::accumulate(v, v + cols, 0.0) / cols;
+        double variance = 0.0;
+        for (uint32_t c = 0; c < cols; ++c) variance += (v[c] - mean) * (v[c] - mean) / cols;
+        for (uint32_t c = 0; c < cols; ++c) {
+          const size_t i = size_t{r} * cols + c;
+          const double plain = variance > 0.0 ? (v[c] - mean) / std::sqrt(variance) : 0.0;
+          ok = ok && std::fabs(n[i] - (v[c] - mean) / std::sqrt(variance + 0.5)) < 1e-5 && std::fabs(n0[i] - plain) < 1e-5;
+          // The approximation is within 0.001 of the exact function.
+          ok = ok && std::fabs(g[i] - 0.5 * v[c] * std::erfc(-v[c] / std::sqrt(2.0))) < 1e-3;
+        }
+      }
+      EXPECT_TRUE(ok);
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
 TEST_CASE(EvalTokensStopsAtTheLastPosition) {
   {
     Model m;

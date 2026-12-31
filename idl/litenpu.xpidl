@@ -38,6 +38,7 @@ interface IModelLoaderExt;
 interface IBatchEvalExt;
 interface IBatchGraphExt;
 interface IEmbeddingExt;
+interface IEncoderGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -463,10 +464,11 @@ interface IBatchGraphExt : ISupports {
 [uuid("8f10a100-1111-4000-8000-000000000023")]
 interface IEmbeddingExt : ISupports {
   /// Evaluates whole texts, each with a sequence number of its own. The numbers only name the texts: the sequences of
-  /// IBatchEvalExt are neither used nor changed. The KV cache must have a free cell for each token, but only during the
-  /// call. logit_mask is only used without pooling, and says which tokens get a vector; null = all.
+  /// IBatchEvalExt are neither used nor changed. The context must have a free cell for each token, but only during the
+  /// call. In encoders such as BERT, each token sees the whole text, so a text can not be longer than
+  /// ContextExParams::max_ubatch_tokens or than the model supports. logit_mask is only used without pooling, and says which tokens get a vector; null = all.
   /// params may be null for the defaults. Fails with ErrInvalidArg if an argument is wrong, with ErrOutOfRange if there
-  /// are too few free cells, and with ErrNotImplemented for a pooling type that the model does not support.
+  /// are too few free cells or a text is too long, and with ErrNotImplemented for a pooling type that the model does not support.
   Result Embed(in BatchDesc* batch, in EmbeddingParams* params);
 
   /// The vector of a text of the last Embed that succeeded, with ModelInfo::n_embd values. Fails with ErrNotFound if
@@ -479,4 +481,14 @@ interface IEmbeddingExt : ISupports {
 
   /// What PoolingType::Default means for this model.
   Result GetDefaultPooling(out PoolingType out_pooling) const;
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph. What encoders such as BERT need besides the rest.
+[uuid("8f10a100-1111-4000-8000-000000000024")]
+interface IEncoderGraphExt : ISupports {
+  /// (x - mean) / sqrt(variance + eps) for each row of an F32 tensor. Mul and Add can apply the learned scale and bias.
+  Result LayerNorm(in ITensor* x, in float eps, out ITensor* out_tensor);
+
+  /// The Gaussian error linear unit of an F32 tensor, as approximated with tanh.
+  Result GELU(in ITensor* x, out ITensor* out_tensor);
 };

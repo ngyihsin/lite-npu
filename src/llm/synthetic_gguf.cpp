@@ -201,7 +201,44 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     std::memcpy(rf.bytes.data(), cfg.rope_freqs.data(), rf.bytes.size());
     tensors.push_back(std::move(rf));
   }
-  for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+  const bool bert = arch == "bert", encoder = bert || arch == "nomic-bert";
+  if (encoder) {
+    const auto add_norm = [&](const std::string& name) {
+      tensors.push_back(make_vec(name + ".weight", cfg.n_embd, 0.9f, false));
+      tensors.push_back(make_vec(name + ".bias", cfg.n_embd, 0.0f, true));
+    };
+    const auto add_layer = [&](const std::string& name, uint32_t cols, uint32_t rows) {
+      tensors.push_back(make_matrix(name + ".weight", cols, rows, cfg.weight_type));
+      if (bert) tensors.push_back(make_vec(name + ".bias", rows, 0.0f, true));
+    };
+    tensors.push_back(make_matrix("token_types.weight", cfg.n_embd, 2, DataType::F32));
+    if (bert) tensors.push_back(make_matrix("position_embd.weight", cfg.n_embd, cfg.context_length, DataType::F32));
+    add_norm("token_embd_norm");
+    for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+      const std::string p = "blk." + std::to_string(l) + ".";
+      if (cfg.joint_qkv) {
+        // The same weights as in three matrices.
+        RawTensor joint = make_matrix(p + "attn_qkv.weight", cfg.n_embd, cfg.n_embd, cfg.weight_type);
+        for (int i = 0; i < 2; ++i) {
+          const RawTensor part = make_matrix("", cfg.n_embd, kv_dim, cfg.weight_type);
+          joint.bytes.insert(joint.bytes.end(), part.bytes.begin(), part.bytes.end());
+          joint.ne[1] += kv_dim;
+        }
+        tensors.push_back(std::move(joint));
+      } else {
+        add_layer(p + "attn_q", cfg.n_embd, cfg.n_embd);
+        add_layer(p + "attn_k", cfg.n_embd, kv_dim);
+        add_layer(p + "attn_v", cfg.n_embd, kv_dim);
+      }
+      add_layer(p + "attn_output", cfg.n_embd, cfg.n_embd);
+      add_norm(p + "attn_output_norm");
+      if (!bert) add_layer(p + "ffn_gate", cfg.n_embd, cfg.n_ff);
+      add_layer(p + "ffn_up", cfg.n_embd, cfg.n_ff);
+      add_layer(p + "ffn_down", cfg.n_ff, cfg.n_embd);
+      add_norm(p + "layer_output_norm");
+    }
+  }
+  for (uint32_t l = 0; l < cfg.n_layers && !encoder; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     tensors.push_back(make_vec(p + "attn_norm.weight", cfg.n_embd, 1.0f, false));
     tensors.push_back(make_matrix(p + "attn_q.weight", cfg.n_embd, cfg.n_embd, cfg.weight_type));
@@ -222,8 +259,8 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     tensors.push_back(make_matrix(p + "ffn_up.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
     tensors.push_back(make_matrix(p + "ffn_down.weight", cfg.n_ff, cfg.n_embd, cfg.weight_type));
   }
-  tensors.push_back(make_vec("output_norm.weight", cfg.n_embd, 1.0f, false));
-  if (!cfg.tied_embeddings) {
+  if (!encoder) tensors.push_back(make_vec("output_norm.weight", cfg.n_embd, 1.0f, false));
+  if (!cfg.tied_embeddings && !encoder) {
     tensors.push_back(make_matrix("output.weight", cfg.n_embd, vocab_size, cfg.weight_type));
   }
 
@@ -259,7 +296,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   ++n_kv;
   w.WriteKvU32(arch + ".attention.head_count_kv", cfg.n_kv_heads);
   ++n_kv;
-  w.WriteKvF32(arch + ".attention.layer_norm_rms_epsilon", cfg.rms_norm_eps);
+  w.WriteKvF32(arch + (encoder ? ".attention.layer_norm_epsilon" : ".attention.layer_norm_rms_epsilon"), cfg.rms_norm_eps);
   ++n_kv;
   w.WriteKvF32(arch + ".rope.freq_base", cfg.rope_freq_base);
   ++n_kv;

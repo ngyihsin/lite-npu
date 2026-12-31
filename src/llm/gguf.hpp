@@ -146,6 +146,9 @@ uint32_t GgmlTypeOf(DataType dt) noexcept;
 // True for the values of general.architecture that can be run.
 bool IsSupportedArchitecture(const std::string& arch) noexcept;
 
+// True for those in which each token sees the whole text. They only make embeddings.
+bool IsEncoderArchitecture(const std::string& arch) noexcept;
+
 // True for one file of a model that is split over several.
 bool IsGgufShard(const GgufFile& gguf);
 

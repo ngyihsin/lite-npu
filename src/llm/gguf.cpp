@@ -599,7 +599,11 @@ bool MappedFile::Lock() const noexcept {
 uint32_t GgmlTypeOf(DataType dt) noexcept { return ToGgmlType(dt); }
 
 bool IsSupportedArchitecture(const std::string& arch) noexcept {
-  return arch == "llama" || arch == "qwen2" || arch == "qwen3";
+  return arch == "llama" || arch == "qwen2" || arch == "qwen3" || IsEncoderArchitecture(arch);
+}
+
+bool IsEncoderArchitecture(const std::string& arch) noexcept {
+  return arch == "bert" || arch == "nomic-bert";
 }
 
 bool IsGgufShard(const GgufFile& gguf) {

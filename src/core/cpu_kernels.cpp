@@ -378,6 +378,50 @@ HtpStatus ExecSiLU(const KernelTensorView& x, const KernelTensorView& out) {
   return HTP_STATUS_OK;
 }
 
+// (x - mean) / sqrt(variance + eps) for each row.
+HtpStatus ExecLayerNorm(const KernelTensorView& x, float eps, const KernelTensorView& out, ThreadPool* pool) {
+  if (!IsContiguousF32(x) || !IsContiguousF32(out) || !SameShape(x, out) || x.data == nullptr ||
+      out.data == nullptr || x.ne[0] == 0u || !(eps >= 0.0f)) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const uint32_t cols = x.ne[0];
+  const auto* px = static_cast<const float*>(x.data);
+  auto* po = static_cast<float*>(out.data);
+  ParallelFor(pool, ElementCount(x) / cols, MinChunkItems(static_cast<double>(cols)), [&](size_t begin, size_t end) {
+    for (size_t r = begin; r < end; ++r) {
+      const float* xr = px + r * cols;
+      float* yr = po + r * cols;
+      double sum = 0.0;
+      for (uint32_t c = 0; c < cols; ++c) sum += double{xr[c]};
+      const double mean = sum / cols;
+      double squares = 0.0;
+      for (uint32_t c = 0; c < cols; ++c) squares += (xr[c] - mean) * (xr[c] - mean);
+      const double root = std::sqrt(squares / cols + double{eps});
+      const double scale = root > 0.0 ? 1.0 / root : 0.0;
+      for (uint32_t c = 0; c < cols; ++c) yr[c] = static_cast<float>((xr[c] - mean) * scale);
+    }
+  });
+  return HTP_STATUS_OK;
+}
+
+// The approximation with tanh, which is what llama.cpp uses for BERT.
+HtpStatus ExecGelu(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool) {
+  if (!IsContiguousF32(x) || !IsContiguousF32(out) || !SameShape(x, out) || x.data == nullptr ||
+      out.data == nullptr) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* px = static_cast<const float*>(x.data);
+  auto* po = static_cast<float*>(out.data);
+  ParallelFor(pool, ElementCount(out), MinChunkItems(5.0), [&](size_t begin, size_t end) {
+    constexpr float kRootOf2OverPi = 0.79788456f;
+    for (size_t i = begin; i < end; ++i) {
+      const float v = px[i];
+      po[i] = 0.5f * v * (1.0f + std::tanh(kRootOf2OverPi * v * (1.0f + 0.044715f * v * v)));
+    }
+  });
+  return HTP_STATUS_OK;
+}
+
 HtpStatus ExecSwiGlu(const KernelTensorView& gate,
                      const KernelTensorView& up,
                      const KernelTensorView& out,
@@ -911,6 +955,12 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_UNARY_SILU:
         if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecSiLU(srcs[0], dsts[0]);
+      case HTP_OP_LAYER_NORM:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecLayerNorm(srcs[0], UnpackFloatParam(op.params[0]), dsts[0], pool);
+      case HTP_OP_UNARY_GELU:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecGelu(srcs[0], dsts[0], pool);
       case HTP_OP_GLU_SWIGLU:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecSwiGlu(srcs[0], srcs[1], dsts[0], pool);

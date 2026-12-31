@@ -26,6 +26,7 @@
 #include "core/quant.hpp"
 #include "core/thread_pool.hpp"
 #include "litenpu/sdk.hpp"
+#include "llm/gguf.hpp"
 #include "llm/synthetic_gguf.hpp"
 
 namespace {
@@ -292,11 +293,16 @@ int RunEmbedding(litenpu::IModel* model,
                                                          std::min<size_t>(total, 4096u)));
   }
   cparams.max_sequences = static_cast<uint32_t>(std::min<size_t>(texts.size(), 64u));
+  ModelInfo info{};
+  if (xpcom::Succeeded(model->GetModelInfo(&info)) && llm::IsEncoderArchitecture(info.architecture)) {
+    // These need a whole text at once.
+    const size_t longest = *std::max_element(lengths.begin(), lengths.end());
+    cparams.max_ubatch_tokens = std::max(cparams.max_ubatch_tokens, static_cast<uint32_t>(longest));
+  }
   xpcom::Result hr = xpcom::Result::Ok;
   auto ctx = sdk::CreateContextEx(model, cparams, &hr);
   auto embed = xpcom::QueryInterface<IEmbeddingExt>(ctx.Get());
-  ModelInfo info{};
-  if (!embed || xpcom::Failed(model->GetModelInfo(&info))) {
+  if (!embed) {
     std::cerr << "Failed to create context: " << xpcom::ResultToString(hr) << "\n";
     return 1;
   }
@@ -321,7 +327,7 @@ int RunEmbedding(litenpu::IModel* model,
     for (size_t i = 0; i < result.size(); ++i) vectors[i].push_back(std::move(result[i]));
   }
   if (hr == xpcom::Result::ErrOutOfRange) {
-    std::cerr << "A text is too long. Use a larger --ctx-len.\n";
+    std::cerr << "A text is too long for the model or for --ctx-len.\n";
     return 1;
   }
   if (xpcom::Failed(hr)) {
@@ -1153,6 +1159,11 @@ int main(int argc, char** argv) {
     if (embedding) {
       if (prompts.empty()) prompts.push_back(prompt);
       return RunEmbedding(model.Get(), cparams, prompts, embedding_params, embedding_output);
+    }
+
+    if (llm::IsEncoderArchitecture(mi.architecture)) {
+      std::cerr << "This model does not write text. Use --embedding.\n";
+      return 1;
     }
 
     auto ctx = sdk::CreateContextEx(model.Get(), cparams, &hr);
