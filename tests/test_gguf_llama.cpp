@@ -744,7 +744,7 @@ TEST_CASE(UnsupportedArchitectureAndRopeScalingRejected) {
     auto cpu_dev = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
     ASSERT_TRUE(cpu_dev != nullptr);
 
-    const char* bad_archs[] = {"gemma3n", "phi3", "unknown_arch"};
+    const char* bad_archs[] = {"gemma3n", "phi2", "unknown_arch"};
     for (const char* arch : bad_archs) {
       llm::SyntheticLlamaConfig cfg{};
       cfg.architecture = arch;

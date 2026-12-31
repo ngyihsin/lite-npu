@@ -131,16 +131,19 @@ HtpStatus ExecBinary(const KernelTensorView& a,
     });
     return HTP_STATUS_OK;
   }
-  // Fast broadcast path: F32 bias add/mul along ne[0] (e.g. Qwen2 QKV biases).
+  // Fast broadcast path: whole rows of F32 values, such as biases and the weights of norms.
   if (IsContiguousF32(a) && IsContiguousF32(out) && SameShape(a, out) &&
-      b.dtype == DataType::F32 && b.ne[0] == out.ne[0] &&
-      b.ne[1] == 1 && b.ne[2] == 1 && b.ne[3] == 1) {
+      IsContiguousF32(b) && b.ne[0] == out.ne[0]) {
     const uint32_t cols = out.ne[0];
     const uint32_t rows = out.ne[1] * out.ne[2] * out.ne[3];
     const auto* pa = static_cast<const float*>(a.data);
-    const auto* pb = static_cast<const float*>(b.data);
+    const auto* b_rows = static_cast<const float*>(b.data);
     auto* po = static_cast<float*>(out.data);
     for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t b1 = r % out.ne[1] % b.ne[1];
+      const uint32_t b2 = r / out.ne[1] % out.ne[2] % b.ne[2];
+      const uint32_t b3 = r / out.ne[1] / out.ne[2] % b.ne[3];
+      const float* pb = b_rows + ((size_t{b3} * b.ne[2] + b2) * b.ne[1] + b1) * cols;
       const float* ar = pa + static_cast<size_t>(r) * cols;
       float* orow = po + static_cast<size_t>(r) * cols;
       if (is_mul) {
@@ -431,6 +434,20 @@ HtpStatus ExecGelu(const KernelTensorView& x, const KernelTensorView& out, Threa
       const float v = px[i];
       po[i] = 0.5f * v * (1.0f + std::tanh(kRootOf2OverPi * v * (1.0f + 0.044715f * v * v)));
     }
+  });
+  return HTP_STATUS_OK;
+}
+
+HtpStatus ExecGeluErf(const KernelTensorView& x, const KernelTensorView& out, ThreadPool* pool) {
+  if (!IsContiguousF32(x) || !IsContiguousF32(out) || !SameShape(x, out) || x.data == nullptr ||
+      out.data == nullptr) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
+  const auto* px = static_cast<const float*>(x.data);
+  auto* po = static_cast<float*>(out.data);
+  ParallelFor(pool, ElementCount(out), MinChunkItems(5.0), [&](size_t begin, size_t end) {
+    constexpr float kRootOfHalf = 0.70710678f;
+    for (size_t i = begin; i < end; ++i) po[i] = 0.5f * px[i] * (1.0f + std::erf(kRootOfHalf * px[i]));
   });
   return HTP_STATUS_OK;
 }
@@ -981,6 +998,9 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_UNARY_TANH:
         if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecTanh(srcs[0], dsts[0], pool);
+      case HTP_OP_UNARY_GELU_ERF:
+        if (n_srcs < 1 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecGeluErf(srcs[0], dsts[0], pool);
       case HTP_OP_GLU_SWIGLU:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecSwiGlu(srcs[0], srcs[1], dsts[0], pool);

@@ -77,6 +77,7 @@ enum HtpOpCode {
   HTP_OP_LAYER_NORM = 17,       // src: x; params[0]: eps
   HTP_OP_UNARY_GELU = 18,       // src: x
   HTP_OP_UNARY_TANH = 19,       // src: x
+  HTP_OP_UNARY_GELU_ERF = 20,   // src: x
   HTP_OP_COUNT
 };
 

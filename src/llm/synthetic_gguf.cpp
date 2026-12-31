@@ -168,7 +168,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     return t;
   };
 
-  auto make_vec = [&](const std::string& name, uint32_t len, float value, bool random_bias) {
+  auto make_vec = [&](const std::string& name, uint32_t len, float value, bool random_bias, float spread = 0.05f) {
     RawTensor t;
     t.name = name;
     t.n_dims = 1;
@@ -177,7 +177,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     t.bytes.resize(len * sizeof(float));
     auto* p = reinterpret_cast<float*>(t.bytes.data());
     if (random_bias) {
-      std::normal_distribution<float> dist(0.0f, 0.05f);
+      std::normal_distribution<float> dist(0.0f, spread);
       for (uint32_t i = 0; i < len; ++i) {
         p[i] = dist(rng);
       }
@@ -196,16 +196,32 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
 
   std::vector<RawTensor> tensors;
   tensors.push_back(make_matrix("token_embd.weight", cfg.n_embd, vocab_size, cfg.weight_type));
-  if (!cfg.rope_freqs.empty()) {
+  for (const auto& [name, factors] : {std::pair{"rope_freqs.weight", &cfg.rope_freqs},
+                                      std::pair{"rope_factors_long.weight", &cfg.long_rope_factors},
+                                      std::pair{"rope_factors_short.weight", &cfg.short_rope_factors}}) {
+    if (factors->empty()) continue;
     RawTensor rf;
-    rf.name = "rope_freqs.weight";
+    rf.name = name;
     rf.n_dims = 1;
-    rf.ne[0] = cfg.rope_freqs.size();
+    rf.ne[0] = factors->size();
     rf.dtype = DataType::F32;
-    rf.bytes.resize(cfg.rope_freqs.size() * sizeof(float));
-    std::memcpy(rf.bytes.data(), cfg.rope_freqs.data(), rf.bytes.size());
+    rf.bytes.resize(factors->size() * sizeof(float));
+    std::memcpy(rf.bytes.data(), factors->data(), rf.bytes.size());
     tensors.push_back(std::move(rf));
   }
+  // The same weights as in three matrices.
+  const auto add_joint_qkv = [&](const std::string& p, uint32_t q_rows) {
+    RawTensor joint = make_matrix(p + "attn_qkv.weight", cfg.n_embd, q_rows, cfg.weight_type);
+    for (int i = 0; i < 2; ++i) {
+      const RawTensor part = make_matrix("", cfg.n_embd, kv_dim, cfg.weight_type);
+      joint.bytes.insert(joint.bytes.end(), part.bytes.begin(), part.bytes.end());
+      joint.ne[1] += kv_dim;
+    }
+    tensors.push_back(std::move(joint));
+  };
+  const bool cohere = arch == "command-r" || arch == "cohere2";
+  const bool norm_biases = arch == "gptneox" || arch == "falcon" || arch == "starcoder2";
+  const bool all_biases = arch == "gptneox" || arch == "starcoder2";
   const bool bert = arch == "bert", encoder = bert || arch == "nomic-bert";
   if (encoder) {
     const auto add_norm = [&](const std::string& name) {
@@ -226,14 +242,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     for (uint32_t l = 0; l < cfg.n_layers; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
       if (cfg.joint_qkv) {
-        // The same weights as in three matrices.
-        RawTensor joint = make_matrix(p + "attn_qkv.weight", cfg.n_embd, cfg.n_embd, cfg.weight_type);
-        for (int i = 0; i < 2; ++i) {
-          const RawTensor part = make_matrix("", cfg.n_embd, kv_dim, cfg.weight_type);
-          joint.bytes.insert(joint.bytes.end(), part.bytes.begin(), part.bytes.end());
-          joint.ne[1] += kv_dim;
-        }
-        tensors.push_back(std::move(joint));
+        add_joint_qkv(p, cfg.n_embd);
       } else {
         add_layer(p + "attn_q", cfg.n_embd, cfg.n_embd);
         add_layer(p + "attn_k", cfg.n_embd, kv_dim);
@@ -247,38 +256,63 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
       add_norm(p + "layer_output_norm");
     }
   }
-  const auto add_rms_norm = [&](const std::string& name, uint32_t len) {
-    tensors.push_back(make_vec(name, len, 1.0f, cfg.random_norms));
+  const auto add_rms_norm = [&](const std::string& name, uint32_t len, uint32_t rows = 1) {
+    tensors.push_back(make_vec(name, len * rows, 1.0f, cfg.random_norms));
+    if (rows != 1u) {
+      tensors.back().n_dims = 2;
+      tensors.back().ne[0] = len;
+      tensors.back().ne[1] = rows;
+    }
     if (!cfg.random_norms) return;
     auto* p = reinterpret_cast<float*>(tensors.back().bytes.data());
-    for (uint32_t i = 0; i < len; ++i) p[i] = 1.0f + 5.0f * p[i];
+    for (uint32_t i = 0; i < len * rows; ++i) p[i] = 1.0f + 5.0f * p[i];
+  };
+  // A norm over n_embd values, and the bias of a matrix, for the architectures with biases.
+  const auto add_norm = [&](const std::string& name) {
+    add_rms_norm(name + ".weight", cfg.n_embd);
+    if (norm_biases) tensors.push_back(make_vec(name + ".bias", cfg.n_embd, 0.0f, true, cfg.bias_spread));
+  };
+  const auto add_bias = [&](const std::string& name, uint32_t len) {
+    if (all_biases) tensors.push_back(make_vec(name + ".bias", len, 0.0f, true, cfg.bias_spread));
   };
   for (uint32_t l = 0; l < cfg.n_layers && !encoder; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
-    add_rms_norm(p + "attn_norm.weight", cfg.n_embd);
-    tensors.push_back(make_matrix(p + "attn_q.weight", cfg.n_embd, q_dim, cfg.weight_type));
-    tensors.push_back(make_matrix(p + "attn_k.weight", cfg.n_embd, kv_dim, cfg.weight_type));
-    tensors.push_back(make_matrix(p + "attn_v.weight", cfg.n_embd, kv_dim, cfg.weight_type));
-    if (cfg.attention_biases) {
-      tensors.push_back(make_vec(p + "attn_q.bias", q_dim, 0.0f, true));
-      tensors.push_back(make_vec(p + "attn_k.bias", kv_dim, 0.0f, true));
-      tensors.push_back(make_vec(p + "attn_v.bias", kv_dim, 0.0f, true));
+    add_norm(p + "attn_norm");
+    if (cfg.second_attention_norm) add_norm(p + "attn_norm_2");
+    if (cfg.joint_qkv) {
+      add_joint_qkv(p, q_dim);
+      add_bias(p + "attn_qkv", q_dim + 2u * kv_dim);
+    } else {
+      tensors.push_back(make_matrix(p + "attn_q.weight", cfg.n_embd, q_dim, cfg.weight_type));
+      tensors.push_back(make_matrix(p + "attn_k.weight", cfg.n_embd, kv_dim, cfg.weight_type));
+      tensors.push_back(make_matrix(p + "attn_v.weight", cfg.n_embd, kv_dim, cfg.weight_type));
+    }
+    if (cfg.attention_biases || (all_biases && !cfg.joint_qkv)) {
+      tensors.push_back(make_vec(p + "attn_q.bias", q_dim, 0.0f, true, cfg.bias_spread));
+      tensors.push_back(make_vec(p + "attn_k.bias", kv_dim, 0.0f, true, cfg.bias_spread));
+      tensors.push_back(make_vec(p + "attn_v.bias", kv_dim, 0.0f, true, cfg.bias_spread));
     }
     if (cfg.qk_norm) {
-      add_rms_norm(p + "attn_q_norm.weight", head_dim);
-      add_rms_norm(p + "attn_k_norm.weight", head_dim);
+      add_rms_norm(p + "attn_q_norm.weight", head_dim, cohere ? cfg.n_heads : 1u);
+      add_rms_norm(p + "attn_k_norm.weight", head_dim, cohere ? cfg.n_kv_heads : 1u);
     }
     tensors.push_back(make_matrix(p + "attn_output.weight", q_dim, cfg.n_embd, cfg.weight_type));
+    add_bias(p + "attn_output", cfg.n_embd);
     if (arch == "gemma2" || arch == "gemma3") {
       add_rms_norm(p + "post_attention_norm.weight", cfg.n_embd);
       add_rms_norm(p + "post_ffw_norm.weight", cfg.n_embd);
     }
-    add_rms_norm(p + "ffn_norm.weight", cfg.n_embd);
-    tensors.push_back(make_matrix(p + "ffn_gate.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
-    tensors.push_back(make_matrix(p + "ffn_up.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
+    if (!cohere && arch != "falcon") add_norm(p + "ffn_norm");
+    const bool joint_gate = arch == "phi3";
+    if (!joint_gate && !norm_biases) {
+      tensors.push_back(make_matrix(p + "ffn_gate.weight", cfg.n_embd, cfg.n_ff, cfg.weight_type));
+    }
+    tensors.push_back(make_matrix(p + "ffn_up.weight", cfg.n_embd, joint_gate ? 2u * cfg.n_ff : cfg.n_ff, cfg.weight_type));
+    add_bias(p + "ffn_up", cfg.n_ff);
     tensors.push_back(make_matrix(p + "ffn_down.weight", cfg.n_ff, cfg.n_embd, cfg.weight_type));
+    add_bias(p + "ffn_down", cfg.n_embd);
   }
-  if (!encoder) add_rms_norm("output_norm.weight", cfg.n_embd);
+  if (!encoder) add_norm("output_norm");
   if (!cfg.tied_embeddings && !encoder) {
     tensors.push_back(make_matrix("output.weight", cfg.n_embd, vocab_size, cfg.weight_type));
   }
@@ -326,7 +360,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   ++n_kv;
   w.WriteKvU32(arch + ".attention.head_count_kv", cfg.n_kv_heads);
   ++n_kv;
-  w.WriteKvF32(arch + (encoder ? ".attention.layer_norm_epsilon" : ".attention.layer_norm_rms_epsilon"), cfg.rms_norm_eps);
+  w.WriteKvF32(arch + (encoder || norm_biases || cohere ? ".attention.layer_norm_epsilon" : ".attention.layer_norm_rms_epsilon"), cfg.rms_norm_eps);
   ++n_kv;
   w.WriteKvF32(arch + ".rope.freq_base", cfg.rope_freq_base);
   ++n_kv;
@@ -346,6 +380,22 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
   if (cfg.attention_soft_cap >= 0.0f) write_f32(".attn_logit_softcapping", cfg.attention_soft_cap);
   if (cfg.logit_soft_cap >= 0.0f) write_f32(".final_logit_softcapping", cfg.logit_soft_cap);
   if (cfg.window_rope_freq_base > 0.0f) write_f32(".rope.freq_base_swa", cfg.window_rope_freq_base);
+  if (cfg.logit_scale > 0.0f) write_f32(".logit_scale", cfg.logit_scale);
+  if (cfg.rope_attention_factor > 0.0f) write_f32(".rope.scaling.attn_factor", cfg.rope_attention_factor);
+  for (const auto& [key, value] : {std::pair{".rope.dimension_count", cfg.rope_dims},
+                                   std::pair{".rope.scaling.original_context_length", cfg.original_context_length}}) {
+    if (value == 0u) continue;
+    w.WriteKvU32(arch + key, value);
+    ++n_kv;
+  }
+  if (cfg.parallel_residual >= 0) {
+    w.WriteKvBool(arch + ".use_parallel_residual", cfg.parallel_residual != 0);
+    ++n_kv;
+  }
+  if (!cfg.hidden_activation.empty()) {
+    w.WriteKvString(arch + ".hidden_activation", cfg.hidden_activation);
+    ++n_kv;
+  }
   if (cfg.head_dim != 0u) {
     w.WriteKvU32(arch + ".attention.key_length", cfg.head_dim);
     w.WriteKvU32(arch + ".attention.value_length", cfg.head_dim);
