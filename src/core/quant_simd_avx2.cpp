@@ -577,6 +577,32 @@ void VecScaleAddAvx2(DataType row_type, const void* row, float weight, float kee
   if (done < n_elems) VecScaleAddScalar(row_type, rest, weight, keep, acc + done, n_elems - done);
 }
 
+float VecUpdateStateAvx2(float* state, const float* keep, bool one_keep, const float* add, float weight,
+                         const float* out, size_t n_elems) noexcept {
+  const __m256 w = _mm256_set1_ps(weight);
+  const __m256 factor = n_elems > 0u ? _mm256_set1_ps(keep[0]) : _mm256_setzero_ps();
+  __m256 sums[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+  const auto update8 = [&](size_t i, __m256& sum) {
+    const __m256 k = one_keep ? factor : _mm256_loadu_ps(keep + i);
+    const __m256 s = _mm256_fmadd_ps(_mm256_loadu_ps(state + i), k, _mm256_mul_ps(_mm256_loadu_ps(add + i), w));
+    _mm256_storeu_ps(state + i, s);
+    sum = _mm256_fmadd_ps(s, _mm256_loadu_ps(out + i), sum);
+  };
+  size_t done = 0;
+  for (; done + 16u <= n_elems; done += 16u) {
+    update8(done, sums[0]);
+    update8(done + 8u, sums[1]);
+  }
+  if (done + 8u <= n_elems) {
+    update8(done, sums[0]);
+    done += 8u;
+  }
+  const float sum = Hsum256(_mm256_add_ps(sums[0], sums[1]));
+  if (done == n_elems) return sum;
+  return sum + VecUpdateStateScalar(state + done, one_keep ? keep : keep + done, one_keep, add + done, weight,
+                                    out + done, n_elems - done);
+}
+
 void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {
   QuantizeInt8RowAvx2Impl(src, k_elems, qs, scales, sums);
 }
@@ -606,6 +632,11 @@ float VecDotToF32Avx2(DataType weight_type,
 void VecScaleAddAvx2(DataType row_type, const void* row, float weight, float keep, float* acc,
                      size_t n_elems) noexcept {
   VecScaleAddScalar(row_type, row, weight, keep, acc, n_elems);
+}
+
+float VecUpdateStateAvx2(float* state, const float* keep, bool one_keep, const float* add, float weight,
+                         const float* out, size_t n_elems) noexcept {
+  return VecUpdateStateScalar(state, keep, one_keep, add, weight, out, n_elems);
 }
 
 void QuantizeInt8RowAvx2(const float* src, size_t k_elems, int8_t* qs, float* scales, float* sums) noexcept {

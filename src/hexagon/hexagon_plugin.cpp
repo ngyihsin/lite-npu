@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
+#include "core/recurrent_graph.hpp"
 #include "hexagon/fastrpc_driver.hpp"
 #include "hexagon/htp_simulator.hpp"
 #include "litenpu.hpp"
@@ -276,7 +277,8 @@ class HexagonTensor final : public xpcom::Implements<HexagonTensor, ITensor> {
 
 class HexagonComputeGraph final
     : public xpcom::Implements<HexagonComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt,
-                               IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt, IRowGraphExt> {
+                               IDecoderGraphExt, IUnaryGraphExt, IExpertGraphExt, IRowGraphExt,
+                               IRecurrentGraphExt> {
  public:
   HexagonComputeGraph(xpcom::ComPtr<INpuDevice> device,
                       std::shared_ptr<HexagonSession> session)
@@ -413,6 +415,8 @@ class HexagonComputeGraph final
       case UnaryOp::GeluErf: desc.opcode = HTP_OP_UNARY_GELU_ERF; break;
       case UnaryOp::Sigmoid: desc.opcode = HTP_OP_UNARY_SIGMOID; break;
       case UnaryOp::QuickGelu: desc.opcode = HTP_OP_UNARY_QUICK_GELU; break;
+      case UnaryOp::Relu: desc.opcode = HTP_OP_UNARY_RELU; break;
+      case UnaryOp::Exp: desc.opcode = HTP_OP_UNARY_EXP; break;
       default: return xpcom::Result::ErrNotImplemented;
     }
     TensorDesc xd{};
@@ -508,7 +512,7 @@ class HexagonComputeGraph final
     XPCOM_ENSURE_ARG_POINTER(out_tensor);
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
-    if (count == 0u || uint64_t{first} + count > xd.ne[0]) return xpcom::Result::ErrInvalidArg;
+    if (xd.dtype != DataType::F32 || count == 0u || uint64_t{first} + count > xd.ne[0]) return xpcom::Result::ErrInvalidArg;
     XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, xd.rank, count, xd.ne[1], xd.ne[2], xd.ne[3]), out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SLICE_ROWS;
@@ -524,6 +528,7 @@ class HexagonComputeGraph final
     TensorDesc ad{}, bd{};
     XPCOM_TRY(a->GetDesc(&ad));
     XPCOM_TRY(b->GetDesc(&bd));
+    if (ad.dtype != DataType::F32 || bd.dtype != DataType::F32) return xpcom::Result::ErrInvalidArg;
     for (int i = 1; i < 4; ++i) {
       if (ad.ne[i] != bd.ne[i]) return xpcom::Result::ErrInvalidArg;
     }
@@ -531,6 +536,38 @@ class HexagonComputeGraph final
         TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0] + bd.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]), out_tensor));
     RecordOp(HTP_OP_JOIN_ROWS, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CausalConv(ITensor* x,
+                                              ITensor* kernel,
+                                              SequenceStateParams* state,
+                                              ITensor** out_tensor) override {
+    return core::AddCausalConv(*this, x, kernel, state, out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SelectiveScan(ITensor* x,
+                                                 ITensor* step,
+                                                 ITensor* a,
+                                                 ITensor* b,
+                                                 ITensor* c,
+                                                 SequenceStateParams* state,
+                                                 ITensor** out_tensor) override {
+    return core::AddSelectiveScan(*this, x, step, a, b, c, state, out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Rwkv7Scan(ITensor* r,
+                                             ITensor* w,
+                                             ITensor* k,
+                                             ITensor* v,
+                                             ITensor* a,
+                                             ITensor* b,
+                                             SequenceStateParams* state,
+                                             ITensor** out_tensor) override {
+    return core::AddRwkv7Scan(*this, r, w, k, v, a, b, state, out_tensor);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) SumRows(ITensor* x, ITensor** out_tensor) override {
+    return core::AddSumRows(*this, x, out_tensor);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Clamp(ITensor* x, float lowest, float highest, ITensor** out_tensor) override {
@@ -1020,6 +1057,8 @@ class HexagonComputeGraph final
     }
   }
 
+ public:
+  // Also for recurrent_graph.hpp.
   void RecordOp(HtpOpCode code,
                 std::initializer_list<ITensor*> srcs,
                 std::initializer_list<ITensor*> dsts,
@@ -1033,6 +1072,7 @@ class HexagonComputeGraph final
     RecordOpWithDesc(d, srcs, dsts);
   }
 
+ private:
   void RecordOpWithDesc(const HtpOpDesc& d,
                         std::initializer_list<ITensor*> srcs,
                         std::initializer_list<ITensor*> dsts) {

@@ -189,7 +189,7 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     return t;
   };
 
-  const uint32_t head_dim = cfg.head_dim != 0u ? cfg.head_dim : cfg.n_embd / cfg.n_heads;
+  const uint32_t head_dim = cfg.head_dim != 0u ? cfg.head_dim : cfg.n_embd / std::max(cfg.n_heads, 1u);
   const uint32_t q_dim = head_dim * cfg.n_heads;
   const uint32_t kv_dim = head_dim * cfg.n_kv_heads;
   const std::string arch = cfg.architecture.empty() ? "llama" : cfg.architecture;
@@ -220,7 +220,9 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     tensors.push_back(std::move(joint));
   };
   const bool cohere = arch == "command-r" || arch == "cohere2";
-  const bool norm_biases = arch == "gptneox" || arch == "falcon" || arch == "starcoder2";
+  const bool norm_biases = arch == "gptneox" || arch == "falcon" || arch == "starcoder2" || arch == "rwkv7";
+  const bool mamba = arch == "mamba" || arch == "mamba2", rwkv = arch == "rwkv7";
+  const uint32_t ssm_inner = cfg.ssm_inner != 0u ? cfg.ssm_inner : 2u * cfg.n_embd;
   const bool gpt_oss = arch == "gpt-oss";
   const bool all_biases = arch == "gptneox" || arch == "starcoder2" || gpt_oss;
   const bool bert = arch == "bert", encoder = bert || arch == "nomic-bert";
@@ -314,7 +316,72 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     add("attn_output", cfg.latent_v_dim * heads, cfg.n_embd);
   };
   const bool deepseek = arch == "deepseek" || arch == "deepseek2";
-  for (uint32_t l = 0; l < cfg.n_layers && !encoder; ++l) {
+  const auto add_mamba_layer = [&](const std::string& p) {
+    const bool second = arch == "mamba2";
+    const uint32_t vectors = 2u * cfg.ssm_groups * cfg.ssm_state;
+    const uint32_t conv = second ? ssm_inner + vectors : ssm_inner, heads = second ? cfg.ssm_rank : ssm_inner;
+    const auto add_matrix = [&](const char* name, uint32_t cols, uint32_t rows) {
+      tensors.push_back(make_matrix(p + name, cols, rows, cfg.weight_type));
+    };
+    const auto add_values = [&](const char* name, uint32_t n0, uint32_t n1, float spread) {
+      tensors.push_back(make_vec(p + name, n0 * n1, 0.0f, true, spread));
+      tensors.back().n_dims = 2;
+      tensors.back().ne[0] = n0;
+      tensors.back().ne[1] = n1;
+    };
+    add_norm(p + "attn_norm");
+    add_matrix("ssm_in.weight", cfg.n_embd, ssm_inner + conv + (second ? heads : 0u));
+    add_values("ssm_conv1d.weight", cfg.ssm_kernel, conv, 0.7f);
+    tensors.push_back(make_vec(p + "ssm_conv1d.bias", conv, 0.0f, true));
+    if (!second) {
+      add_matrix("ssm_x.weight", ssm_inner, cfg.ssm_rank + vectors);
+      add_matrix("ssm_dt.weight", cfg.ssm_rank, ssm_inner);
+    }
+    tensors.push_back(make_vec(p + "ssm_dt.bias", heads, 0.0f, true, 1.0f));
+    add_values("ssm_a", second ? 1u : cfg.ssm_state, heads, 2.0f);
+    auto* a = reinterpret_cast<float*>(tensors.back().bytes.data());
+    for (size_t i = 0; i < tensors.back().bytes.size() / sizeof(float); ++i) a[i] = -std::fabs(a[i]);
+    if (second) {
+      add_values("ssm_d", 1, heads, 1.0f);
+      add_rms_norm(p + "ssm_norm.weight", ssm_inner / cfg.ssm_groups, cfg.ssm_groups);
+    } else {
+      tensors.push_back(make_vec(p + "ssm_d", ssm_inner, 0.0f, true, 1.0f));
+    }
+    add_matrix("ssm_out.weight", ssm_inner, cfg.n_embd);
+  };
+  const auto add_rwkv_layer = [&](const std::string& p) {
+    const uint32_t n = cfg.n_embd;
+    add_norm(p + "attn_norm");
+    add_norm(p + "attn_norm_2");
+    tensors.push_back(make_vec(p + "time_mix_lerp_fused.weight", 6u * n, 0.0f, true, 0.7f));
+    tensors.back().n_dims = 4;
+    tensors.back().ne[0] = n;
+    tensors.back().ne[3] = 6;
+    for (const char* name : {"w", "a", "v", "g"}) {
+      const std::string pair = p + "time_mix_" + name;
+      const uint32_t rank = cfg.rwkv_rank + (name[0] == 'w' ? 0u : name[0] == 'g' ? 2u : 1u);  // as in the metadata
+      if (name[0] != 'g') tensors.push_back(make_vec(pair + "0.weight", n, 0.0f, true, 1.0f));
+      tensors.push_back(make_matrix(pair + "1.weight", n, rank, DataType::F32));
+      tensors.push_back(make_matrix(pair + "2.weight", rank, n, DataType::F32));
+    }
+    for (const char* name : {"k_k", "k_a", "r_k"}) {
+      tensors.push_back(make_vec(p + "time_mix_" + name + ".weight", n, 0.0f, true, 0.7f));
+    }
+    for (const char* name : {"receptance", "key", "value", "output"}) {
+      tensors.push_back(make_matrix(p + "time_mix_" + name + ".weight", n, n, cfg.weight_type));
+    }
+    add_norm(p + "time_mix_ln");
+    tensors.push_back(make_vec(p + "channel_mix_lerp_k.weight", n, 0.0f, true, 0.7f));
+    tensors.back().n_dims = 3;
+    tensors.push_back(make_matrix(p + "channel_mix_key.weight", n, cfg.n_ff, cfg.weight_type));
+    tensors.push_back(make_matrix(p + "channel_mix_value.weight", cfg.n_ff, n, cfg.weight_type));
+  };
+  if (rwkv) add_norm("token_embd_norm");
+  for (uint32_t l = 0; l < cfg.n_layers && (mamba || rwkv); ++l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    mamba ? add_mamba_layer(p) : add_rwkv_layer(p);
+  }
+  for (uint32_t l = 0; l < cfg.n_layers && !encoder && !mamba && !rwkv; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     add_norm(p + "attn_norm");
     if (cfg.second_attention_norm) add_norm(p + "attn_norm_2");
@@ -476,6 +543,31 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     if (value == 0u) continue;
     w.WriteKvU32(arch + key, value);
     ++n_kv;
+  }
+  if (mamba) {
+    for (const auto& [key, value] : {std::pair{".ssm.conv_kernel", cfg.ssm_kernel},
+                                     std::pair{".ssm.inner_size", ssm_inner},
+                                     std::pair{".ssm.state_size", cfg.ssm_state},
+                                     std::pair{".ssm.time_step_rank", cfg.ssm_rank},
+                                     std::pair{".ssm.group_count", cfg.ssm_groups}}) {
+      w.WriteKvU32(arch + key, value);
+      ++n_kv;
+    }
+    if (cfg.ssm_projection_norms) {
+      w.WriteKvBool(arch + ".ssm.dt_b_c_rms", true);
+      ++n_kv;
+    }
+  }
+  if (rwkv) {
+    for (const auto& [key, value] : {std::pair{".wkv.head_size", cfg.rwkv_head_size},
+                                     std::pair{".token_shift_count", 2u},
+                                     std::pair{".attention.decay_lora_rank", cfg.rwkv_rank},
+                                     std::pair{".attention.iclr_lora_rank", cfg.rwkv_rank + 1u},
+                                     std::pair{".attention.value_residual_mix_lora_rank", cfg.rwkv_rank + 1u},
+                                     std::pair{".attention.gate_lora_rank", cfg.rwkv_rank + 2u}}) {
+      w.WriteKvU32(arch + key, value);
+      ++n_kv;
+    }
   }
   if (cfg.parallel_residual >= 0) {
     w.WriteKvBool(arch + ".use_parallel_residual", cfg.parallel_residual != 0);

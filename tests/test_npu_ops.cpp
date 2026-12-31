@@ -535,6 +535,38 @@ TEST_CASE(ScaleAddMatchesExpandedValues) {
   }
 }
 
+// The states of recurrent models, with sizes that do not fill a SIMD register.
+TEST_CASE(StateUpdatesMatchTheFormula) {
+  for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{16}, size_t{23}, size_t{31}, size_t{64}}) {
+    for (bool one_keep : {false, true}) {
+      std::vector<float> keep(n + 1u), add(n + 1u), out(n + 1u), state(n + 1u, 7.0f);
+      for (size_t i = 0; i < n; ++i) {
+        const float x = static_cast<float>(i);
+        keep[i] = 0.5f + 0.4f * std::sin(x);
+        add[i] = std::cos(x * 0.7f);
+        out[i] = std::sin(x * 1.3f) - 0.2f;
+        state[i] = std::cos(x * 0.3f) * 2.0f;
+      }
+      auto scalar = state;
+      const auto before = state;
+      const float sum = core::VecUpdateState(state.data(), keep.data(), one_keep, add.data(), 1.5f, out.data(), n);
+      const float scalar_sum =
+          core::VecUpdateStateScalar(scalar.data(), keep.data(), one_keep, add.data(), 1.5f, out.data(), n);
+      float want_sum = 0.0f;
+      for (size_t i = 0; i < n; ++i) {
+        const float want = before[i] * keep[one_keep ? 0u : i] + add[i] * 1.5f;
+        want_sum += want * out[i];
+        EXPECT_NEAR(state[i], want, 1e-6);
+        EXPECT_NEAR(scalar[i], want, 1e-6);
+      }
+      EXPECT_NEAR(sum, want_sum, 1e-5);
+      EXPECT_NEAR(scalar_sum, want_sum, 1e-5);
+      EXPECT_EQ(state[n], 7.0f);  // nothing written past the end
+      EXPECT_EQ(scalar[n], 7.0f);
+    }
+  }
+}
+
 // SetRows and FlashAttention through every pair of cache types, compared with attention computed directly
 // from the values the cache really holds.
 TEST_CASE(AttentionWithSmallKvCacheTypes) {

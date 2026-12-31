@@ -314,6 +314,33 @@ TEST_CASE(FalconHasItsOwnMix) {
   }
 }
 
+// These have no attention heads. Their small matrices and the convolution stay as they are, as in llama.cpp.
+TEST_CASE(RecurrentModelsKeepTheirSmallMatrices) {
+  const TempFolder folder("litenpu_test_quantize_recurrent_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  for (const char* arch : {"mamba", "mamba2", "rwkv7"}) {
+    llm::SyntheticLlamaConfig cfg = WideModel(2);
+    cfg.architecture = arch;
+    cfg.n_embd = cfg.n_ff = 64;
+    cfg.n_heads = cfg.n_kv_heads = 0;
+    cfg.ssm_rank = cfg.rwkv_rank = 32;  // wide enough for blocks
+    cfg.rwkv_head_size = 32;
+    cfg.ssm_kernel = 32;
+    WriteFile(in, llm::BuildSyntheticLlamaGguf(cfg));
+    Parsed q;
+    ASSERT_TRUE(llm::QuantizeGguf(Options(in, out, "Q8_0"), nullptr) && Parse(out, q));
+    const bool rwkv = std::string(arch) == "rwkv7";
+    for (const char* name : {"ssm_conv1d", "time_mix_w1", "time_mix_w2", "time_mix_a1", "time_mix_a2", "time_mix_v1",
+                             "time_mix_v2", "time_mix_g1", "time_mix_g2", "time_mix_lerp_fused"}) {
+      if ((name[0] == 't') == rwkv) EXPECT_EQ(q.TypeOf("blk.1." + std::string(name) + ".weight"), DataType::F32);
+    }
+    for (const char* name : {"ssm_in", "ssm_out", "time_mix_key", "time_mix_output", "channel_mix_value"}) {
+      if ((name[0] != 's') == rwkv) EXPECT_EQ(q.TypeOf("blk.1." + std::string(name) + ".weight"), DataType::Q8_0);
+    }
+  }
+}
+
 TEST_CASE(EightExpertsHaveTheirOwnMix) {
   const TempFolder folder("litenpu_test_quantize_experts_");
   const std::string in = folder.File("in.gguf");

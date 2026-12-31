@@ -89,6 +89,13 @@ enum HtpOpCode {
   HTP_OP_SUM_EXPERTS = 26,      // src: x [n, n_selected, n_tokens], weights [n_selected, n_tokens]
   HTP_OP_SLICE_ROWS = 27,       // src: x; params[0]: the first value of each row that is copied
   HTP_OP_JOIN_ROWS = 28,        // src: a, b
+  HTP_OP_UNARY_RELU = 29,       // src: x
+  HTP_OP_UNARY_EXP = 30,        // src: x
+  HTP_OP_SUM_ROWS = 31,         // src: x
+  // The next three also read their second dst, the states. runs is as in SequenceStateParams.
+  HTP_OP_CAUSAL_CONV = 32,      // src: x, kernel, runs; dst: out, states
+  HTP_OP_SELECTIVE_SCAN = 33,   // src: x, step, a, b, c, runs; dst: out, states
+  HTP_OP_RWKV7_SCAN = 34,       // src: r, w, k, v, a and b joined by HTP_OP_JOIN_ROWS, runs; dst: out, states
   HTP_OP_COUNT
 };
 

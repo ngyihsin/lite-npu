@@ -44,6 +44,7 @@ interface IDecoderGraphExt;
 interface IUnaryGraphExt;
 interface IExpertGraphExt;
 interface IRowGraphExt;
+interface IRecurrentGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -558,4 +559,56 @@ interface IRowGraphExt : ISupports {
 
   /// Each row of a, followed by the same row of b. All other dimensions of the two are the same.
   Result JoinRows(in ITensor* a, in ITensor* b, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph. The layers of models that keep a state of a fixed
+/// size for each sequence instead of a KV cache. All tensors are F32 unless it says otherwise, and shapes start with the
+/// dimension whose values are next to each other. The state of each sequence is a row of SequenceStateParams::states,
+/// which is [state_size, n_states]. The tokens of a sequence are in the order of the batch.
+[uuid("8f10a100-1111-4000-8000-00000000002a")]
+interface IRecurrentGraphExt : ISupports {
+  /// Each value of a token becomes a weighted sum of this value in the token and in the n_kernel - 1 tokens before it:
+  ///   out[i, t] = sum over j of kernel[j, i] * x[i, t - (n_kernel - 1) + j]
+  /// So the weights are ordered from the oldest token to the newest one, and (1, 0) gives the previous token.
+  ///   x, out:     [n, n_tokens]
+  ///   kernel:     [n_kernel, n] with n_kernel >= 2, F32, F16 or BF16
+  ///   state_size: n * (n_kernel - 1), the last n_kernel - 1 tokens of x, the oldest first
+  Result CausalConv(in ITensor* x, in ITensor* kernel, in SequenceStateParams* state, out ITensor* out_tensor);
+
+  /// The selective scan of Mamba and Mamba 2. For each token t, head h, value i of the head, and with g as the group of
+  /// the head, which is h / (n_heads / n_groups):
+  ///   d           = log(1 + exp(step[h, t]))          so step is the value before the softplus
+  ///   s[j, i, h]  = s[j, i, h] * exp(d * a[j, h]) + d * b[j, g, t] * x[i, h, t]   for each j < d_state
+  ///   out[i, h, t] = sum over j of c[j, g, t] * s[j, i, h]
+  ///   x, out:     [head_size * n_heads, n_tokens]
+  ///   step:       [n_heads, n_tokens]
+  ///   a:          [d_state, n_heads] as in Mamba, or [1, n_heads] as in Mamba 2, where all j have the same value. The
+  ///               values are used as they are, so they are usually negative.
+  ///   b, c:       [d_state, n_groups, n_tokens]; or [d_state, n_tokens], for one group
+  ///   state_size: d_state * head_size * n_heads, which is s
+  Result SelectiveScan(in ITensor* x,
+                       in ITensor* step,
+                       in ITensor* a,
+                       in ITensor* b,
+                       in ITensor* c,
+                       in SequenceStateParams* state,
+                       out ITensor* out_tensor);
+
+  /// The time mixing of RWKV-7. For each token t, head h and value i of the head:
+  ///   m            = sum over j of a[j, h, t] * s[j, i, h]
+  ///   s[j, i, h]   = s[j, i, h] * w[j, h, t] + v[i, h, t] * k[j, h, t] + m * b[j, h, t]
+  ///   out[i, h, t] = sum over j of r[j, h, t] * s[j, i, h]
+  ///   r, w, k, v, a, b, out: [head_size, n_heads, n_tokens]
+  ///   state_size: head_size * head_size * n_heads, which is s
+  Result Rwkv7Scan(in ITensor* r,
+                   in ITensor* w,
+                   in ITensor* k,
+                   in ITensor* v,
+                   in ITensor* a,
+                   in ITensor* b,
+                   in SequenceStateParams* state,
+                   out ITensor* out_tensor);
+
+  /// The sum of each row, for x of any shape: [n, ...] becomes [1, ...].
+  Result SumRows(in ITensor* x, out ITensor* out_tensor);
 };

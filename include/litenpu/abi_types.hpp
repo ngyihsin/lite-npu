@@ -625,6 +625,23 @@ enum class UnaryOp : uint32_t {
   Tanh = 3,
   Sigmoid = 4,
   QuickGelu = 5,  // x * sigmoid(1.702 * x)
+  // These two are only for graphs that have IRecurrentGraphExt.
+  Relu = 6,
+  Exp = 7,
+};
+
+// Which sequences the tokens of a batch belong to, and where the states of these sequences are. For IRecurrentGraphExt.
+// Later versions may add fields at the end.
+struct SequenceStateParams {
+  uint32_t struct_size = sizeof(SequenceStateParams);
+  uint32_t reserved = 0;
+  // F32, one state in each row. How long the rows are depends on the method.
+  ITensor* states = nullptr;
+  // I32 [3, n_runs], for pieces of the batch that follow each other and together are all of its tokens. For each one: how
+  // many tokens it has, the row with the state before them (-1 = all zeros), and the row for the state after them. Both
+  // rows can be the same. No other run may read or write a row that a run writes. Execute checks this before it
+  // changes a state.
+  ITensor* runs = nullptr;
 };
 
 // How a router's scores for the experts become weights. For IExpertGraphExt::SelectExperts.
