@@ -276,6 +276,41 @@ TEST_CASE(MixesUseLargerTypesForSensitiveMatrices) {
   EXPECT_EQ(t.TypeOf("blk.2.attn_v.weight"), DataType::Q4_K);
 }
 
+// Falcon has its own rules, and its joint matrix for Q, K and V counts as the one for V. The rows are
+// too short for K-quants, which is faster: Q3_K becomes Q4_0, Q4_K Q5_0, Q5_K Q5_1, and Q6_K Q8_0.
+TEST_CASE(FalconHasItsOwnMix) {
+  const TempFolder folder("litenpu_test_quantize_falcon_");
+  const std::string in = folder.File("in.gguf");
+  const std::string out = folder.File("out.gguf");
+  llm::SyntheticLlamaConfig cfg = WideModel(32);
+  cfg.n_embd = cfg.n_ff = 32;
+  cfg.architecture = "falcon";
+  cfg.joint_qkv = true;
+  WriteFile(in, llm::BuildSyntheticLlamaGguf(cfg));
+  const struct {
+    const char* mix;
+    DataType down[4];  // of layers 1, 2, 4 and 6
+    DataType qkv;      // of layer 4
+    DataType attn_output;
+  } cases[] = {
+      {"Q4_K_M", {DataType::Q8_0, DataType::Q5_1, DataType::Q5_0, DataType::Q5_1}, DataType::Q5_0, DataType::Q5_0},
+      {"Q3_K_M", {DataType::Q5_1, DataType::Q5_0, DataType::Q4_0, DataType::Q5_0}, DataType::Q5_0, DataType::Q4_0},
+      {"Q3_K_L", {DataType::Q5_0, DataType::Q5_0, DataType::Q5_0, DataType::Q5_0}, DataType::Q5_1, DataType::Q5_0},
+      {"Q4_K_S", {DataType::Q5_0, DataType::Q5_0, DataType::Q5_0, DataType::Q5_0}, DataType::Q5_0, DataType::Q5_0},
+  };
+  for (const auto& c : cases) {
+    Parsed q;
+    ASSERT_TRUE(llm::QuantizeGguf(Options(in, out, c.mix), nullptr) && Parse(out, q));
+    EXPECT_EQ(q.TypeOf("output.weight"), DataType::Q8_0);
+    const int layers[] = {1, 2, 4, 6};
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(q.TypeOf("blk." + std::to_string(layers[i]) + ".ffn_down.weight"), c.down[i]);
+    }
+    EXPECT_EQ(q.TypeOf("blk.4.attn_qkv.weight"), c.qkv);
+    EXPECT_EQ(q.TypeOf("blk.4.attn_output.weight"), c.attn_output);
+  }
+}
+
 TEST_CASE(ImportanceMatrixHoldsMeans) {
   const TempFolder folder("litenpu_test_quantize_imatrix_read_");
   const std::vector<ImatrixEntry> entries = {{"a.weight", {2.0f, 6.0f}, 4.0f}, {"b.weight", {3.0f}, 1.0f}};
@@ -499,9 +534,9 @@ TEST_CASE(FailuresLeaveTheOutputAlone) {
   EXPECT_TRUE(fails_with(Options(in, out, "Q4_K_M"), "not a finite number"));
 
   llm::SyntheticLlamaConfig other = cfg;
-  other.architecture = "falcon";
+  other.architecture = "unknown";
   WriteFile(in, llm::BuildSyntheticLlamaGguf(other));
-  EXPECT_TRUE(fails_with(Options(in, out, "Q4_0"), "unsupported model architecture falcon"));
+  EXPECT_TRUE(fails_with(Options(in, out, "Q4_0"), "unsupported model architecture unknown"));
 
   llm::SyntheticLlamaConfig quantized = cfg;
   quantized.weight_type = DataType::Q8_0;

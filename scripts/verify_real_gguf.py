@@ -40,6 +40,11 @@ TOKENIZER_STRESS_PROMPTS: list[str] = [
 ]
 
 
+# For a full-precision reference, llama.cpp must not round anything else either. Its flash attention calculates with F16
+# keys, which moves the logits of Pythia by up to 0.3, and its KV cache is F16 by default.
+EXACT_LLAMA_ARGS = ["-ctk", "f32", "-ctv", "f32", "-fa", "off"]
+
+
 def run_cmd(
     cmd: list[str],
     env: dict[str, str] | None = None,
@@ -262,6 +267,7 @@ def main() -> int:
             "-p", args.prompt,
             "-n", str(args.tokens),
             "-c", str(max(128, len(llama_prompt_ids) + args.tokens + 16)),
+            *(EXACT_LLAMA_ARGS if args.reference_f32_dir is not None else []),
             "--temp", "0",
             "--top-k", "1",
             "--repeat-penalty", "1.0",

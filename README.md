@@ -25,7 +25,7 @@ dsp/htp_skel.c (Qualcomm Hexagon HTP v73/v75/v79/v81/v85)
 - **Strict C++ ABI Compatibility (`lite-com` + `litenpu.xpidl`)**: All cross-library boundaries use pure virtual COM interfaces, `xpcom::Result`, `xpcom::StringView`, `xpcom::ByteSlice`, `Int32Slice`, `MutableFloatSlice`, `IBuffer`, and versioned standard-layout structs (`struct_size`). No `std::string`, `std::vector`, `std::function`, or C++ exceptions cross `.so` boundaries.
 - **Dual-Layer Design**:
   - **Low-level NPU Tensor/Graph Layer** (analogous to `ggml-hexagon`): `IDeviceBuffer`, `ITensor`, `IComputeGraph`, `IRoPEFreqExt`, `INpuDevice`, `IHexagonDevice` (power profiles, execution flags, HMX/HVX/cycle telemetry).
-  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), `qwen3` (per-head Q/K RMSNorm & NeoX RoPE), `gemma`, `gemma2` and `gemma3` (text only), and the encoders `bert` and `nomic-bert` (only for embeddings and reranking) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `TQ1_0`/`TQ2_0`, and `MXFP4` weights, tied embeddings, `rope_freqs.weight`, split GGUF files, weights used directly from the memory-mapped file (`mmap` / `MapViewOfFile`) on the CPU backend, Byte-level BPE (90 `tokenizer.ggml.pre` names, among them those of Llama 3, Qwen, Mistral, DeepSeek, Falcon, StarCoder, Command-R and GPT-4o), SentencePiece, Gemma 4, WordPiece (BERT), Unigram (T5, XLM-RoBERTa) and RWKV tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
+  - **High-level LLM / GGUF v2/v3 Layer** (analogous to `llama.cpp`): `IModelLoader`, `IModel`, `IInferenceContext`, `ITokenStreamCallback`, supporting `llama` (Llama 1/2/3/3.1/3.2, TinyLlama, SmolLM), `qwen2` (Qwen2/2.5 with QKV biases & NeoX RoPE), `qwen3` (per-head Q/K RMSNorm & NeoX RoPE), `gemma`, `gemma2` and `gemma3` (text only), `phi3` (Phi-3, Phi-3.5 and Phi-4, not the mixture-of-experts ones), `starcoder2`, `gptneox` (GPT-NeoX, Pythia), `falcon` (Falcon 7B, 40B and 180B; Falcon 3 is a `llama`), `command-r` (Command-R and R+) and `cohere2` (Command-R7B, Command A), and the encoders `bert` and `nomic-bert` (only for embeddings and reranking) architectures. Supports `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `TQ1_0`/`TQ2_0`, and `MXFP4` weights, tied embeddings, `rope_freqs.weight`, split GGUF files, weights used directly from the memory-mapped file (`mmap` / `MapViewOfFile`) on the CPU backend, Byte-level BPE (90 `tokenizer.ggml.pre` names, among them those of Llama 3, Qwen, Mistral, DeepSeek, Falcon, StarCoder, Command-R and GPT-4o), SentencePiece, Gemma 4, WordPiece (BERT), Unigram (T5, XLM-RoBERTa) and RWKV tokenizers, persistent KV cache, GQA FlashAttention, RoPE, SwiGLU, and streaming sampling.
 - **Zero-Copy & Graph Fusion (`ggml-hexagon`-style)**:
   - `rpcmem`-backed `IDeviceBuffer` exposing DMA-BUF `fd` via `GetDmaFd()`.
   - Fusion lowering pass merges `RmsNorm -> Mul` into `HTP_OP_RMS_NORM_MUL` and `SiLU -> Mul` into `HTP_OP_GLU_SWIGLU`.
@@ -52,7 +52,7 @@ ctest --test-dir build --output-on-failure
 # Run QNN + QHPI hybrid graph & Context Binary demo
 ./build/litenpu_cli --qnn-demo
 
-# Load a real GGUF v2/v3 Llama / Qwen2 / Qwen3 / Gemma model file
+# Load a real GGUF v2/v3 Llama / Qwen2 / Qwen3 / Gemma / Phi model file
 ./build/litenpu_cli --model /path/to/model.gguf --prompt "Hello Qualcomm Hexagon" --tokens 32
 
 # Chat with an instruct model (with the Jinja chat template in the GGUF file)
@@ -369,9 +369,15 @@ tokens that the model expects, and `IEmbeddingExt` with `PoolingType::Rank` scor
 
 ### Sliding-window attention
 
-If a GGUF file with the `llama`, `gemma2` or `gemma3` architecture sets `<architecture>.attention.sliding_window`, each token attends only to that many recent positions. In Gemma models this applies to some layers only: every second one in Gemma 2, and five of six in Gemma 3. The KV cache still holds the whole context, so Gemma uses more memory than it needs with long contexts.
+If a GGUF file with the `llama`, `gemma2`, `gemma3` or `cohere2` architecture sets `<architecture>.attention.sliding_window`, each token attends only to that many recent positions. In some models this applies to some layers only: every second one in Gemma 2, five of six in Gemma 3, and three of four in Command-R7B. The KV cache still holds the whole context, so these models use more memory than they need with long contexts.
 
-These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt`, `IEmbeddingExt`, `IEncoderGraphExt`, `IRerankExt`, `IDecoderGraphExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
+StarCoder2 and Phi-3 were trained with a window, but it is ignored, as in `llama.cpp`.
+
+### Long contexts of Phi-3 and Phi-4
+
+Some of these models have two lists of factors for the RoPE frequencies. Which one is used depends on the size of the context (`--ctx-len`, `max_seq_len`), not on the length of the text: contexts larger than the original one, usually 4096 tokens, get the factors for long texts. So do not choose a larger context than you need. A saved KV cache can only be loaded into a context that uses the same list.
+
+These use the `IModelContextExt`, `IKvCacheExt`, `IAttentionExt`, `IChatTemplateExt`, `IChatTemplateExExt`, `IChatReplyExt`, `ISamplerFactoryExt`, `IBatchEvalExt`, `IBatchGraphExt`, `IEmbeddingExt`, `IEncoderGraphExt`, `IRerankExt`, `IDecoderGraphExt`, `IUnaryGraphExt` and `IGenerationExt` extension interfaces; the existing interfaces and structs are unchanged.
 
 ## Building the Hexagon DSP Skeleton (Optional)
 

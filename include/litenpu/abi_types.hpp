@@ -612,6 +612,14 @@ static_assert(std::is_standard_layout_v<BatchDesc> && std::is_trivially_copyable
 static_assert(offsetof(BatchDesc, token_ids) == 8);
 
 // How the vectors of a text's tokens become one vector for the text.
+// For IUnaryGraphExt::Unary.
+enum class UnaryOp : uint32_t {
+  SiLU = 0,
+  Gelu = 1,     // approximated with tanh, as IEncoderGraphExt::GELU
+  GeluErf = 2,  // the exact one, x * (1 + erf(x / sqrt(2))) / 2
+  Tanh = 3,
+};
+
 enum class PoolingType : uint32_t {
   Default = 0,  // what the model file says, or else Rank if it has a classification head, or else None
   None = 1,     // one vector for each token

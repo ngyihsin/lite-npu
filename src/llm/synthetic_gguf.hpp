@@ -27,6 +27,7 @@ struct SyntheticLlamaConfig {
   std::string architecture = "llama";
   bool tied_embeddings = false;
   bool attention_biases = false;
+  float bias_spread = 0.05f;  // standard deviation of the biases of decoders
   bool qk_norm = false;
   std::string tokenizer_model;
   std::string tokenizer_pre;
@@ -44,10 +45,20 @@ struct SyntheticLlamaConfig {
   float logit_soft_cap = -1.0f;         // < 0 = omit
   float window_rope_freq_base = 0.0f;   // 0 = omit
   uint32_t head_dim = 0;                // 0 = n_embd / n_heads
+  // For the architectures that have them.
+  int32_t parallel_residual = -1;       // < 0 = omit metadata key
+  std::string hidden_activation;        // empty = omit metadata key
+  float logit_scale = 0.0f;             // 0 = omit
+  bool second_attention_norm = false;   // Falcon 40B
+  uint32_t rope_dims = 0;               // 0 = omit
+  std::vector<float> short_rope_factors;
+  std::vector<float> long_rope_factors;
+  uint32_t original_context_length = 0;  // 0 = omit
+  float rope_attention_factor = 0.0f;    // 0 = omit
   bool random_norms = false;            // otherwise all norm weights are 1
   int32_t pooling_type = -1;    // as in GGUF: 0 = none, 1 = mean, 2 = CLS, 3 = last, 4 = rank; < 0 = omit
   bool causal = true;
-  bool joint_qkv = false;       // only for nomic-bert: one matrix instead of three
+  bool joint_qkv = false;       // one matrix instead of three; not for bert
   uint32_t n_classes = 0;       // of the classification head of a reranker; 0 = no head
   bool classifier_dense = false;       // the layer before the scores
   std::string classifier_activation;   // empty = omit metadata key

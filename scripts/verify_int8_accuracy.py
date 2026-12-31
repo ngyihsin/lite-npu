@@ -22,7 +22,7 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
-from verify_real_gguf import expand_to_f32, llama_env, llama_tokenize_prompt, run_cmd
+from verify_real_gguf import EXACT_LLAMA_ARGS, expand_to_f32, llama_env, llama_tokenize_prompt, run_cmd
 
 TOP_N = 5
 SERVER_START_TIMEOUT_S = 180.0
@@ -144,7 +144,7 @@ def main() -> int:
     print(f"=== Int8 activation accuracy: {Path(args.model).name} ({args.positions} positions) ===")
     f32_model = str(expand_to_f32(llama_dir, args.model, args.reference_f32_dir, env))
     n_ctx = len(ids) + 16
-    with llama_server(llama_dir, f32_model, n_ctx, env) as url:
+    with llama_server(llama_dir, f32_model, n_ctx, env, EXACT_LLAMA_ARGS) as url:
         ref = llama_logprobs(url, ids, args.positions, TOP_N)
     # The first round uses each program's default KV cache type: F32 in lite-npu, F16 in llama.cpp.
     for kv_type in ["", *args.kv_types]:

@@ -41,6 +41,7 @@ interface IEmbeddingExt;
 interface IEncoderGraphExt;
 interface IRerankExt;
 interface IDecoderGraphExt;
+interface IUnaryGraphExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -514,4 +515,12 @@ interface IDecoderGraphExt : ISupports {
 
   /// IBatchGraphExt::FlashAttentionRuns with more options. Fields beyond params->struct_size take their defaults.
   Result FlashAttentionRunsEx(in ITensor* q, in ITensor* k_cache, in ITensor* v_cache, in ITensor* runs, in ITensor* rows, in FlashAttnRunsParams* params, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph.
+[uuid("8f10a100-1111-4000-8000-000000000027")]
+interface IUnaryGraphExt : ISupports {
+  /// Applies a function to each value of an F32 tensor. Fails with ErrNotImplemented if the device does not have it,
+  /// so that functions can be added later.
+  Result Unary(in UnaryOp op, in ITensor* x, out ITensor* out_tensor);
 };

@@ -276,7 +276,8 @@ class HexagonTensor final : public xpcom::Implements<HexagonTensor, ITensor> {
 
 class HexagonComputeGraph final
     : public xpcom::Implements<HexagonComputeGraph, IComputeGraph, IRoPEFreqExt, IAttentionExt, IBatchGraphExt, IEncoderGraphExt,
-                               IDecoderGraphExt> {
+                               IDecoderGraphExt,
+                               IUnaryGraphExt> {
  public:
   HexagonComputeGraph(xpcom::ComPtr<INpuDevice> device,
                       std::shared_ptr<HexagonSession> session)
@@ -398,6 +399,26 @@ class HexagonComputeGraph final
     XPCOM_TRY(CreateNodeTensor(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_UNARY_GELU;
+    RecordOpWithDesc(desc, {x}, {*out_tensor});
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) Unary(UnaryOp op, ITensor* x, ITensor** out_tensor) override {
+    XPCOM_ENSURE_ARG_POINTER(x);
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    switch (op) {
+      case UnaryOp::SiLU: return SiLU(x, out_tensor);
+      case UnaryOp::Gelu: return GELU(x, out_tensor);
+      case UnaryOp::Tanh: return Tanh(x, out_tensor);
+      case UnaryOp::GeluErf: break;
+      default: return xpcom::Result::ErrNotImplemented;
+    }
+    TensorDesc xd{};
+    XPCOM_TRY(x->GetDesc(&xd));
+    TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
+    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    HtpOpDesc desc{};
+    desc.opcode = HTP_OP_UNARY_GELU_ERF;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }

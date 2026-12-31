@@ -27,10 +27,17 @@ using Rows = std::vector<Vector>;
 struct Expected {
   double embedding_scale = 1.0;
   bool gelu = false;
+  bool exact_gelu = false;
+  bool layer_norm = false;
+  bool parallel = false;
+  bool neox_rope = true;
+  bool rope_in_window_only = false;
+  double logit_scale = 1.0;
   double rope_base = 10000.0;
   double rope_scale = 1.0;
   double window_rope_base = 10000.0;
   double window_rope_scale = 1.0;
+  bool long_factors = false;
   uint32_t window = 0;
   std::function<bool(uint32_t layer)> windowed = [](uint32_t) { return false; };
   double attention_scale = 0.0;
@@ -56,15 +63,23 @@ class Reference {
     }
     for (uint32_t l = 0; l < cfg_.n_layers; ++l) {
       const std::string p = "blk." + std::to_string(l) + ".";
-      Rows attention = Attention(p, l, h);
+      const Rows attention = Attention(p, l, h);
+      const Rows before = h;
       for (size_t i = 0; i < h.size(); ++i) {
         Add(h[i], Has(p + "post_attention_norm.weight") ? Norm(attention[i], p + "post_attention_norm.weight")
                                                         : attention[i]);
-        const Vector x = Norm(h[i], p + "ffn_norm.weight");
-        Vector gate = Multiply(p + "ffn_gate.weight", x);
-        const Vector up = Multiply(p + "ffn_up.weight", x);
-        for (size_t c = 0; c < gate.size(); ++c) gate[c] = Activation(gate[c]) * up[c];
-        const Vector out = Multiply(p + "ffn_down.weight", gate);
+        const Vector& read = e_.parallel ? before[i] : h[i];
+        const Vector x = Norm(read, p + (Has(p + "ffn_norm.weight") ? "ffn_norm.weight" : "attn_norm.weight"));
+        Vector up = Multiply(p + "ffn_up.weight", x);
+        Vector gate;
+        if (Has(p + "ffn_gate.weight")) {
+          gate = Multiply(p + "ffn_gate.weight", x);
+        } else if (up.size() == 2u * cfg_.n_ff) {
+          gate.assign(up.begin(), up.begin() + cfg_.n_ff);
+          up.erase(up.begin(), up.begin() + cfg_.n_ff);
+        }
+        for (size_t c = 0; c < up.size(); ++c) up[c] = gate.empty() ? Activation(up[c]) : Activation(gate[c]) * up[c];
+        const Vector out = Multiply(p + "ffn_down.weight", up);
         Add(h[i], Has(p + "post_ffw_norm.weight") ? Norm(out, p + "post_ffw_norm.weight") : out);
       }
     }
@@ -72,7 +87,7 @@ class Reference {
     for (const Vector& v : h) {
       logits.push_back(Multiply(Has("output.weight") ? "output.weight" : "token_embd.weight",
                                 Norm(v, "output_norm.weight")));
-      for (double& x : logits.back()) x = Cap(x, e_.logit_cap);
+      for (double& x : logits.back()) x = Cap(x * e_.logit_scale, e_.logit_cap);
     }
     return logits;
   }
@@ -84,6 +99,7 @@ class Reference {
     for (size_t i = 0; i < a.size(); ++i) a[i] += b[i];
   }
   double Activation(double x) const {
+    if (e_.exact_gelu) return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
     if (!e_.gelu) return x / (1.0 + std::exp(-x));
     return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / 3.14159265358979) * (x + 0.044715 * x * x * x)));
   }
@@ -97,6 +113,7 @@ class Reference {
     return Vector(row.begin(), row.end());
   }
 
+  // With the bias that belongs to the matrix, if there is one.
   Vector Multiply(const std::string& name, const Vector& x) const {
     const llm::GgufTensorInfo* t = file_.FindTensor(name);
     Vector out;
@@ -106,33 +123,48 @@ class Reference {
       for (size_t c = 0; c < row.size(); ++c) sum += row[c] * x[c];
       out.push_back(sum);
     }
+    const std::string bias = BiasOf(name);
+    if (Has(bias)) Add(out, Row(bias, 0));
     return out;
   }
 
-  // Of each piece of x that is as long as the weights.
+  static std::string BiasOf(const std::string& name) { return name.substr(0, name.rfind('.')) + ".bias"; }
+
+  // Of each piece of x that is as long as the weights. If there are more rows of weights, each piece has its own.
   Vector Norm(Vector x, const std::string& name) const {
-    const Vector weight = Row(name, 0);
+    const size_t rows = static_cast<size_t>(file_.FindTensor(name)->ne[1]);
+    Vector weight = Row(name, 0);
     for (size_t begin = 0; begin < x.size(); begin += weight.size()) {
+      if (rows > 1u) weight = Row(name, begin / weight.size());
+      if (e_.layer_norm) {
+        double mean = 0.0;
+        for (size_t c = 0; c < weight.size(); ++c) mean += x[begin + c] / static_cast<double>(weight.size());
+        for (size_t c = 0; c < weight.size(); ++c) x[begin + c] -= mean;
+      }
       double squares = 0.0;
       for (size_t c = 0; c < weight.size(); ++c) squares += x[begin + c] * x[begin + c];
       const double root = std::sqrt(squares / static_cast<double>(weight.size()) + double{cfg_.rms_norm_eps});
       for (size_t c = 0; c < weight.size(); ++c) x[begin + c] *= weight[c] / root;
     }
+    if (Has(BiasOf(name))) Add(x, Row(BiasOf(name), 0));
     return x;
   }
 
   // Turns pairs with half the head between them (NeoX), or pairs of neighbours.
   void Rotate(double* head, size_t position, bool windowed) const {
-    const bool neox = cfg_.architecture != "llama";
-    const size_t half = head_dim_ / 2u;
+    const size_t dims = cfg_.rope_dims != 0u ? cfg_.rope_dims : head_dim_;
+    const size_t half = dims / 2u;
+    const std::vector<float>& factors = e_.long_factors ? cfg_.long_rope_factors : cfg_.short_rope_factors;
+    const double size = cfg_.rope_attention_factor > 0.0f ? double{cfg_.rope_attention_factor} : 1.0;
     for (size_t i = 0; i < half; ++i) {
       const double base = windowed ? e_.window_rope_base : e_.rope_base;
       const double angle = static_cast<double>(position) * (windowed ? e_.window_rope_scale : e_.rope_scale) *
-                           std::pow(base, -2.0 * static_cast<double>(i) / head_dim_);
-      double& a = head[neox ? i : 2u * i];
-      double& b = head[neox ? i + half : 2u * i + 1u];
-      const double turned = a * std::cos(angle) - b * std::sin(angle);
-      b = a * std::sin(angle) + b * std::cos(angle);
+                           std::pow(base, -2.0 * static_cast<double>(i) / static_cast<double>(dims)) /
+                           (factors.empty() ? 1.0 : double{factors[i]});
+      double& a = head[e_.neox_rope ? i : 2u * i];
+      double& b = head[e_.neox_rope ? i + half : 2u * i + 1u];
+      const double turned = size * (a * std::cos(angle) - b * std::sin(angle));
+      b = size * (a * std::sin(angle) + b * std::cos(angle));
       a = turned;
     }
   }
@@ -141,16 +173,26 @@ class Reference {
     const bool windowed = e_.windowed(layer);
     Rows q, k, v, out;
     for (size_t i = 0; i < h.size(); ++i) {
-      const Vector x = Norm(h[i], p + "attn_norm.weight");
-      q.push_back(Multiply(p + "attn_q.weight", x));
-      k.push_back(Multiply(p + "attn_k.weight", x));
-      v.push_back(Multiply(p + "attn_v.weight", x));
+      const Vector x = Norm(h[i], p + (Has(p + "attn_norm_2.weight") ? "attn_norm_2.weight" : "attn_norm.weight"));
+      if (Has(p + "attn_qkv.weight")) {
+        const Vector all = Multiply(p + "attn_qkv.weight", x);
+        const auto k_at = all.begin() + cfg_.n_heads * head_dim_, v_at = k_at + cfg_.n_kv_heads * head_dim_;
+        q.emplace_back(all.begin(), k_at);
+        k.emplace_back(k_at, v_at);
+        v.emplace_back(v_at, all.end());
+      } else {
+        q.push_back(Multiply(p + "attn_q.weight", x));
+        k.push_back(Multiply(p + "attn_k.weight", x));
+        v.push_back(Multiply(p + "attn_v.weight", x));
+      }
       if (Has(p + "attn_q_norm.weight")) {
         q[i] = Norm(q[i], p + "attn_q_norm.weight");
         k[i] = Norm(k[i], p + "attn_k_norm.weight");
       }
-      for (size_t at = 0; at < q[i].size(); at += head_dim_) Rotate(q[i].data() + at, i, windowed);
-      for (size_t at = 0; at < k[i].size(); at += head_dim_) Rotate(k[i].data() + at, i, windowed);
+      if (windowed || !e_.rope_in_window_only) {
+        for (size_t at = 0; at < q[i].size(); at += head_dim_) Rotate(q[i].data() + at, i, windowed);
+        for (size_t at = 0; at < k[i].size(); at += head_dim_) Rotate(k[i].data() + at, i, windowed);
+      }
       Vector joined(q[i].size());
       const size_t first = windowed && i + 1u > e_.window ? i + 1u - e_.window : 0u;
       for (size_t head = 0; head < cfg_.n_heads; ++head) {
@@ -311,13 +353,91 @@ std::vector<Case> GemmaCases() {
   return cases;
 }
 
+std::vector<Case> OtherCases() {
+  std::vector<Case> cases;
+  // Llama too, as a check of the plain implementation.
+  Expected llama;
+  llama.neox_rope = false;
+  cases.push_back({"llama", SmallModel("llama", 2), llama});
+
+  Expected e;
+  llm::SyntheticLlamaConfig cfg = SmallModel("phi3", 2);
+  cases.push_back({"phi3", cfg, e});
+  cfg.joint_qkv = true;
+  cfg.tied_embeddings = false;
+  cfg.rope_dims = 8;  // of 12
+  cfg.short_rope_factors = {1.0f, 1.1f, 1.3f, 1.5f};
+  cfg.long_rope_factors = {1.0f, 2.0f, 5.0f, 9.0f};
+  cfg.rope_attention_factor = 1.19f;
+  cfg.rope_scaling_type = "longrope";
+  cfg.original_context_length = 64;
+  cases.push_back({"phi3 with short contexts", cfg, e});
+  cfg.original_context_length = 31;  // the contexts in the test have 32 or 64
+  e.long_factors = true;
+  cases.push_back({"phi3 with long contexts", cfg, e});
+
+  e = {};
+  e.layer_norm = true;
+  e.gelu = true;
+  cases.push_back({"starcoder2", SmallModel("starcoder2", 2), e});
+
+  cfg = SmallModel("gptneox", 2);
+  cfg.joint_qkv = true;
+  cfg.n_kv_heads = cfg.n_heads;
+  cfg.head_dim = 0;
+  cfg.rope_dims = 2;
+  cfg.bias_spread = 1.0f;  // large enough that the two kinds of GELU differ
+  e.exact_gelu = true;
+  e.parallel = true;
+  cases.push_back({"gptneox", cfg, e});
+  cfg.parallel_residual = 0;
+  e.parallel = false;
+  cases.push_back({"gptneox one after another", cfg, e});
+  cfg.parallel_residual = 1;
+  cfg.hidden_activation = "gelu_fast";
+  e.parallel = true;
+  e.exact_gelu = false;
+  cases.push_back({"gptneox with another activation", cfg, e});
+  cfg.hidden_activation.clear();
+  cfg.n_layers = 44;
+  cases.push_back({"gptneox 20B", cfg, e});
+
+  cfg = SmallModel("falcon", 2);
+  cfg.joint_qkv = true;
+  cfg.n_kv_heads = 1;
+  cfg.head_dim = 0;
+  cases.push_back({"falcon", cfg, e});
+  cfg.second_attention_norm = true;
+  cfg.n_kv_heads = 2;
+  cases.push_back({"falcon 40B", cfg, e});
+
+  cfg = SmallModel("command-r", 2);
+  e.gelu = false;
+  e.neox_rope = false;
+  cases.push_back({"command-r without a scale", cfg, e});
+  cfg.logit_scale = 0.0625f;
+  cfg.qk_norm = true;  // Command-R+
+  e.logit_scale = 0.0625;
+  cases.push_back({"command-r", cfg, e});
+  cfg.qk_norm = false;
+  cfg.logit_scale = 0.5f;
+  e.logit_scale = 0.5;
+  cfg.architecture = "cohere2";
+  cfg.n_layers = 5;
+  cfg.sliding_window = e.window = 4;
+  cfg.window_rope_freq_base = 300.0f;  // ignored
+  e.rope_in_window_only = true;
+  e.windowed = [](uint32_t layer) { return layer != 3u; };
+  cases.push_back({"cohere2", cfg, e});
+  return cases;
+}
+
 }  // namespace
 
 TEST_CASE(ArchitecturesMatchThePlainImplementation) {
   {
     std::vector<Case> cases = GemmaCases();
-    // Llama too, as a check of the plain implementation.
-    cases.push_back({"llama", SmallModel("llama", 2), Expected{}});
+    for (Case& c : OtherCases()) cases.push_back(std::move(c));
     for (const Case& c : cases) {
       Rows expected;
       for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
@@ -327,10 +447,10 @@ TEST_CASE(ArchitecturesMatchThePlainImplementation) {
         if (expected.empty()) expected = Reference(m.gguf, c.cfg, c.expected).Logits(kText);
         for (size_t step : {size_t{1}, size_t{5}, kText.size()}) {
           const double worst = WorstDifference(m, expected, step);
-          if (worst > 3e-4) std::cerr << c.name << ", " << step << " at a time: " << worst << "\n";
-          EXPECT_TRUE(worst < 3e-4);
+          if (worst > 1e-5) std::cerr << c.name << ", " << step << " at a time: " << worst << "\n";
+          EXPECT_TRUE(worst < 1e-5);
         }
-        EXPECT_TRUE(WorstBatchDifference(m, expected) < 3e-4);
+        EXPECT_TRUE(WorstBatchDifference(m, expected) < 1e-5);
       }
     }
   }
@@ -341,6 +461,7 @@ TEST_CASE(ArchitecturesMatchThePlainImplementation) {
 // give what it gives alone, which needs the RoPE of that layer.
 TEST_CASE(ShiftUsesTheRopeOfEachLayer) {
   {
+    std::vector<llm::SyntheticLlamaConfig> configs;
     for (bool windowed : {false, true}) {
       llm::SyntheticLlamaConfig cfg = SmallModel("gemma3", 1);
       cfg.qk_norm = true;
@@ -348,6 +469,20 @@ TEST_CASE(ShiftUsesTheRopeOfEachLayer) {
       cfg.window_rope_freq_base = 100.0f;
       cfg.sliding_window = 100;
       cfg.windowed_layers = {windowed};
+      configs.push_back(cfg);
+      cfg = SmallModel("cohere2", 1);  // has no RoPE without a window
+      cfg.sliding_window = 100;
+      cfg.windowed_layers = {windowed};
+      configs.push_back(cfg);
+      cfg = SmallModel("phi3", 1);
+      cfg.rope_dims = 8;
+      cfg.short_rope_factors = {1.0f, 1.1f, 1.3f, 1.5f};
+      cfg.long_rope_factors = {1.0f, 2.0f, 5.0f, 9.0f};
+      cfg.rope_attention_factor = 1.19f;
+      cfg.original_context_length = windowed ? 16 : 32;  // the context has 32
+      configs.push_back(cfg);
+    }
+    for (const llm::SyntheticLlamaConfig& cfg : configs) {
       Model m(BackendKind::Cpu, cfg);
       std::vector<float> logits[2];
       for (int moved = 0; moved < 2; ++moved) {
@@ -393,6 +528,78 @@ TEST_CASE(FilesWithMissingPartsAreRefused) {
       EXPECT_TRUE(model == nullptr);
       EXPECT_EQ(hr, Result::ErrNotFound);
     }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(BadFilesOfOtherArchitecturesAreRefused) {
+  {
+    const auto load = [](const llm::SyntheticLlamaConfig& cfg) { return Model(BackendKind::Cpu, cfg).result; };
+    // The same file with another name for one of the tensors.
+    const auto load_without = [](const llm::SyntheticLlamaConfig& cfg, const std::string& name) {
+      Model good(BackendKind::Cpu, cfg);
+      EXPECT_EQ(good.result, Result::Ok);
+      const auto at = std::search(good.gguf.begin(), good.gguf.end(), name.begin(), name.end());
+      EXPECT_TRUE(at != good.gguf.end());
+      *at = 'x';
+      Result hr = Result::Ok;
+      auto model = sdk::LoadModelFromMemory(good.rt.Get(), good.dev.Get(),
+                                            xpcom::ByteSlice(good.gguf.data(), good.gguf.size()), {}, &hr);
+      return hr;
+    };
+    llm::SyntheticLlamaConfig cfg = SmallModel("starcoder2", 2);
+    for (const char* name : {"blk.0.attn_norm.bias", "blk.1.ffn_norm.bias", "blk.0.attn_q.bias", "blk.1.attn_output.bias",
+                             "blk.0.ffn_up.bias", "blk.1.ffn_down.bias", "output_norm.bias"}) {
+      EXPECT_EQ(load_without(cfg, name), Result::ErrNotFound);
+    }
+    cfg = SmallModel("falcon", 2);
+    cfg.second_attention_norm = true;
+    EXPECT_EQ(load_without(cfg, "blk.1.attn_norm_2.bias"), Result::ErrNotFound);
+
+    cfg = SmallModel("phi3", 2);
+    cfg.short_rope_factors = cfg.long_rope_factors = std::vector<float>(6, 1.0f);
+    EXPECT_EQ(load_without(cfg, "rope_factors_long.weight"), Result::ErrInvalidArg);
+    EXPECT_EQ(load_without(cfg, "rope_factors_short.weight"), Result::ErrInvalidArg);
+    cfg.long_rope_factors.pop_back();
+    EXPECT_EQ(load(cfg), Result::ErrInvalidArg);
+    cfg = SmallModel("phi3", 2);
+    cfg.rope_scaling_type = "longrope";  // without the factors
+    EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
+
+    cfg = SmallModel("gptneox", 2);
+    for (const char* kind : {"gelu", "gelu_new", "silu"}) {
+      cfg.hidden_activation = kind;
+      EXPECT_EQ(load(cfg), Result::Ok);
+    }
+    cfg.hidden_activation = "relu";
+    EXPECT_EQ(load(cfg), Result::ErrNotImplemented);
+
+    EXPECT_EQ(load(SmallModel("cohere2", 2)), Result::ErrInvalidArg);  // no window
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+// The keys in a saved state were turned with one of the two lists of factors.
+TEST_CASE(StatesOfLongAndShortContextsAreNotMixed) {
+  {
+    llm::SyntheticLlamaConfig cfg = SmallModel("phi3", 1);
+    cfg.short_rope_factors = std::vector<float>(6, 1.0f);
+    cfg.long_rope_factors = std::vector<float>(6, 2.0f);
+    cfg.original_context_length = 32;
+    Model m(BackendKind::Cpu, cfg);
+    const auto make = [&](uint32_t size) {
+      ContextExParams p{};
+      p.max_seq_len = size;
+      auto ctx = sdk::CreateContextEx(m.model.Get(), p);
+      EXPECT_EQ(ctx->EvalTokens(Int32Slice(kText.data(), 4)), Result::Ok);
+      return xpcom::QueryInterface<IKvCacheExt>(ctx.Get());
+    };
+    auto small = make(32), large = make(33);
+    xpcom::ComPtr<xpcom::IBuffer> state;
+    EXPECT_EQ(small->SaveState(state.Put()), Result::Ok);
+    const xpcom::ByteSlice bytes(state->Data(), state->Size());
+    EXPECT_EQ(make(16)->LoadState(bytes), Result::Ok);
+    EXPECT_EQ(large->LoadState(bytes), Result::ErrInvalidArg);
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
@@ -485,10 +692,29 @@ TEST_CASE(DecoderGraphOperationsFollowTheirFormulas) {
         return xpcom::QueryInterface<IDecoderGraphExt>(graph)->Tanh(tv.Get(), out);
       }) < 1e-6);
 
+      const double pi = 3.14159265358979;
+      const std::pair<UnaryOp, std::function<double(double)>> functions[] = {
+          {UnaryOp::SiLU, [](double t) { return t / (1.0 + std::exp(-t)); }},
+          {UnaryOp::Gelu, [pi](double t) { return 0.5 * t * (1.0 + std::tanh(std::sqrt(2.0 / pi) * (t + 0.044715 * t * t * t))); }},
+          {UnaryOp::GeluErf, [](double t) { return 0.5 * t * (1.0 + std::erf(t / std::sqrt(2.0))); }},
+          {UnaryOp::Tanh, [](double t) { return std::tanh(t); }},
+      };
+      for (const auto& function : functions) {
+        Vector values;
+        for (float value : v) values.push_back(function.second(double{value}));
+        const UnaryOp op = function.first;
+        EXPECT_TRUE(worst(values, [&](IComputeGraph* graph, ITensor** out) {
+          return xpcom::QueryInterface<IUnaryGraphExt>(graph)->Unary(op, tv.Get(), out);
+        }) < 1e-6);
+      }
+
       xpcom::ComPtr<IComputeGraph> graph;
       EXPECT_EQ(m.dev->CreateGraph(graph.Put()), Result::Ok);
       auto ext = xpcom::QueryInterface<IDecoderGraphExt>(graph.Get());
       xpcom::ComPtr<ITensor> out;
+      auto unary = xpcom::QueryInterface<IUnaryGraphExt>(graph.Get());
+      EXPECT_EQ(unary->Unary(static_cast<UnaryOp>(99), tv.Get(), out.Put()), Result::ErrNotImplemented);
+      EXPECT_EQ(unary->Unary(UnaryOp::GeluErf, nullptr, out.Put()), Result::ErrInvalidPointer);
       p.struct_size = 0;
       EXPECT_EQ(ext->FlashAttentionRunsEx(tq.Get(), tk.Get(), tv.Get(), runs.Get(), rows.Get(), &p, out.Put()),
                 Result::ErrInvalidArg);

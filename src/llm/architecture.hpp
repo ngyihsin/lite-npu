@@ -5,6 +5,8 @@
 
 namespace litenpu::llm {
 
+enum class Activation : uint8_t { SiLU, Gelu /* approximated with tanh */, GeluErf };
+
 // What is special about a model architecture. Everything else is as in Llama. A file can change most of the numbers.
 struct Architecture {
   const char* name = "";  // general.architecture
@@ -12,17 +14,32 @@ struct Architecture {
   bool neox_rope = false;
   bool scaled_embeddings = false;  // by sqrt(n_embd)
   bool post_norms = false;         // also a norm after the attention and one after the FFN
-  bool gelu = false;               // in the FFN, instead of SiLU
+  bool layer_norm = false;         // instead of the norm by the root mean square
+  bool norm_biases = false;        // the file must have a bias for each norm
+  bool biases = false;             // and for each matrix in the layers
+
+  Activation activation = Activation::SiLU;  // of the FFN
+  bool activation_in_file = false;           // the file can name another one
+  uint32_t n_layers_of_gelu = 0;             // the model with this many layers has Activation::Gelu
+  bool gated_ffn = true;                     // activation(gate * x) * (up * x), otherwise activation(up * x)
+  bool joint_gate = false;                   // the matrix for up starts with the rows of the gate
+
+  // The FFN reads the input of the layer, not the output of the attention...
+  bool parallel = false;     // ...if the file does not say otherwise
+  bool shared_norm = false;  // ...after the same norm as the attention, and always
 
   // Sliding windows. Of each window_pattern layers, the last one sees everything; 0 = all layers have the window.
   bool has_window = false;       // false = ignore the window in the file
   uint32_t default_window = 0;   // 0 = none, unless the file has one
   uint32_t window_pattern = 0;
   float window_rope_base = 0.0f;  // the layers with a window have their own RoPE; 0 = the same as the others
+  bool window_rope_in_file = true;  // the file can set that base
+  bool rope_in_window_only = false;  // the other layers do not know the positions
 
   // cap * tanh(x / cap) for the attention scores and the logits; 0 = no cap.
   float attention_soft_cap = 0.0f;
   float logit_soft_cap = 0.0f;
+  bool logit_scale = false;  // the file can have a factor for the logits
   // The model with this many layers divides the attention scores by sqrt(n_embd / n_heads), not sqrt(head_dim).
   uint32_t n_layers_of_wide_scale = 0;
 };

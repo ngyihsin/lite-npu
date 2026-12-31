@@ -98,6 +98,7 @@ struct ModelShape {
   uint32_t heads_per_kv_head = 1;
   bool tied_embeddings = true;
   bool is_70b = false;
+  bool falcon = false;
   bool has_importance = false;
 };
 
@@ -120,7 +121,8 @@ ModelShape ReadShape(const GgufFile& gguf) {
   shape.layers = static_cast<int>(layers);
   shape.heads_per_kv_head = heads / kv_heads;
   shape.tied_embeddings = gguf.FindTensor("output.weight") == nullptr;
-  shape.is_70b = layers == 80u && *arch != "qwen3";
+  shape.is_70b = layers == 80u && (*arch == "llama" || *arch == "qwen2");
+  shape.falcon = *arch == "falcon";
   return shape;
 }
 
@@ -133,9 +135,9 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
   const bool more_bits = layer < n / 8 || layer >= 7 * n / 8 || (layer - n / 8) % 3 == 2;
 
   if (name == "output.weight" || (shape.tied_embeddings && name == "token_embd.weight")) {
-    return base == DataType::Q8_0 ? base : DataType::Q6_K;
+    return base == DataType::Q8_0 || shape.falcon ? DataType::Q8_0 : DataType::Q6_K;
   }
-  if (Contains(name, "attn_v.weight")) {
+  if (Contains(name, "attn_v.weight") || Contains(name, "attn_qkv.weight")) {
     const bool shared = shape.heads_per_kv_head >= 4u;
     DataType type = base;
     if (mix == Mix::Q2_K_S && shared) type = DataType::Q4_K;
@@ -150,11 +152,18 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
   }
   if (Contains(name, "ffn_down")) {
     if (mix == Mix::Q2_K) return DataType::Q3_K;
-    if (mix == Mix::Q3_K_M) return layer < n / 16 ? DataType::Q5_K : DataType::Q4_K;
-    if (mix == Mix::Q3_K_L) return DataType::Q5_K;
+    if (mix == Mix::Q3_K_M) {
+      if (layer < n / 16) return DataType::Q5_K;
+      return shape.falcon && !more_bits ? DataType::Q3_K : DataType::Q4_K;
+    }
+    if (mix == Mix::Q3_K_L) return shape.falcon ? DataType::Q4_K : DataType::Q5_K;
+    if (mix == Mix::Q4_K_M && shape.falcon) {
+      if (layer < n / 16) return DataType::Q6_K;
+      return more_bits ? DataType::Q5_K : DataType::Q4_K;
+    }
     if ((mix == Mix::Q4_K_M || mix == Mix::Q5_K_M) && more_bits) return DataType::Q6_K;
     if (layer < n / 8) {
-      if (mix == Mix::Q4_K_S) return DataType::Q5_K;
+      if (mix == Mix::Q4_K_S) return shape.falcon ? DataType::Q4_K : DataType::Q5_K;
       if (mix == Mix::Q2_K_S) return DataType::Q4_K;
       if ((mix == Mix::IQ4_NL || mix == Mix::IQ4_XS) && !shape.has_importance) return DataType::Q5_K;
       if (mix == Mix::Q4_0 && shape.has_importance) return DataType::Q4_1;
@@ -163,6 +172,7 @@ DataType PickType(const MixInfo& info, const std::string& name, const ModelShape
     return base;
   }
   if (Contains(name, "attn_output.weight")) {
+    if (shape.falcon) return mix == Mix::Q3_K_L ? DataType::Q4_K : base;
     if (mix == Mix::Q2_K) return DataType::Q3_K;
     if (mix == Mix::Q3_K_M) return DataType::Q4_K;
     if (mix == Mix::Q3_K_L) return DataType::Q5_K;

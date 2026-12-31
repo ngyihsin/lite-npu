@@ -165,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-real-gguf
-          key: real-gguf-v7-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3
+          key: real-gguf-v8-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia
       - name: Download and verify pinned GGUF models and llama.cpp reference binaries
         run: |
           set -euo pipefail
@@ -222,6 +222,9 @@ jobs:
           download_file \
             "https://huggingface.co/ggml-org/gemma-3-270m-it-GGUF/resolve/e7647be17ae1108f2f605ed061ca0608b171afff/gemma-3-270m-it-Q8_0.gguf" \
             "$CACHE_DIR/gemma-3-270m-it-Q8_0.gguf"
+          download_file \
+            "https://huggingface.co/mradermacher/pythia-70m-GGUF/resolve/52d6f045404c9f93418df2a0144d20c9de34316b/pythia-70m.Q8_0.gguf" \
+            "$CACHE_DIR/pythia-70m.Q8_0.gguf"
 
           # Verify SHA-256 checksums on every run (both fresh downloads and cache hits) before extracting or loading.
           (
@@ -239,6 +242,7 @@ jobs:
           954e09a08ae26f39497aad78ede79349dd2097cd7887dc68124df9dc6e8d1ac6  bge-reranker-base-Q4_K_M.gguf
           22c9979ce4fbcdc5acdc310c6641c32797eff1aa980b8f7a2db8a8ea23429a48  qwen3-reranker-0.6b-q8_0.gguf
           0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3  gemma-3-270m-it-Q8_0.gguf
+          bfb20e9a71e764a6656e6bae10db176145939aa652f309ca77dca25a43967299  pythia-70m.Q8_0.gguf
           EOF
           )
 
@@ -444,6 +448,29 @@ jobs:
           ./build/test_real_gguf --model "$model" --batch --tokens 12 \
             --prompt "Once upon a time" --prompt "The capital of France is" --prompt "Hello" \
             --prompt "A list of colors: red, green, blue, yellow, orange,"
+          rm -rf "$WORK_DIR"
+      # GPT-NeoX: LayerNorm, biases, one matrix for Q, K and V, RoPE for a quarter of each head, and exact GELU.
+      - name: Verify Pythia
+        if: matrix.part == 'models'
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP:-/tmp}/litenpu-pythia"
+          mkdir -p "$WORK_DIR"
+          common=(
+            --litenpu-runner ./build/test_real_gguf
+            --llama-dir "${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+            --model "$HOME/.cache/litenpu-real-gguf/pythia-70m.Q8_0.gguf"
+            --reference-f32-dir "$WORK_DIR"
+          )
+          long=(--prompt-file tests/data/long_prompt.txt)
+          export LITENPU_DISABLE_INT8_ACT=1
+          python3 scripts/verify_real_gguf.py "${common[@]}" --prompt "The capital of France is" --tokens 24
+          python3 scripts/verify_real_gguf.py "${common[@]}" "${long[@]}" \
+            --min-prompt-tokens 300 --tokens 24 --no-parity --skip-tokenizer-stress
+          python3 scripts/verify_int8_accuracy.py "${common[@]}" "${long[@]}"
+          unset LITENPU_DISABLE_INT8_ACT
+          # The errors of the two programs are close for this model, so a few positions would not tell.
+          python3 scripts/verify_int8_accuracy.py "${common[@]}" "${long[@]}" --positions 300
           rm -rf "$WORK_DIR"
       - name: Verify embeddings against llama.cpp
         if: matrix.part == 'models'

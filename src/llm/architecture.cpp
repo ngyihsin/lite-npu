@@ -36,7 +36,7 @@ constexpr Architecture Gemma() {
   Architecture a = Named("gemma");
   a.neox_rope = true;
   a.scaled_embeddings = true;
-  a.gelu = true;
+  a.activation = Activation::Gelu;
   return a;
 }
 
@@ -64,8 +64,67 @@ constexpr Architecture Gemma3() {
   return a;
 }
 
+constexpr Architecture Phi3() {
+  Architecture a = Named("phi3");
+  a.neox_rope = true;
+  a.joint_gate = true;
+  return a;
+}
+
+// Those with LayerNorm and an FFN without a gate.
+constexpr Architecture Plain(const char* name) {
+  Architecture a = Named(name);
+  a.neox_rope = true;
+  a.layer_norm = true;
+  a.norm_biases = true;
+  a.gated_ffn = false;
+  a.activation = Activation::Gelu;
+  return a;
+}
+
+constexpr Architecture StarCoder2() {
+  Architecture a = Plain("starcoder2");
+  a.biases = true;
+  return a;
+}
+
+constexpr Architecture GptNeoX() {
+  Architecture a = Plain("gptneox");
+  a.biases = true;
+  a.activation = Activation::GeluErf;
+  a.activation_in_file = true;
+  a.n_layers_of_gelu = 44;  // 20B
+  a.parallel = true;
+  return a;
+}
+
+constexpr Architecture Falcon() {
+  Architecture a = Plain("falcon");
+  a.shared_norm = true;
+  return a;
+}
+
+constexpr Architecture CommandR() {
+  Architecture a = Named("command-r");
+  a.layer_norm = true;
+  a.shared_norm = true;
+  a.logit_scale = true;
+  return a;
+}
+
+constexpr Architecture Cohere2() {
+  Architecture a = CommandR();
+  a.name = "cohere2";
+  a.has_window = true;
+  a.window_pattern = 4;
+  a.window_rope_in_file = false;
+  a.rope_in_window_only = true;
+  return a;
+}
+
 constexpr std::array kArchitectures = {
-    Llama(), Qwen("qwen2"), Qwen("qwen3"), Gemma(), Gemma2(), Gemma3(), Encoder("bert"), Encoder("nomic-bert"),
+    Llama(), Qwen("qwen2"), Qwen("qwen3"), Gemma(), Gemma2(), Gemma3(), Phi3(), StarCoder2(), GptNeoX(), Falcon(), CommandR(), Cohere2(),
+    Encoder("bert"), Encoder("nomic-bert"),
 };
 
 }  // namespace
