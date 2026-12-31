@@ -27,6 +27,15 @@ constexpr Architecture Qwen(const char* name) {
   return a;
 }
 
+// Its matrices have the values -1, 0 and 1 times a factor, which is all in their data type.
+constexpr Architecture BitNet() {
+  Architecture a = Named("bitnet");
+  a.neox_rope = true;
+  a.sub_norms = true;
+  a.activation_in_file = true;
+  return a;
+}
+
 constexpr Architecture Qwen2Moe() {
   Architecture a = Qwen("qwen2moe");
   a.experts = Architecture::Experts::Required;
@@ -186,7 +195,7 @@ constexpr Architecture Recurrent(const char* name, Recurrence kind) {
 constexpr std::array kArchitectures = {
     Llama(),   Qwen("qwen2"), Qwen("qwen3"), Qwen2Moe(), Qwen3Moe(),      Olmoe(),  GptOss(),
     Gemma(),   Gemma2(),      Gemma3(),      Phi3(),     StarCoder2(),    GptNeoX(), Falcon(),
-    CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"),
+    BitNet(),  CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"),
     Recurrent("mamba", Recurrence::Mamba), Recurrent("mamba2", Recurrence::Mamba2),
     Recurrent("rwkv7", Recurrence::Rwkv7),
 };

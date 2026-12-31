@@ -85,6 +85,9 @@ struct LayerWeights {
   xpcom::ComPtr<ITensor> w_gate;
   xpcom::ComPtr<ITensor> w_up;
   xpcom::ComPtr<ITensor> w_down;
+  // Only in some models: the norms before wo and before w_down.
+  xpcom::ComPtr<ITensor> attn_sub_norm;
+  xpcom::ComPtr<ITensor> ffn_sub_norm;
   // Only in some models: the norms after the attention and after the FFN.
   xpcom::ComPtr<ITensor> attn_post_norm;
   xpcom::ComPtr<ITensor> ffn_post_norm;
@@ -1262,7 +1265,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     auto unary = xpcom::QueryInterface<IUnaryGraphExt>(graph.Get());
     const bool layer_norm = model_->arch->layer_norm;
     if (!encoder && (layer_norm || model_->activation == llm::Activation::Gelu)) return xpcom::Result::ErrNotImplemented;
-    if (!unary && model_->activation == llm::Activation::GeluErf) return xpcom::Result::ErrNotImplemented;
+    if (!unary && (model_->activation == llm::Activation::GeluErf || model_->activation == llm::Activation::ReluSquared)) {
+      return xpcom::Result::ErrNotImplemented;
+    }
     const auto add_bias = [&](xpcom::ComPtr<ITensor>& x, const xpcom::ComPtr<ITensor>& bias) {
       if (!bias) return xpcom::Result::Ok;
       xpcom::ComPtr<ITensor> sum;
@@ -1288,6 +1293,11 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       switch (model_->activation) {
         case llm::Activation::Gelu: return encoder->GELU(x.Get(), out.Put());
         case llm::Activation::GeluErf: return unary->Unary(UnaryOp::GeluErf, x.Get(), out.Put());
+        case llm::Activation::ReluSquared: {
+          xpcom::ComPtr<ITensor> relu;
+          XPCOM_TRY(unary->Unary(UnaryOp::Relu, x.Get(), relu.Put()));
+          return graph->Mul(relu.Get(), relu.Get(), out.Put());
+        }
         case llm::Activation::SiLU: break;
       }
       return graph->SiLU(x.Get(), out.Put());
@@ -1554,6 +1564,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(attn_3d->GetDesc(&ad));
       XPCOM_TRY(MakeReshapedView(
           dev, attn_3d.Get(), TensorDesc::Make2D(DataType::F32, ad.ne[0] * mi.n_heads, n_tok), attn_2d));
+      if (lw.attn_sub_norm) XPCOM_TRY(normalize(attn_2d, lw.attn_sub_norm, no_bias, attn_2d));
       XPCOM_TRY(graph->MulMat(lw.wo.Get(), attn_2d.Get(), attn_proj.Put()));
       if (lw.bo) {
         xpcom::ComPtr<ITensor> ob;
@@ -1578,6 +1589,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         if (lw.w_gate) XPCOM_TRY(multiply(lw.w_gate, ffn_in, lw.gate_bias, gate));
         XPCOM_TRY(multiply(lw.w_up, ffn_in, lw.up_bias, up));
         XPCOM_TRY(lw.w_gate ? combine(gate, up, ffn_act) : activate(up, ffn_act));
+        if (lw.ffn_sub_norm) XPCOM_TRY(normalize(ffn_act, lw.ffn_sub_norm, no_bias, ffn_act));
         XPCOM_TRY(multiply(lw.w_down, ffn_act, lw.down_bias, ffn_down));
       }
       if (lw.router) {
@@ -2973,6 +2985,8 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
         data->activation = llm::Activation::Gelu;
       } else if (kind == "silu" || kind == "swish") {
         data->activation = llm::Activation::SiLU;
+      } else if (kind == "relu2") {
+        data->activation = llm::Activation::ReluSquared;
       } else {
         return xpcom::Result::ErrNotImplemented;
       }
@@ -3421,6 +3435,10 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       if (traits->post_norms) {
         XPCOM_TRY(require_tensor(p + "post_attention_norm.weight", lw.attn_post_norm));
         XPCOM_TRY(require_tensor(p + "post_ffw_norm.weight", lw.ffn_post_norm));
+      }
+      if (traits->sub_norms) {
+        XPCOM_TRY(require_tensor(p + "attn_sub_norm.weight", lw.attn_sub_norm));
+        XPCOM_TRY(require_tensor(p + "ffn_sub_norm.weight", lw.ffn_sub_norm));
       }
       if (traits->latent_attention) {
         XPCOM_TRY(load_latent(p, lw));

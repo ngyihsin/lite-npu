@@ -28,6 +28,7 @@ struct Expected {
   double embedding_scale = 1.0;
   bool gelu = false;
   bool exact_gelu = false;
+  bool relu_squared = false;
   bool layer_norm = false;
   bool parallel = false;
   bool neox_rope = true;
@@ -93,6 +94,7 @@ class Reference {
           up.erase(up.begin(), up.begin() + cfg_.n_ff);
         }
         for (size_t c = 0; c < up.size(); ++c) up[c] = gate.empty() ? Activation(up[c]) : Activation(gate[c]) * up[c];
+        if (Has(p + "ffn_sub_norm.weight")) up = Norm(up, p + "ffn_sub_norm.weight");
         const Vector out = Multiply(p + "ffn_down.weight", up);
         Add(h[i], Has(p + "post_ffw_norm.weight") ? Norm(out, p + "post_ffw_norm.weight") : out);
       }
@@ -113,6 +115,7 @@ class Reference {
     for (size_t i = 0; i < a.size(); ++i) a[i] += b[i];
   }
   double Activation(double x) const {
+    if (e_.relu_squared) return x > 0.0 ? x * x : 0.0;
     if (e_.exact_gelu) return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
     if (!e_.gelu) return x / (1.0 + std::exp(-x));
     return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / 3.14159265358979) * (x + 0.044715 * x * x * x)));
@@ -324,6 +327,7 @@ class Reference {
         if (Has(p + "attn_sinks.weight")) total += std::exp(Row(p + "attn_sinks.weight", 0)[head]);
         for (size_t d = 0; d < head_dim_; ++d) joined[head * head_dim_ + d] /= total;
       }
+      if (Has(p + "attn_sub_norm.weight")) joined = Norm(joined, p + "attn_sub_norm.weight");
       out.push_back(Multiply(p + "attn_output.weight", joined));
     }
     return out;
@@ -477,7 +481,14 @@ std::vector<Case> OtherCases() {
   cases.push_back({"llama", SmallModel("llama", 2), llama});
 
   Expected e;
-  llm::SyntheticLlamaConfig cfg = SmallModel("phi3", 2);
+  llm::SyntheticLlamaConfig cfg = SmallModel("bitnet", 2);
+  cases.push_back({"bitnet", cfg, e});
+  cfg.hidden_activation = "relu2";
+  e.relu_squared = true;
+  cases.push_back({"bitnet with squares", cfg, e});
+
+  e = {};
+  cfg = SmallModel("phi3", 2);
   cases.push_back({"phi3", cfg, e});
   cfg.joint_qkv = true;
   cfg.tied_embeddings = false;

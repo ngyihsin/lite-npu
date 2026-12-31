@@ -385,6 +385,10 @@ std::vector<uint8_t> BuildSyntheticLlamaGguf(const SyntheticLlamaConfig& cfg) {
     const std::string p = "blk." + std::to_string(l) + ".";
     add_norm(p + "attn_norm");
     if (cfg.second_attention_norm) add_norm(p + "attn_norm_2");
+    if (arch == "bitnet") {
+      tensors.push_back(make_vec(p + "attn_sub_norm.weight", q_dim, 1.0f, cfg.random_norms));
+      tensors.push_back(make_vec(p + "ffn_sub_norm.weight", cfg.n_ff, 1.0f, cfg.random_norms));
+    }
     if (cfg.latent_rank != 0u) {
       add_latent_attention(p);
     } else if (cfg.joint_qkv) {
