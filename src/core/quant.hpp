@@ -209,22 +209,29 @@ void QuantizeInt8Row(const float* src, size_t k_elems, int8_t* qs, float* scales
 // dot(weight_row, act) for the weight types and lengths accepted by UseInt8Activations.
 float VecDotInt8(DataType weight_type, const void* weight_row, const Int8Row& act, size_t k_elems) noexcept;
 
-// The rounded activations of kInt8PanelRows tokens, stored so that one weight can be multiplied with all of them at
-// once: 4 values of token 0, the same 4 of token 1 and so on, then the next 4 values of token 0.
+// The rounded activations of 8 or 4 tokens, stored so that one weight can be multiplied with all of them at once: 4
+// values of token 0, the same 4 of token 1 and so on, then 4 other values of token 0. With 8 tokens those are the next
+// ones. With 4 tokens, 16 bytes are enough for that, so every 32 values are stored in the order 0, 4, 1, 5, 2, 6, 3, 7:
+// the kernel for AVX2 then finds the same values of both halves in one register.
 constexpr size_t kInt8PanelRows = 8;
+constexpr size_t kInt8HalfPanelRows = 4;
 struct Int8Panel {
   const int8_t* qs;        // k * kInt8PanelRows values
   const float* scales;     // for each 32 values: one scale per token
   const float* sums;       // for each 32 values: scale * (sum of the 32 qs) per token
   const float* half_sums;  // for each 16 values: the same for 16
+  size_t rows = kInt8PanelRows;  // or kInt8HalfPanelRows
 };
+// Where values 4 * four to 4 * four + 3 of every 32 start in a panel for 4 tokens.
+constexpr size_t HalfPanelOffset(size_t four) noexcept { return ((four % 4u) * 2u + four / 4u) * 16u; }
 
-// Fills the four arrays of a panel. Tokens after n_rows become zeros.
+// Fills the four arrays of a panel for panel_rows tokens. Tokens after n_rows become zeros.
 void PackInt8Panel(const Int8Row* rows, size_t n_rows, size_t k_elems, int8_t* qs, float* scales, float* sums,
-                   float* half_sums) noexcept;
+                   float* half_sums, size_t panel_rows = kInt8PanelRows) noexcept;
 
 // VecDotInt8 for every token of a panel, several times faster because the weights are only unpacked once. The results
-// are bit-identical: rounding activations magnifies even the smallest difference from layer to layer.
+// are bit-identical: rounding activations magnifies even the smallest difference from layer to layer. Writes act.rows
+// values.
 void VecDotInt8Panel(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,
                      float out[kInt8PanelRows]) noexcept;
 

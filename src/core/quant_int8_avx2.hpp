@@ -4,7 +4,7 @@
 //
 // Every format becomes groups of whole-number weights with a scale, and for unsigned weights an offset ("min"). The
 // kernels add the products of a group as integers, and keep one floating-point total for each of the 8 or 16 groups in
-// 256 weights. DotRow handles one token and DotPanel eight. They do the same floating-point operations in the same
+// 256 weights. DotRow handles one token, DotHalfPanel four and DotPanel eight. They do the same floating-point operations in the same
 // order, so a prompt gives bit-identical results however it is divided into batches.
 
 #include <immintrin.h>
@@ -378,6 +378,67 @@ inline void DotPanel(const void* row, const Int8Panel& act, size_t k, float* out
   _mm256_storeu_ps(out, _mm256_add_ps(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3])));
 }
 
+// A register holds 4 products of each token for weights of the first 16 of a group in its low half, and for those of the
+// other 16 in its high half.
+template <typename Block, typename Traits>
+inline void DotHalfPanel(const void* row, const Int8Panel& act, size_t k, float* out) noexcept {
+  constexpr size_t kRows = kInt8HalfPanelRows;
+  constexpr size_t kFit = 32767u / static_cast<size_t>(2 * 127 * Traits::kMax);
+  constexpr size_t kStep = kFit >= 4u ? 4u : kFit >= 2u ? 2u : 1u;  // as in DotPanel
+  static_assert(kFit >= 1u);
+  // The lanes of DotRow, for 4 tokens each: one per group, or one for each half of it.
+  __m256 halves[Traits::kPer16 ? 8 : 1];
+  __m128 acc[Traits::kPer16 ? 1 : 8];
+  for (auto& a : halves) a = _mm256_setzero_ps();
+  for (auto& a : acc) a = _mm_setzero_ps();
+  ForEach256<Block>(row, k, [&](const AvxWeights256& u, size_t first, size_t groups) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (size_t g = 0; g < groups; ++g) {
+      const int8_t* a = act.qs + (first + g) * 32u * kRows;
+      const __m256i vw[4] = {_mm256_shuffle_epi32(u.w[g], 0x00), _mm256_shuffle_epi32(u.w[g], 0x55),
+                             _mm256_shuffle_epi32(u.w[g], 0xAA), _mm256_shuffle_epi32(u.w[g], 0xFF)};
+      __m256i sum32 = _mm256_setzero_si256();
+      for (size_t c = 0; c < 4u; c += kStep) {
+        __m256i sum16 = _mm256_setzero_si256();
+        for (size_t s = c; s < c + kStep; ++s) {
+          const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + s * 32u));
+          sum16 = _mm256_add_epi16(sum16, PairProducts<Traits::kSigned>(vw[s], va));
+        }
+        sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(sum16, ones));
+      }
+      const __m128 act_scale = _mm_loadu_ps(act.scales + (first + g) * kRows);
+      if constexpr (Traits::kPer16) {
+        const auto both = [](const float* two) {
+          return _mm256_set_m128(_mm_set1_ps(two[1]), _mm_set1_ps(two[0]));
+        };
+        const __m256 scale = _mm256_mul_ps(both(u.scale + 2u * g), _mm256_set_m128(act_scale, act_scale));
+        halves[g] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(sum32), halves[g]);
+        if constexpr (!Traits::kSigned) {
+          const __m256 sums = _mm256_loadu_ps(act.half_sums + (first + g) * 2u * kRows);
+          halves[g] = _mm256_fmadd_ps(both(u.min + 2u * g), sums, halves[g]);
+        }
+      } else {
+        const __m128i total = _mm_add_epi32(_mm256_castsi256_si128(sum32), _mm256_extracti128_si256(sum32, 1));
+        acc[g] = _mm_fmadd_ps(_mm_mul_ps(_mm_set1_ps(u.scale[g]), act_scale), _mm_cvtepi32_ps(total), acc[g]);
+        if constexpr (!Traits::kSigned) {
+          acc[g] = _mm_fmadd_ps(_mm_set1_ps(u.min[g]), _mm_loadu_ps(act.sums + (first + g) * kRows), acc[g]);
+        }
+      }
+    }
+  });
+  // The order of HsumPs8.
+  __m128 four[4];
+  for (size_t i = 0; i < 4u; ++i) {
+    if constexpr (Traits::kPer16) {
+      const __m256 lanes = _mm256_add_ps(halves[i], halves[4u + i]);
+      four[i] = _mm_add_ps(_mm256_castps256_ps128(lanes), _mm256_extractf128_ps(lanes, 1));
+    } else {
+      four[i] = _mm_add_ps(acc[i], acc[4u + i]);
+    }
+  }
+  _mm_storeu_ps(out, _mm_add_ps(_mm_add_ps(four[0], four[2]), _mm_add_ps(four[1], four[3])));
+}
+
 // Calls fn with a null pointer to the block type and the traits of a format, or returns otherwise.
 template <typename Result, typename Fn>
 inline Result VisitAvxFormat(DataType dt, Result otherwise, Fn&& fn) noexcept {
@@ -425,7 +486,11 @@ inline float VecDotInt8Avx2Impl(DataType weight_type, const void* row, const Int
 inline void VecDotInt8PanelAvx2Impl(DataType weight_type, const void* row, const Int8Panel& act, size_t k,
                                     float* out) noexcept {
   VisitAvxFormat(weight_type, false, [&](auto* block, auto traits) {
-    DotPanel<BlockOf<decltype(block)>, decltype(traits)>(row, act, k, out);
+    if (act.rows == kInt8PanelRows) {
+      DotPanel<BlockOf<decltype(block)>, decltype(traits)>(row, act, k, out);
+    } else {
+      DotHalfPanel<BlockOf<decltype(block)>, decltype(traits)>(row, act, k, out);
+    }
     return true;
   });
 }

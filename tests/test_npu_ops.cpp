@@ -741,25 +741,29 @@ void ForEachPanelToken(DataType dt, const std::vector<uint8_t>& w, const std::ve
     core::QuantizeInt8Row(row.data(), k, qs[t].data(), scales[t].data(), sums[t].data());
     rows.push_back({qs[t].data(), scales[t].data(), sums[t].data()});
   }
-  std::vector<int8_t> panel_qs(k * kTokens, 99);
-  std::vector<float> panel_scales(k / 32 * kTokens, 99.0f), panel_sums(k / 32 * kTokens, 99.0f);
-  std::vector<float> panel_half_sums(k / 16 * kTokens, 99.0f);
-  core::PackInt8Panel(rows.data(), n_tokens, k, panel_qs.data(), panel_scales.data(), panel_sums.data(),
-                      panel_half_sums.data());
-  const core::Int8Panel panel{panel_qs.data(), panel_scales.data(), panel_sums.data(), panel_half_sums.data()};
-  const auto run = [&](auto panel_kernel, auto row_kernel) {
-    float result[core::kInt8PanelRows];
-    panel_kernel(dt, w.data(), panel, k, result);
-    for (size_t t = 0; t < kTokens; ++t) {
-      EXPECT_EQ(result[t], t < n_tokens ? row_kernel(dt, w.data(), rows[t], k) : 0.0f);
-      check(t, result[t], t < n_tokens ? core::VecDotInt8Scalar(dt, w.data(), rows[t], k) : 0.0f);
-    }
-  };
-  run(core::VecDotInt8PanelScalar, core::VecDotInt8Scalar);
-  run(core::VecDotInt8Panel, core::VecDotInt8);
+  // Panels for 8 tokens, and for 4 if that is enough.
+  for (size_t panel_rows : {core::kInt8PanelRows, core::kInt8HalfPanelRows}) {
+    if (n_tokens > panel_rows) continue;
+    std::vector<int8_t> panel_qs(k * kTokens, 99);
+    std::vector<float> panel_scales(k / 32 * kTokens, 99.0f), panel_sums(k / 32 * kTokens, 99.0f);
+    std::vector<float> panel_half_sums(k / 16 * kTokens, 99.0f);
+    core::PackInt8Panel(rows.data(), n_tokens, k, panel_qs.data(), panel_scales.data(), panel_sums.data(),
+                        panel_half_sums.data(), panel_rows);
+    const core::Int8Panel panel{panel_qs.data(), panel_scales.data(), panel_sums.data(), panel_half_sums.data(), panel_rows};
+    const auto run = [&](auto panel_kernel, auto row_kernel) {
+      float result[core::kInt8PanelRows];
+      panel_kernel(dt, w.data(), panel, k, result);
+      for (size_t t = 0; t < panel_rows; ++t) {
+        EXPECT_EQ(result[t], t < n_tokens ? row_kernel(dt, w.data(), rows[t], k) : 0.0f);
+        check(t, result[t], t < n_tokens ? core::VecDotInt8Scalar(dt, w.data(), rows[t], k) : 0.0f);
+      }
+    };
+    run(core::VecDotInt8PanelScalar, core::VecDotInt8Scalar);
+    run(core::VecDotInt8Panel, core::VecDotInt8);
 #if defined(__aarch64__) || defined(_M_ARM64)
-  run(core::VecDotInt8PanelNeon, core::VecDotInt8Neon);
+    run(core::VecDotInt8PanelNeon, core::VecDotInt8Neon);
 #endif
+  }
 }
 
 TEST_CASE(Int8ActivationKernelsMatchReference) {
@@ -854,9 +858,11 @@ TEST_CASE(Int8PanelKernelsCannotOverflow) {
     }
     for (int byte = 0; byte < 256; ++byte) {
       fill(byte);
-      ForEachPanelToken(dt, w, std::vector<float>(k, 2.0f), 8, [&](size_t, float got, float expected) {
-        EXPECT_NEAR(got, expected, size * 2e-6);
-      });
+      for (size_t n_tokens : {8u, 4u}) {
+        ForEachPanelToken(dt, w, std::vector<float>(k, 2.0f), n_tokens, [&](size_t, float got, float expected) {
+          EXPECT_NEAR(got, expected, size * 2e-6);
+        });
+      }
     }
   }
 }

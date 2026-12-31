@@ -528,7 +528,11 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
 // MulMat handles prompt tokens in tiles of this many.
 constexpr size_t kTile = kInt8PanelRows;
 // With fewer tokens than this in a tile, one at a time is faster than a panel.
-constexpr size_t kMinPanelTokens = 4;
+constexpr size_t kMinPanelTokens = 3;
+// A panel for 4 tokens takes about 0.7 times as long as one for 8.
+constexpr size_t PanelRows(size_t tokens) noexcept {
+  return tokens <= kInt8HalfPanelRows ? kInt8HalfPanelRows : kInt8PanelRows;
+}
 
 HtpStatus ExecMulMat(const KernelTensorView& w,
                      const KernelTensorView& x,
@@ -612,7 +616,7 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
         for (size_t i = 0; i < tokens; ++i) {
           rows[i] = round_row(t * kTile + i, qs.data() + i * k, scales.data() + i * x_blocks, sums.data() + i * x_blocks);
         }
-        PackInt8Panel(rows, tokens, k, tile_qs, tile_scale, tile_sum, tile_sum + tile_scales);
+        PackInt8Panel(rows, tokens, k, tile_qs, tile_scale, tile_sum, tile_sum + tile_scales, PanelRows(tokens));
       }
     });
   }
@@ -627,7 +631,7 @@ HtpStatus ExecMulMat(const KernelTensorView& w,
     const float* tile_sum = act_sums + t * tile_scales * 3u;
     if (int8_act && tokens >= kMinPanelTokens) {
       float dots[kTile];
-      VecDotInt8Panel(w.dtype, w_row, {tile_qs, tile_scale, tile_sum, tile_sum + tile_scales}, k, dots);
+      VecDotInt8Panel(w.dtype, w_row, {tile_qs, tile_scale, tile_sum, tile_sum + tile_scales, PanelRows(tokens)}, k, dots);
       for (size_t i = 0; i < tokens; ++i) y[i * n] = dots[i];
       return;
     }
