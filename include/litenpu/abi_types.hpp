@@ -599,9 +599,14 @@ struct ContextExParams {
   DataType v_cache_type = DataType::F32;
   uint32_t max_sequences = 1;        // for IBatchEvalExt, up to 1024; they share the max_seq_len cells
   uint32_t max_ubatch_tokens = 512;  // longer inputs are evaluated in chunks, to need less memory; 0 = no limit
+  // 1 = layers with a sliding window only cache as many tokens as they need: 2 windows for each sequence, and
+  // max_ubatch_tokens for all. Then a sequence can not always go back; see IBatchEvalExt. No effect if that is not
+  // smaller than max_seq_len, or without a limit for the chunks.
+  uint32_t small_window_cache = 0;
+  uint32_t reserved = 0;
 };
 static_assert(std::is_standard_layout_v<ContextExParams> && std::is_trivially_copyable_v<ContextExParams>);
-static_assert(offsetof(ContextExParams, max_sequences) == 24 && sizeof(ContextExParams) == 32);
+static_assert(offsetof(ContextExParams, max_sequences) == 24 && sizeof(ContextExParams) == 40);
 
 // Tokens for IBatchEvalExt::EvalBatch. Each pointer is to n_tokens values, or null.
 struct BatchDesc {

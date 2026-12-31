@@ -170,10 +170,33 @@ KvCells::ShiftResult KvCells::Shift(
   return ShiftResult::Ok;
 }
 
-void KvCells::AppendRuns(size_t seq, size_t n, std::vector<Run>& out) const {
+bool KvCells::MakeRoom(size_t n, int64_t n_last, const std::vector<Range>& keep) noexcept {
+  while (free_ < n) {
+    // From the sequence with the most tokens to spare, so that all can go back about as far.
+    size_t best = 0, best_first = 0, best_count = 0, best_total = 0;
+    for (size_t seq = 0; seq < sequences_.size(); ++seq) {
+      const Sequence& s = sequences_[seq];
+      const size_t last = s.CountBefore(int64_t{s.End()} - n_last);
+      const size_t kept = std::min(last, s.CountBefore(keep[seq].begin));
+      const size_t after = std::clamp(s.CountBefore(keep[seq].end), kept, last);
+      const size_t total = kept + (last - after);
+      if (total <= best_total) continue;
+      best = seq;
+      best_total = total;
+      best_first = kept > 0u ? 0u : after;
+      best_count = kept > 0u ? kept : last - after;
+    }
+    if (best_total == 0u) return false;
+    const size_t count = std::min(best_count, n - free_);  // cells that others use too do not become free
+    Erase(sequences_[best], best_first, best_first + count);
+  }
+  return true;
+}
+
+void KvCells::AppendRuns(size_t seq, size_t n, std::vector<Run>& out, size_t first) const {
   const Sequence& s = sequences_[seq];
   const size_t begin = out.size();
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i = first; i < first + n; ++i) {
     if (out.size() > begin && out.back().first + out.back().count == s.cells[i]) {
       ++out.back().count;
     } else {

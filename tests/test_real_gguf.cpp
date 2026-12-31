@@ -93,6 +93,7 @@ void PrintUsage(const char* argv0) {
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
             << "       " << argv0 << " --model <path.gguf> --batch --prompt <text> --prompt <text>... [--tokens <N>]"
             << " [--threads <N>]\n"
+            << "       " << argv0 << " --model <path.gguf> --compare-window-cache --prompt <text> --ctx-len <N> [--threads <N>]\n"
             << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] [--sample-seed <N>]"
             << " < NUL-separated messages, tools, JSON Schema of the reply (JSON), and"
             << " auto or required for strict tool calls; the last three are optional\n"
@@ -387,6 +388,67 @@ int CompareBatch(const std::string& model_path, std::vector<std::string> prompts
   return run_batch(n);
 }
 
+// Fills a context with the full cache and one with the small window cache with the same text, which is the prompt over
+// and over. The logits must be the same, bit for bit.
+int CompareWindowCache(const std::string& model_path, const std::string& prompt, uint32_t ctx_len, uint32_t num_threads) {
+  auto rt = sdk::AcquireRuntime();
+  DeviceConfig cfg{};
+  cfg.hvx_threads = num_threads;
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cfg) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  ModelInfo mi{};
+  std::vector<int32_t> tokens;
+  if (!model || xpcom::Failed(model->GetModelInfo(&mi)) ||
+      xpcom::Failed(sdk::TokenizeToVector(model.Get(), prompt, mi.add_bos_token, tokens)) || tokens.empty()) {
+    std::cerr << "Failed to load " << model_path << " or to tokenize the prompt\n";
+    return 1;
+  }
+  const size_t n_prompt = tokens.size();
+  while (tokens.size() < ctx_len) tokens.push_back(tokens[tokens.size() - n_prompt]);
+  tokens.resize(ctx_len);
+
+  std::vector<std::vector<float>> logits[2];
+  uint64_t bytes[2] = {};
+  for (uint32_t small : {0u, 1u}) {
+    ContextExParams p{};
+    p.max_seq_len = ctx_len;
+    p.small_window_cache = small;
+    auto ctx = sdk::CreateContextEx(model.Get(), p);
+    auto cache = xpcom::QueryInterface<IKvCacheExt>(ctx.Get());
+    KvCacheStats stats{};
+    if (!cache || xpcom::Failed(cache->GetKvCacheStats(&stats))) return 1;
+    bytes[small] = stats.allocated_bytes;
+    const auto start = std::chrono::steady_clock::now();
+    const auto eval = [&](size_t from, size_t to) {
+      logits[small].emplace_back(mi.vocab_size);
+      return xpcom::Succeeded(ctx->EvalTokens(Int32Slice(tokens.data() + from, to - from))) &&
+             xpcom::Succeeded(ctx->GetLogits(MutableFloatSlice(logits[small].back().data(), mi.vocab_size)));
+    };
+    // Pieces of different sizes, and then token by token. Before that, it goes back a little.
+    const size_t n_single = std::min<size_t>(ctx_len / 2u, 40u);
+    size_t at = 0;
+    for (size_t n = 1; at < ctx_len - n_single; n = n * 3u + 1u) {
+      const size_t to = std::min<size_t>(at + n, ctx_len - n_single);
+      if (!eval(at, to)) return 1;
+      at = to;
+    }
+    at -= std::min<size_t>(at, 100u);
+    if (xpcom::Failed(cache->TruncateKvCache(static_cast<uint32_t>(at)))) return 1;
+    if (!eval(at, ctx_len - n_single)) return 1;
+    for (at = ctx_len - n_single; at < ctx_len; ++at) {
+      if (!eval(at, at + 1u)) return 1;
+    }
+    std::cout << (small != 0u ? "small" : "full") << " cache: " << bytes[small] << " bytes, "
+              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() << " ms\n";
+  }
+  size_t different = 0;
+  for (size_t i = 0; i < logits[0].size(); ++i) {
+    if (std::memcmp(logits[0][i].data(), logits[1][i].data(), mi.vocab_size * sizeof(float)) != 0) ++different;
+  }
+  std::cout << "logits differ in " << different << " of " << logits[0].size() << " places\n";
+  return different == 0u && bytes[1] < bytes[0] ? 0 : 1;
+}
+
 std::vector<std::string> ReadNulSeparatedStdin() {
   std::ostringstream oss;
   oss << std::cin.rdbuf();
@@ -427,6 +489,7 @@ int main(int argc, char** argv) {
   bool prompts_stdin = false;
   bool emit_json = false;
   bool batch = false;
+  bool compare_window_cache = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -460,6 +523,8 @@ int main(int argc, char** argv) {
       tokenize_only = true;
     } else if (arg == "--prompts-stdin") {
       prompts_stdin = true;
+    } else if (arg == "--compare-window-cache") {
+      compare_window_cache = true;
     } else if (arg == "--batch") {
       batch = true;
     } else if (arg == "--json") {
@@ -497,6 +562,15 @@ int main(int argc, char** argv) {
 
   if (!logits_out.empty()) {
     const int rc = DumpLogits(model_path, logits_out, n_last, num_threads, kv_type);
+    return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
+  }
+
+  if (compare_window_cache) {
+    if (prompts.empty()) {
+      PrintUsage(argv[0]);
+      return 2;
+    }
+    const int rc = CompareWindowCache(model_path, prompts.front(), ctx_len, num_threads);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
 

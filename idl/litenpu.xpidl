@@ -301,6 +301,7 @@ interface IModelContextExt : ISupports {
 interface IKvCacheExt : ISupports {
   /// Drops everything from position new_pos on. The logits stay those of the last evaluated token, so
   /// evaluate a token before sampling again. Fails with ErrOutOfRange beyond the current position.
+  /// Fails with ErrNotImplemented if the next token would need states or rows that are gone; see IBatchEvalExt.
   Result TruncateKvCache(in uint32 new_pos);
 
   /// Drops discard_n tokens after the first keep_n, and moves the later ones down to close the gap. Later
@@ -316,7 +317,8 @@ interface IKvCacheExt : ISupports {
   /// IBatchEvalExt::SeqRemove left a gap in the text.
   Result SaveState(out IBuffer* out_state) const;
 
-  /// Restores a saved state. The model and the cache types must be the same; the context length may differ.
+  /// Restores a saved state. The model, the cache types and whether the small window cache is used must be the same; the
+  /// context length may differ.
   /// Fails with ErrInvalidArg if they are not or the data is damaged, and with ErrOutOfRange if the tokens do
   /// not fit. The context is unchanged after these errors.
   Result LoadState(in ByteSlice state);
@@ -422,6 +424,12 @@ interface ISamplerFactoryExt : ISupports {
 ///
 /// Ranges of positions are half open: p0 belongs to the range and p1 does not. p0 < 0 means from the start, and
 /// p1 < 0 to the end. A sequence that does not exist is ErrInvalidArg.
+///
+/// With ContextExParams::small_window_cache, layers with a sliding window only cache the last tokens of each sequence.
+/// SeqRemove, SeqCopy, SeqShift and the methods of IKvCacheExt fail with ErrNotImplemented and change nothing if the next
+/// token would then need a row that is gone. The only sequence of a context can go back by max_ubatch_tokens after an
+/// evaluation, except if IEmbeddingExt::Embed or a batch that failed took these rows since the text was evaluated. If the
+/// device fails during a shift, the whole sequence can be dropped.
 [uuid("8f10a100-1111-4000-8000-000000000021")]
 interface IBatchEvalExt : ISupports {
   /// Evaluates tokens of any sequences, in chunks of ContextExParams::max_ubatch_tokens. Fields beyond

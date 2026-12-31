@@ -380,7 +380,14 @@ tokens that the model expects, and `IEmbeddingExt` with `PoolingType::Rank` scor
 
 ### Sliding-window attention
 
-If a GGUF file with the `llama`, `gemma2`, `gemma3`, `cohere2` or `gpt-oss` architecture sets `<architecture>.attention.sliding_window`, each token attends only to that many recent positions. In some models this applies to some layers only: every second one in Gemma 2, five of six in Gemma 3, every second one in gpt-oss, and three of four in Command-R7B. The KV cache still holds the whole context, so these models use more memory than they need with long contexts.
+If a GGUF file with the `llama`, `gemma2`, `gemma3`, `cohere2` or `gpt-oss` architecture sets `<architecture>.attention.sliding_window`, each token attends only to that many recent positions. In some models this applies to some layers only: every second one in Gemma 2, five of six in Gemma 3, every second one in gpt-oss, and three of four in Command-R7B.
+
+By default, the KV cache still holds the whole context for these layers. `--small-window-cache`, or `ContextExParams::small_window_cache`, keeps only what they need: two windows for each sequence, and `max_ubatch_tokens`. The logits stay the same. For Gemma-3-270M with a context of 32,768 tokens and `F32`, the cache takes 248 MB instead of 1.2 GB.
+
+- **Going back:** old rows are gone, so removing tokens, copying a part of a sequence and shifting can return `ErrNotImplemented`, and then change nothing. The only sequence of a context can normally go back by at least `max_ubatch_tokens` (512).
+- **Reusing a prompt:** if the new prompt differs too early, all of it is read again.
+- **Saved caches** only fit contexts with the same setting.
+- **Short contexts:** nothing changes where the small cache would not be smaller.
 
 StarCoder2 and Phi-3 were trained with a window, but it is ignored, as in `llama.cpp`.
 

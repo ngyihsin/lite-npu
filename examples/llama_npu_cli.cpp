@@ -220,6 +220,7 @@ void PrintUsage(const char* argv0) {
       << "  --ctx-len <n>             Context length in tokens (default 256, chat 2048)\n"
       << "  --kv-type <type>          KV cache type: f32 (default), f16, q8_0 or q4_0\n"
       << "  --cache-type-k <type> --cache-type-v <type>   The same for keys or values only\n"
+      << "  --small-window-cache      Keep only as many tokens as needed in the cache of layers with a sliding window\n"
       << "  --prompt-cache <file>     Load the KV cache from this file if it exists, and save it there at the end\n"
       << "  --context-shift           When the context is full, drop older tokens and go on (always on in chat)\n"
       << "  --keep <n>                Tokens at the start that --context-shift never drops (default 1)\n"
@@ -932,6 +933,7 @@ int main(int argc, char** argv) {
   HexagonPowerMode power = HexagonPowerMode::Burst;
   std::string prompt_cache;
   ModelLoadExParams load_params{};
+  bool small_window_cache = false;
   ChatOptions options;
   options.gen.context_keep = 1;
   SamplerParams& sampling = options.sampling.params;
@@ -955,6 +957,10 @@ int main(int argc, char** argv) {
     }
     if (arg == "--no-mmap") {
       load_params.prefer_zero_copy_weights = 0;
+      continue;
+    }
+    if (arg == "--small-window-cache") {
+      small_window_cache = true;
       continue;
     }
     if (arg == "--mlock") {
@@ -1238,6 +1244,7 @@ int main(int argc, char** argv) {
     cparams.max_seq_len = ctx_len;
     cparams.k_cache_type = k_type;
     cparams.v_cache_type = v_type;
+    cparams.small_window_cache = small_window_cache ? 1u : 0u;
 
     if (rerank) return RunRerank(model.Get(), cparams, prompt, documents, embedding_output);
     if (embedding) {
