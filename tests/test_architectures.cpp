@@ -193,6 +193,8 @@ struct Model {
 
 const std::vector<int32_t> kText = {1, 5, 9, 13, 4, 8, 22, 31, 17, 40, 3, 3, 58, 27, 6, 11};
 
+constexpr uint32_t kDim = 8, kCells = 5;  // of the caches in the test of graph operations
+
 // The largest difference between the logits of the library, evaluated some tokens at a time, and the expected ones.
 double WorstDifference(const Model& m, const Rows& expected, size_t step) {
   ContextExParams p{};
@@ -399,7 +401,6 @@ TEST_CASE(DecoderGraphOperationsFollowTheirFormulas) {
   {
     for (BackendKind backend : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
       Model m(backend, SmallModel("llama", 1));
-      constexpr uint32_t kDim = 8, kCells = 5;
       const auto make = [&](TensorDesc desc, const void* data) {
         xpcom::ComPtr<IDeviceBuffer> buffer;
         xpcom::ComPtr<ITensor> tensor;
