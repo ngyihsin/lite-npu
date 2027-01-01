@@ -16,6 +16,7 @@
 #include "core/thread_pool.hpp"
 #include "litenpu.hpp"
 #include "llm/gguf.hpp"
+#include "multiple_choice.hpp"
 #include "perplexity_report.hpp"
 #include "tool_common.hpp"
 
@@ -23,7 +24,11 @@ namespace {
 
 using namespace litenpu;
 
+enum class Mode { Text, HellaSwag, Winogrande };
+
 struct Options {
+  Mode mode = Mode::Text;
+  uint32_t n_tasks = 0;  // 0 = all
   std::string model, file, reference;
   bool compare = false;  // with the reference, instead of writing it
   uint32_t n_ctx = 512;
@@ -53,6 +58,10 @@ void PrintUsage(std::FILE* to) {
                "then the other one with both options. llama-perplexity can read and write the same files.\n"
                "  --kl-divergence-base <file>    Write the probabilities of all tokens to a file (large!)\n"
                "  --kl-divergence                Compare with that file. The text and -c come from it\n\n"
+               "Multiple-choice tests, with files for llama-perplexity given with -f. The README says where to get them:\n"
+               "  --hellaswag                    Which of 4 endings fits a text?\n"
+               "  --winogrande                   Which of 2 words fits into a sentence?\n"
+               "  --tasks <n>                    Use only n tasks, picked at random (default all)\n\n"
                "  -t, --threads <n>              Threads (default: one per core)\n"
                "  -ub, --ubatch-size <n>         Most tokens to evaluate at once (default 512). Less needs less memory\n"
                "  -ctk, --cache-type-k <type>    Type of the cached keys: f32 (default), f16, q8_0 or q4_0\n"
@@ -76,6 +85,15 @@ int ParseOptions(int argc, char** argv, Options& o) {
       o.compare = true;
       continue;
     }
+    if (arg == "--hellaswag" || arg == "--winogrande") {
+      const Mode mode = arg == "--hellaswag" ? Mode::HellaSwag : Mode::Winogrande;
+      if (o.mode != Mode::Text && o.mode != mode) {
+        std::fprintf(stderr, "Error: only one test at a time\n");
+        return 3;
+      }
+      o.mode = mode;
+      continue;
+    }
     const std::string value = i + 1 < argc ? argv[i + 1] : "";
     bool ok = !value.empty();
     const auto number = [&](uint32_t& out, uint32_t least, uint32_t most) {
@@ -89,6 +107,8 @@ int ParseOptions(int argc, char** argv, Options& o) {
       number(o.n_ctx, 4, 1u << 24u);
     } else if (arg == "--chunks") {
       number(o.n_chunks, 1, INT32_MAX);
+    } else if (arg == "--tasks") {
+      number(o.n_tasks, 1, INT32_MAX);
     } else if (arg == "--ppl-stride") {
       number(o.stride, 1, 1u << 24u);
     } else if (arg == "--kl-divergence-base") {
@@ -132,6 +152,10 @@ int ParseOptions(int argc, char** argv, Options& o) {
     error = "no text. Use -f <file>";
   } else if (o.stride != 0u && !o.reference.empty()) {
     error = "--ppl-stride can not be used with a reference";
+  } else if (o.mode == Mode::Text && o.n_tasks != 0u) {
+    error = "--tasks needs --hellaswag or --winogrande";
+  } else if (o.mode != Mode::Text && (!o.reference.empty() || o.compare || o.stride != 0u || o.n_chunks != 0u)) {
+    error = "multiple-choice tests can not be used with chunks, strides or a reference";
   } else if (o.stride >= o.n_ctx) {
     error = "--ppl-stride has to be less than -c";
   }
@@ -148,6 +172,8 @@ int Fail(const std::string& message) {
 }
 
 int Fail(const std::string& message, xpcom::Result hr) { return Fail(message + ": " + xpcom::ResultToString(hr)); }
+
+constexpr const char* kContextError = "cannot create the context. Does the head size fit the KV cache types?";
 
 // The text of a file, without its last line break, as llama.cpp reads it.
 bool ReadText(const std::string& path, std::string& out) {
@@ -186,6 +212,181 @@ std::string Split(const Options& o, Chunks& chunks) {
   return {};
 }
 
+// Multiple-choice tests: the right answer should have the most likely tokens on average.
+int RunChoices(const Options& o, IModel* model, const ModelInfo& info, const char* activations) {
+  constexpr uint32_t kMaxSequences = 64;
+  const bool hellaswag = o.mode == Mode::HellaSwag;
+  std::string text;
+  if (!ReadText(o.file, text)) return Fail("cannot read " + o.file);
+  std::vector<choice::Task> tasks;
+  const std::string error = hellaswag ? choice::ParseHellaSwag(text, tasks) : choice::ParseWinogrande(text, tasks);
+  if (!error.empty()) return Fail("cannot use " + o.file + ": " + error);
+  choice::Select(tasks, o.n_tasks, hellaswag);
+
+  xpcom::Result hr = xpcom::Result::Ok;
+  std::vector<choice::Plan> plans(tasks.size());
+  size_t n_cells = 512;
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    std::vector<std::vector<int32_t>> tokens(tasks[i].texts.size());
+    std::vector<size_t> n_opening;
+    for (size_t k = 0; k < tokens.size() && xpcom::Succeeded(hr); ++k) {
+      hr = sdk::TokenizeToVector(model, tasks[i].texts[k], info.add_bos_token, tokens[k]);
+      if (xpcom::Failed(hr) || tasks[i].openings.empty()) continue;
+      std::vector<int32_t> opening;
+      hr = sdk::TokenizeToVector(model, tasks[i].openings[k], info.add_bos_token, opening);
+      n_opening.push_back(opening.size());
+    }
+    if (xpcom::Failed(hr)) return Fail("cannot split the text into tokens", hr);
+    if (!choice::MakePlan(std::move(tokens), n_opening, plans[i])) {
+      return Fail("task " + std::to_string(tasks[i].number + 1u) + " has an answer without tokens of its own");
+    }
+    n_cells = std::max(n_cells, plans[i].Cells());
+  }
+
+  ContextExParams params{};
+  params.max_seq_len = static_cast<uint32_t>(n_cells);
+  params.max_ubatch_tokens = o.n_ubatch;
+  params.enable_profiling = 0;
+  params.k_cache_type = o.k_type;
+  params.v_cache_type = o.v_type;
+  params.max_sequences = kMaxSequences;
+  auto ctx = sdk::CreateContextEx(model, params, &hr);
+  auto batches = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+  if (!ctx || !batches) return Fail(kContextError, hr);
+
+  // A token whose probability belongs to the score of an answer.
+  struct Scored {
+    uint32_t batch_index;
+    int32_t token;
+    size_t task, answer;
+  };
+  const size_t n_vocab = info.vocab_size;
+  core::ThreadPool pool(o.n_threads);
+  std::vector<std::vector<double>> scores(tasks.size());
+  sdk::Batch batch;
+  std::vector<Scored> scored;
+  const auto evaluate = [&] {
+    if (batch.Size() == 0u) return xpcom::Result::Ok;
+    BatchDesc desc = batch.Get();
+    XPCOM_TRY(batches->EvalBatch(&desc));
+    std::vector<double> log_p(scored.size());
+    std::atomic<bool> read{true};
+    pool.ParallelFor(scored.size(), 1, [&](size_t first, size_t last) {
+      std::vector<float> logits(n_vocab);
+      for (size_t i = first; i < last; ++i) {
+        // Neighbours often need the same logits.
+        if (i == first || scored[i].batch_index != scored[i - 1u].batch_index) {
+          if (xpcom::Failed(batches->GetBatchLogits(scored[i].batch_index, MutableFloatSlice(logits.data(), n_vocab)))) {
+            read = false;
+            return;
+          }
+        }
+        const ppl::Softmax softmax = ppl::FindSoftmax(logits.data(), n_vocab);
+        log_p[i] = -ppl::ScoreToken(logits.data(), softmax, static_cast<size_t>(scored[i].token)).nll;
+      }
+    });
+    if (!read) return xpcom::Result::ErrFailure;
+    for (size_t i = 0; i < scored.size(); ++i) scores[scored[i].task][scored[i].answer] += log_p[i];
+    batch.Clear();
+    scored.clear();
+    return xpcom::Result::Ok;
+  };
+
+  size_t n_right = 0;
+  std::vector<double> is_right;
+  for (size_t next = 0; next < tasks.size();) {
+    // As many tasks at once as fit. First what the answers have in common, then each answer as a sequence of its own.
+    const size_t begin = next;
+    size_t used = 0;
+    int32_t n_sequences = 0;
+    while (next < tasks.size() && used + plans[next].Cells() <= n_cells &&
+           static_cast<size_t>(n_sequences) + plans[next].tokens.size() <= kMaxSequences) {
+      used += plans[next].Cells();
+      n_sequences += static_cast<int32_t>(plans[next].tokens.size());
+      ++next;
+    }
+    hr = ctx->ResetKvCache();
+    int32_t seq = 0;
+    for (size_t t = begin; t < next; ++t) {
+      const choice::Plan& p = plans[t];
+      scores[t].assign(p.tokens.size(), 0.0);
+      for (size_t i = 0; i < p.n_common; ++i) {
+        const uint32_t index = batch.Add(p.tokens[0][i], seq, i + 1u == p.n_common);
+        if (i + 1u != p.n_common) continue;
+        for (size_t k = 0; k < p.tokens.size(); ++k) {
+          if (p.scored[k].first == p.n_common) scored.push_back({index, p.tokens[k][p.n_common], t, k});
+        }
+      }
+      seq += static_cast<int32_t>(p.tokens.size());
+    }
+    if (xpcom::Succeeded(hr)) hr = evaluate();
+    seq = 0;
+    for (size_t t = begin; t < next && xpcom::Succeeded(hr); ++t) {
+      const choice::Plan& p = plans[t];
+      for (size_t k = 0; k < p.tokens.size(); ++k) {
+        if (k != 0u && p.n_common != 0u && xpcom::Succeeded(hr)) hr = batches->SeqCopy(seq, seq + static_cast<int32_t>(k), -1, -1);
+      }
+      for (size_t k = 0; k < p.tokens.size(); ++k) {
+        // The last scored token needs no evaluation.
+        for (size_t i = p.n_common; i + 1u < p.scored[k].second; ++i) {
+          const bool counts = i + 1u >= p.scored[k].first;
+          const uint32_t index = batch.Add(p.tokens[k][i], seq + static_cast<int32_t>(k), counts);
+          if (counts) scored.push_back({index, p.tokens[k][i + 1u], t, k});
+        }
+      }
+      seq += static_cast<int32_t>(p.tokens.size());
+    }
+    if (xpcom::Succeeded(hr)) hr = evaluate();
+    if (xpcom::Failed(hr)) return Fail("cannot evaluate the tasks", hr);
+
+    for (size_t t = begin; t < next; ++t) {
+      size_t best = 0;
+      for (size_t k = 0; k < scores[t].size(); ++k) {
+        scores[t][k] /= static_cast<double>(plans[t].scored[k].second - plans[t].scored[k].first);
+        if (std::isnan(scores[t][k])) return Fail("the model computes values that are not numbers");
+        if (scores[t][k] > scores[t][best]) best = k;
+      }
+      n_right += best == tasks[t].right ? 1u : 0u;
+      is_right.push_back(best == tasks[t].right ? 1.0 : 0.0);
+      if (o.json) continue;
+      std::printf("%zu\ttask %zu\t%.4f %%\t", t + 1u, tasks[t].number + 1u,
+                  100.0 * static_cast<double>(n_right) / static_cast<double>(t + 1u));
+      for (double s : scores[t]) std::printf("%.6f  ", s);
+      std::printf("answer %zu, right %zu\n", best + 1u, tasks[t].right + 1u);
+    }
+    std::fflush(stdout);
+    if (o.json) std::fprintf(stderr, "[%zu/%zu]\n", next, tasks.size());
+  }
+
+  const choice::Accuracy accuracy = choice::FindAccuracy(n_right, tasks.size());
+  if (o.json) {
+    std::vector<double> numbers, all_scores;
+    for (size_t t = 0; t < tasks.size(); ++t) {
+      numbers.push_back(static_cast<double>(tasks[t].number + 1u));
+      all_scores.insert(all_scores.end(), scores[t].begin(), scores[t].end());
+    }
+    const bench::Row row = {{"model_filename", o.model},
+                            {"test", std::string(hellaswag ? "hellaswag" : "winogrande")},
+                            {"activations", std::string(activations)},
+                            {"type_k", std::string(tools::CacheTypeName(o.k_type))},
+                            {"type_v", std::string(tools::CacheTypeName(o.v_type))},
+                            {"n_tasks", static_cast<uint64_t>(tasks.size())},
+                            {"accuracy", accuracy.part},
+                            {"accuracy_low", accuracy.low},
+                            {"accuracy_high", accuracy.high},
+                            {"tasks", numbers},
+                            {"is_right", is_right},
+                            {"scores", all_scores}};
+    std::printf("%s\n", bench::RowToJson(row, false).c_str());
+    return 0;
+  }
+  std::printf("\nActivations: %s, KV cache: %s/%s\n%s: %zu of %zu right, %.2f %%. 95 %% confidence interval: %.2f to %.2f %%\n",
+              activations, tools::CacheTypeName(o.k_type), tools::CacheTypeName(o.v_type),
+              hellaswag ? "HellaSwag" : "Winogrande", n_right, tasks.size(), 100.0 * accuracy.part, 100.0 * accuracy.low,
+              100.0 * accuracy.high);
+  return 0;
+}
+
 int Run(const Options& o) {
   xpcom::Result hr = xpcom::Result::Ok;
   auto rt = sdk::AcquireRuntime(&hr);
@@ -203,6 +404,7 @@ int Run(const Options& o) {
   ModelInfo info{};
   if (!model || xpcom::Failed(hr = model->GetModelInfo(&info))) return Fail("cannot load " + o.model, hr);
   if (llm::IsEncoderArchitecture(info.architecture)) return Fail(o.model + " is an encoder, which does not predict text");
+  if (o.mode != Mode::Text) return RunChoices(o, model.Get(), info, activations);
 
   // What to evaluate
   Chunks chunks;
@@ -237,10 +439,7 @@ int Run(const Options& o) {
   params.v_cache_type = o.v_type;
   auto ctx = sdk::CreateContextEx(model.Get(), params, &hr);
   auto batches = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
-  if (!ctx || !batches) {
-    return Fail(hr == xpcom::Result::ErrInvalidArg ? "cannot create the context. Does the head size fit the KV cache types?"
-                                                  : "cannot create the context", hr);
-  }
+  if (!ctx || !batches) return Fail(kContextError, hr);
 
   // After everything that can fail before, because it empties a file that exists.
   if (!o.compare && !o.reference.empty()) {
