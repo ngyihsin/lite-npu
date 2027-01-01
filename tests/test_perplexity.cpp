@@ -17,6 +17,7 @@
 #include "perplexity_report.hpp"
 #include "program_test.hpp"
 #include "test_harness.hpp"
+#include "tool_common.hpp"
 
 using namespace litenpu;
 using litenpu_test::Float;
@@ -328,6 +329,9 @@ TEST_CASE(WrongOptionsAreErrors) {
 }
 
 int main() {
+  // The program uses int8 activations unless told otherwise. The calculations in this process have to do the same,
+  // whatever the environment says.
+  if (!litenpu::tools::SetInt8Activations(true)) return 1;
   const int rc = litenpu_test::RunAll("test_perplexity");
   (void)ShutdownRuntime();
   return rc;
