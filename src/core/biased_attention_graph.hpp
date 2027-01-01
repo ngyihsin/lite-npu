@@ -33,7 +33,7 @@ xpcom::Result AddFlashAttentionAlibi(Graph& graph, ITensor* q, ITensor* k_cache,
   std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
   const TensorDesc &qd = d[0], &kd = d[1], &vd = d[2];
   const uint64_t n_tokens = qd.ne[2], n_rows = kd.ne[2];
-  if (!(p.max_bias >= 0.0f) || std::isinf(p.max_bias) || !std::isfinite(p.scale) || p.scale < 0.0f ||
+  if (n_tokens == 0u || !(p.max_bias >= 0.0f) || std::isinf(p.max_bias) || !std::isfinite(p.scale) || p.scale < 0.0f ||
       !IsShape(qd, DataType::F32, qd.ne[0], qd.ne[1], n_tokens) || kd.ne[0] != qd.ne[0] || kd.ne[1] == 0u ||
       qd.ne[1] == 0u || qd.ne[1] % kd.ne[1] != 0u || !IsCacheType(kd.dtype, kd.ne[0]) || !IsCacheType(vd.dtype, vd.ne[0]) ||
       vd.ne[1] != kd.ne[1] || vd.ne[2] != n_rows || kd.ne[3] != 1u || vd.ne[3] != 1u ||
