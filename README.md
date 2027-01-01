@@ -397,12 +397,36 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 
 - **Tests:** `-p` and `-n` set the numbers of tokens, `-pg 512,128` measures both together, and `-d 1024` puts tokens into the
   KV cache first. Each test runs once to warm up and then 5 times (`-r`). The result is the mean and the standard deviation.
-- **Formats:** `-o md`, `csv`, `json` or `jsonl`. Fields that `llama-bench` has too are named the same. It has more, such as
-  `build_number`, `n_batch` and those for GPUs, which are missing here.
+- **Formats:** `-o md`, `csv`, `json` or `jsonl`. Fields that `llama-bench` has too are named the same, but the text of
+  `model_type` is another one, so match models by `model_filename`. Missing here are `build_number`, `n_batch`, `type_act`,
+  `cpu_mask`, `cpu_strict`, `poll`, `load_mode`, `lazy_mode`, `embeddings`, `repack` and those for GPUs.
+- **`activations`** is the mode of the device. Models with F32, F16 or BF16 weights never round activations, whatever it says.
 - **Compared with `llama-bench`:** its KV cache is `f16` by default, and this one `f32`, as elsewhere in lite-npu. Use
   `-ctk f16 -ctv f16` here for a fair comparison.
-- **Memory:** the peak is that of each test on Linux. Other systems only know the peak since the program started.
+- **Memory:** the peak is that of each test on Linux, without what fills the cache for `-d`. Other systems only know the peak since the program started.
 - **For numbers you can trust,** run nothing else meanwhile. A large deviation means that something disturbed the test.
+
+### Measuring quality
+`litenpu_perplexity` measures how well a model predicts a text, like `llama-perplexity`. A lower perplexity is better:
+
+```bash
+# wiki.test.raw is in https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip
+./build/litenpu_perplexity -m model-q4_k_m.gguf -f wiki.test.raw --chunks 20
+
+# What a smaller format changes: first write the probabilities of the best model, then compare with them
+./build/litenpu_perplexity -m model-f16.gguf -f wiki.test.raw --chunks 20 --act f32 --kl-divergence-base f16.base
+./build/litenpu_perplexity -m model-q4_k_m.gguf --kl-divergence-base f16.base --kl-divergence
+```
+
+- **The KL divergence** is 0 if all probabilities are the same. It tells more than the perplexity, which can even improve by
+  chance. Perplexities of models with different vocabularies can not be compared.
+- **What else to compare:** `--act int8|f32`, `-ctk`/`-ctv` and `--backend`, with the same model and the same file.
+- **The file** has the format of `llama-perplexity`, and each program can read that of the other. It is large: 24 MiB for each
+  chunk of 512 tokens with a vocabulary of 49152. It raises very small probabilities a little, so the perplexity of the
+  reference can differ from what was shown when it was written, and the divergence of a model from itself can be just below 0.
+- **`--ppl-stride <n>`** counts the last n tokens of overlapping chunks instead. The result is another one than without it.
+  Here `-c` is the real size of a chunk, and each starts with the start token if the model wants one; `llama-perplexity` makes
+  chunks longer than asked for and only starts the first one with it.
 
 ### Embeddings
 `--embedding` turns each `--prompt` into a vector and shows how similar the texts are:

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -63,6 +64,22 @@ inline Activations FindActivations(INpuDevice* device) {
   }
   if (product == 0.0f) return Activations::Int8;
   return product > 0.12f && product < 0.13f ? Activations::F32 : Activations::Unknown;
+}
+
+// The types that a KV cache can have.
+inline bool ParseCacheType(const std::string& name, DataType& out) {
+  for (const auto& [known, type] : {std::pair{"f32", DataType::F32}, std::pair{"f16", DataType::F16},
+                                    std::pair{"q8_0", DataType::Q8_0}, std::pair{"q4_0", DataType::Q4_0}}) {
+    if (name == known) {
+      out = type;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline const char* CacheTypeName(DataType type) {
+  return type == DataType::F16 ? "f16" : type == DataType::Q8_0 ? "q8_0" : type == DataType::Q4_0 ? "q4_0" : "f32";
 }
 
 inline const char* ActivationsName(Activations a) {
