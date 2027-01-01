@@ -1228,6 +1228,10 @@ int main(int argc, char** argv) {
 
     if (!model) {
       std::cerr << "Failed to load GGUF model: " << xpcom::ResultToString(hr) << "\n";
+      if (hr == xpcom::Result::ErrNotImplemented) {
+        std::cerr << "lite-npu does not support the architecture of this file, one of its settings, or the type of its "
+                     "weights (such as i2_s in Microsoft's BitNet files; use TQ1_0 or TQ2_0).\n";
+      }
       return 1;
     }
 

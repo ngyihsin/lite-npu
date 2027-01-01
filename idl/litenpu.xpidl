@@ -45,6 +45,7 @@ interface IUnaryGraphExt;
 interface IExpertGraphExt;
 interface IRowGraphExt;
 interface IRecurrentGraphExt;
+interface IBiasedAttentionExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -619,4 +620,34 @@ interface IRecurrentGraphExt : ISupports {
 
   /// The sum of each row, for x of any shape: [n, ...] becomes [1, ...].
   Result SumRows(in ITensor* x, out ITensor* out_tensor);
+};
+
+/// Extension interface queried via QueryInterface on IComputeGraph.
+[uuid("8f10a100-1111-4000-8000-00000000002b")]
+interface IBiasedAttentionExt : ISupports {
+  /// Attention with linear biases (ALiBi) instead of RoPE: the further away a row is, the lower its score. For head h of
+  /// a token at position pq and a row at position pk, the score before the softmax is
+  ///   scale * dot(q, k) - slope(h) * |pq - pk|
+  /// The distance has no direction: rows after the token count like those before it. Which rows a token sees, and so
+  /// whether the attention is causal, only depends on rows. The slopes, with m as the largest power of 2 that is not
+  /// larger than n_heads and b as AlibiParams::max_bias:
+  ///   slope(h) = 2^(-b * (h + 1) / m)                 for h < m
+  ///   slope(h) = 2^(-b * (2 * (h - m) + 1) / (2 * m))  for the other heads
+  ///   q:         F32 [head_dim, n_heads, n_tokens]
+  ///   k_cache, v_cache: [head_dim, n_kv_heads, n_rows] in any type that FlashAttentionRuns takes
+  ///   runs:      I32 [2, n_runs], as for IBatchGraphExt::FlashAttentionRuns: {first row, count}
+  ///   rows:      I32 [4, n_tokens]: {first run, rows to skip from there, rows to read after them, position of the token}
+  ///   positions: I32 [n_rows], the position of each row of the caches. Only those of rows that are read matter.
+  ///   out:       F32 [value_dim, n_heads, n_tokens]
+  /// Wrong shapes or types fail with ErrInvalidArg here, and so do a negative scale or max_bias. Runs or rows outside of
+  /// the caches fail when the graph runs. A token that reads no rows gets zeros.
+  /// Fields beyond params->struct_size take their defaults.
+  Result FlashAttentionAlibi(in ITensor* q,
+                             in ITensor* k_cache,
+                             in ITensor* v_cache,
+                             in ITensor* runs,
+                             in ITensor* rows,
+                             in ITensor* positions,
+                             in AlibiParams* params,
+                             out ITensor* out_tensor);
 };

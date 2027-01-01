@@ -27,6 +27,15 @@ constexpr Architecture Qwen(const char* name) {
   return a;
 }
 
+// Its matrices have the values -1, 0 and 1 times a factor, which is all in their data type.
+constexpr Architecture BitNet() {
+  Architecture a = Named("bitnet");
+  a.neox_rope = true;
+  a.sub_norms = true;
+  a.activation_in_file = true;
+  return a;
+}
+
 constexpr Architecture Qwen2Moe() {
   Architecture a = Qwen("qwen2moe");
   a.experts = Architecture::Experts::Required;
@@ -176,6 +185,26 @@ constexpr Architecture Cohere2() {
   return a;
 }
 
+constexpr Architecture JinaBert2() {
+  Architecture a = Encoder("jina-bert-v2");
+  a.max_alibi_bias = 8.0f;
+  a.activation = Activation::Gelu;
+  return a;
+}
+
+constexpr Architecture ModernBert() {
+  Architecture a = Encoder("modern-bert");
+  a.pre_norms = true;
+  a.activation = Activation::GeluErf;
+  a.activation_in_file = true;
+  a.joint_gate = true;
+  a.has_window = true;
+  a.window_pattern = 3;
+  a.window_after_full = true;
+  a.window_rope_base = 10000.0f;
+  return a;
+}
+
 constexpr Architecture Recurrent(const char* name, Recurrence kind) {
   Architecture a = Named(name);
   a.recurrence = kind;
@@ -186,7 +215,7 @@ constexpr Architecture Recurrent(const char* name, Recurrence kind) {
 constexpr std::array kArchitectures = {
     Llama(),   Qwen("qwen2"), Qwen("qwen3"), Qwen2Moe(), Qwen3Moe(),      Olmoe(),  GptOss(),
     Gemma(),   Gemma2(),      Gemma3(),      Phi3(),     StarCoder2(),    GptNeoX(), Falcon(),
-    CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"),
+    BitNet(),  CommandR(), Cohere2(),    DeepSeek(),    DeepSeek2(), Encoder("bert"), Encoder("nomic-bert"), ModernBert(), JinaBert2(),
     Recurrent("mamba", Recurrence::Mamba), Recurrent("mamba2", Recurrence::Mamba2),
     Recurrent("rwkv7", Recurrence::Rwkv7),
 };

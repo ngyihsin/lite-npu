@@ -46,6 +46,7 @@ struct SyntheticLlamaConfig {
   float window_rope_freq_base = 0.0f;   // 0 = omit
   uint32_t head_dim = 0;                // 0 = n_embd / n_heads
   // For the architectures that have them.
+  bool joint_gate = false;              // only for jina-bert-v2: one matrix has the rows of the gate and then those of up
   int32_t parallel_residual = -1;       // < 0 = omit metadata key
   std::string hidden_activation;        // empty = omit metadata key
   float logit_scale = 0.0f;             // 0 = omit

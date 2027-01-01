@@ -622,7 +622,8 @@ xpcom::Result OpenGgufFiles(const std::string& path,
     MappedFile mapped;
     XPCOM_TRY(mapped.Open(file_path));
     files.push_back(xpcom::MakeCom<MappedFileBuffer>(std::move(mapped)));
-    return ParseGguf(files.back()->File().Bytes(), gguf) ? xpcom::Result::Ok : xpcom::Result::ErrInvalidArg;
+    if (ParseGguf(files.back()->File().Bytes(), gguf)) return xpcom::Result::Ok;
+    return gguf.has_unknown_type ? xpcom::Result::ErrNotImplemented : xpcom::Result::ErrInvalidArg;
   };
   XPCOM_TRY(open(path, out));
   if (!IsGgufShard(out)) return xpcom::Result::Ok;
@@ -871,6 +872,7 @@ bool ParseGguf(xpcom::ByteSlice bytes, GgufFile& out, std::string* out_error) {
       return fail("Failed to read GGUF tensor type/offset");
     }
     if (!MapGgmlType(ggml_type, ti.dtype)) {
+      out.has_unknown_type = true;
       return fail("Unsupported GGUF tensor quantization type");
     }
     if (!CheckedComputeTensorBytes(ti.dtype, ti.ne, ti.byte_size)) {

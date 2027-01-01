@@ -465,6 +465,15 @@ struct FlashAttnRunsParams {
   ITensor* sinks = nullptr;  // as in FlashAttnExParams
 };
 
+// For IBiasedAttentionExt::FlashAttentionAlibi.
+struct AlibiParams {
+  uint32_t struct_size = sizeof(AlibiParams);
+  float scale = 0.0f;     // not negative; 0 = 1/sqrt(head_dim)
+  float max_bias = 8.0f;  // sets the slopes; not negative, and 0 = the distance does not matter
+  uint32_t reserved = 0;
+};
+static_assert(std::is_standard_layout_v<AlibiParams> && std::is_trivially_copyable_v<AlibiParams>);
+
 struct GraphProfileStats {
   uint32_t struct_size = sizeof(GraphProfileStats);
   uint32_t raw_node_count = 0;

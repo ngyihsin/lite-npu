@@ -1064,9 +1064,13 @@ bool SinksFit(const KernelTensorView* sinks, const KernelTensorView& q) {
   return sinks == nullptr || (sinks->data != nullptr && IsContiguousF32(*sinks) && ElementCount(*sinks) == q.ne[1]);
 }
 
+// No bias for the scores in Attend.
+struct NoBias {};
+
 // Attention for all tokens and heads. for_each_range(token, visit) calls visit(begin, end) for the cache rows that the
-// token sees, in the order in which they are added up. seen is about how many these are.
-template <typename ForEachRange>
+// token sees, in the order in which they are added up. seen is about how many these are. bias(token, head, row) is added
+// to the score of a row.
+template <typename ForEachRange, typename Bias>
 void Attend(const KernelTensorView& q,
             const KernelTensorView& k_cache,
             const KernelTensorView& v_cache,
@@ -1076,7 +1080,8 @@ void Attend(const KernelTensorView& q,
             double seen,
             const KernelTensorView& out,
             ThreadPool* pool,
-            ForEachRange&& for_each_range) {
+            ForEachRange&& for_each_range,
+            Bias&& bias) {
   const uint32_t head_dim = q.ne[0];
   const uint32_t value_dim = v_cache.ne[0];
   const uint32_t n_heads = q.ne[1];
@@ -1122,6 +1127,7 @@ void Attend(const KernelTensorView& q,
           const uint8_t* v_vec = v_head_base + static_cast<size_t>(t) * v_cache.nb[2];
           float score = VecDotToF32(k_cache.dtype, k_vec, q_vec, head_dim) * scale;
           if (soft_cap > 0.0f) score = soft_cap * std::tanh(score / soft_cap);
+          if constexpr (!std::is_same_v<std::decay_t<Bias>, NoBias>) score += bias(m, h, t);
           const float new_max = std::max(row_max, score);
           const float alpha = (row_sum == 0.0f) ? 0.0f : std::exp(row_max - new_max);
           const float p = std::exp(score - new_max);
@@ -1177,12 +1183,13 @@ HtpStatus ExecFlashAttention(const KernelTensorView& q,
     const int64_t q_pos = int64_t{start_pos} + m;  // 64 bits, so that no start_pos or window overflows
     const int64_t end = (causal != 0) ? std::min<int64_t>(kv_len, q_pos + 1) : kv_len;
     visit((window > 0) ? std::max<int64_t>(0, q_pos - window + 1) : 0, end);
-  });
+  }, NoBias{});
   return HTP_STATUS_OK;
 }
 
 // Like ExecFlashAttention, but the rows that a token sees can be anywhere in the cache. runs is a list of
 // {first cache row, count}, and rows has for each token {first run, rows to skip from there, rows to read after them}.
+// With positions, rows also has the position of each token, and scores fall with the distance as max_bias says.
 HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
                                  const KernelTensorView& k_cache,
                                  const KernelTensorView& v_cache,
@@ -1191,18 +1198,25 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
                                  float scale,
                                  float soft_cap,
                                  const KernelTensorView* sinks,
+                                 const KernelTensorView* positions,
+                                 float max_bias,
                                  const KernelTensorView& out,
                                  ThreadPool* pool) {
   const uint32_t n_tok = q.ne[2];
+  const uint32_t stride = positions != nullptr ? 4u : 3u;
   if (!AttentionFits(q, k_cache, v_cache, out) || !SinksFit(sinks, q) || runs.data == nullptr || rows.data == nullptr ||
-      runs.dtype != DataType::I32 || rows.dtype != DataType::I32 || runs.ne[0] != 2u || rows.ne[0] != 3u ||
-      runs.nb[1] != 2u * sizeof(int32_t) || rows.nb[1] != 3u * sizeof(int32_t) || rows.ne[1] != n_tok) {
+      runs.dtype != DataType::I32 || rows.dtype != DataType::I32 || runs.ne[0] != 2u || rows.ne[0] != stride ||
+      runs.nb[1] != 2u * sizeof(int32_t) || rows.nb[1] != stride * sizeof(int32_t) || rows.ne[1] != n_tok) {
     return HTP_STATUS_INVAL_PARAMS;
   }
   const auto* run_list = static_cast<const int32_t*>(runs.data);
   const auto* row_list = static_cast<const int32_t*>(rows.data);
   const uint32_t n_runs = runs.ne[1];
   const int64_t n_cells = std::min(k_cache.ne[2], v_cache.ne[2]);
+  if (positions != nullptr && (positions->data == nullptr || positions->dtype != DataType::I32 ||
+                               positions->ne[0] < n_cells || !(max_bias >= 0.0f) || std::isinf(max_bias))) {
+    return HTP_STATUS_INVAL_PARAMS;
+  }
   // after[i] is how many rows the runs from i on have.
   std::vector<int64_t> after(size_t{n_runs} + 1u);
   for (uint32_t i = n_runs; i-- > 0u;) {
@@ -1213,15 +1227,15 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
   }
   double seen = 0.0;
   for (uint32_t m = 0; m < n_tok; ++m) {
-    const int32_t* row = row_list + 3u * m;
+    const int32_t* row = row_list + size_t{stride} * m;
     if (row[0] < 0 || static_cast<uint32_t>(row[0]) > n_runs || row[1] < 0 || row[2] < 0 ||
         int64_t{row[1]} + row[2] > after[static_cast<size_t>(row[0])]) {
       return HTP_STATUS_INVAL_PARAMS;
     }
     seen += row[2];
   }
-  Attend(q, k_cache, v_cache, scale, soft_cap, sinks, seen / std::max(n_tok, 1u), out, pool, [&](uint32_t m, auto&& visit) {
-    const int32_t* row = row_list + 3u * m;
+  const auto ranges = [&](uint32_t m, auto&& visit) {
+    const int32_t* row = row_list + size_t{stride} * m;
     int64_t skip = row[1];
     int64_t left = row[2];
     for (const int32_t* run = run_list + 2 * row[0]; left > 0; run += 2) {
@@ -1232,6 +1246,24 @@ HtpStatus ExecFlashAttentionRuns(const KernelTensorView& q,
       }
       skip = std::max<int64_t>(0, skip - run[1]);
     }
+  };
+  seen /= std::max(n_tok, 1u);
+  if (positions == nullptr) {
+    Attend(q, k_cache, v_cache, scale, soft_cap, sinks, seen, out, pool, ranges, NoBias{});
+    return HTP_STATUS_OK;
+  }
+  const uint32_t n_heads = q.ne[1];
+  uint32_t power = 1;
+  while (power <= n_heads / 2u) power *= 2u;
+  std::vector<float> slopes(n_heads);
+  for (uint32_t h = 0; h < n_heads && max_bias > 0.0f; ++h) {
+    const float step = h < power ? static_cast<float>(h + 1u) : static_cast<float>(h - power) + 0.5f;
+    slopes[h] = std::exp2(-max_bias * step / static_cast<float>(power));
+  }
+  const auto* cell_positions = static_cast<const int32_t*>(positions->data);
+  Attend(q, k_cache, v_cache, scale, soft_cap, sinks, seen, out, pool, ranges, [&](uint32_t m, uint32_t h, int64_t t) {
+    const int64_t distance = int64_t{row_list[size_t{stride} * m + 3u]} - cell_positions[t];
+    return -slopes[h] * static_cast<float>(std::abs(distance));
   });
   return HTP_STATUS_OK;
 }
@@ -1369,7 +1401,12 @@ HtpStatus ExecuteHtpOp(const HtpOpDesc& op,
       case HTP_OP_FLASH_ATTN_RUNS:
         if (n_srcs < 5 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecFlashAttentionRuns(srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], UnpackFloatParam(op.params[0]),
-                                      UnpackFloatParam(op.params[1]), n_srcs >= 6 ? &srcs[5] : nullptr, dsts[0], pool);
+                                      UnpackFloatParam(op.params[1]), n_srcs >= 6 ? &srcs[5] : nullptr, nullptr, 0.0f, dsts[0],
+                                      pool);
+      case HTP_OP_FLASH_ATTN_ALIBI:
+        if (n_srcs < 6 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
+        return ExecFlashAttentionRuns(srcs[0], srcs[1], srcs[2], srcs[3], srcs[4], UnpackFloatParam(op.params[0]), 0.0f,
+                                      nullptr, &srcs[5], UnpackFloatParam(op.params[1]), dsts[0], pool);
       case HTP_OP_ROPE_POS:
         if (n_srcs < 2 || n_dsts < 1) return HTP_STATUS_INVAL_PARAMS;
         return ExecRoPE(srcs[0],
