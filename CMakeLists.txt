@@ -356,6 +356,43 @@ if(LITENPU_BUILD_EXAMPLES)
 endif()
 
 # ---------------------------------------------------------------------------
+# Speed measurements (like llama-bench)
+# ---------------------------------------------------------------------------
+if(LITENPU_BUILD_EXAMPLES)
+  # The commit is that of the last time CMake ran, which this makes happen after each commit.
+  set(LITENPU_BUILD_COMMIT "unknown")
+  find_package(Git QUIET)
+  if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=9 HEAD
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE LITENPU_GIT_COMMIT
+      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE LITENPU_GIT_RESULT)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --git-path logs/HEAD
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE LITENPU_GIT_LOG
+      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(LITENPU_GIT_RESULT EQUAL 0)
+      set(LITENPU_BUILD_COMMIT "${LITENPU_GIT_COMMIT}")
+      get_filename_component(LITENPU_GIT_LOG "${LITENPU_GIT_LOG}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+      if(EXISTS "${LITENPU_GIT_LOG}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LITENPU_GIT_LOG}")
+      endif()
+    endif()
+  endif()
+
+  add_executable(litenpu_bench examples/litenpu_bench.cpp)
+  target_link_libraries(litenpu_bench PRIVATE litenpu::litenpu litenpu_gguf_tools)
+  target_compile_definitions(litenpu_bench PRIVATE
+    LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+    LITENPU_BUILD_COMMIT="${LITENPU_BUILD_COMMIT}"
+  )
+  add_dependencies(litenpu_bench litenpu_hexagon_plugin)
+  if(MSVC)
+    target_compile_options(litenpu_bench PRIVATE /W4)
+  else()
+    target_compile_options(litenpu_bench PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # CTest Unit & Integration Tests
 # ---------------------------------------------------------------------------
 if(LITENPU_BUILD_TESTS)
@@ -437,6 +474,13 @@ if(LITENPU_BUILD_TESTS)
   litenpu_add_test(test_chat_reply tests/test_chat_reply.cpp src/llm/chat_reply.cpp src/llm/json.cpp)
   litenpu_add_test(test_jinja tests/test_jinja.cpp src/llm/jinja.cpp src/llm/json.cpp src/llm/pre_tokenizer.cpp
     src/llm/unicode.cpp)
+  if(LITENPU_BUILD_EXAMPLES)
+    litenpu_add_test(test_bench tests/test_bench.cpp src/llm/json.cpp)
+    target_link_libraries(test_bench PRIVATE litenpu_gguf_tools)
+    target_include_directories(test_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/examples")
+    target_compile_definitions(test_bench PRIVATE LITENPU_BENCH_PATH="$<TARGET_FILE:litenpu_bench>")
+    add_dependencies(test_bench litenpu_bench)
+  endif()
 
   add_executable(test_quantize tests/test_quantize.cpp)
   target_link_libraries(test_quantize PRIVATE litenpu_gguf_tools)

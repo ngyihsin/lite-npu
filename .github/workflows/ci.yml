@@ -823,6 +823,22 @@ jobs:
           grep -E 'Drafts: +[1-9][0-9]* of' cli.log
           text --lookup-ngram 4 | cmp - plain.txt
           grep -E 'Drafts: +[1-9][0-9]* of' cli.log
+      # No limit on the speed: these machines vary too much.
+      - name: Measure the speed of real models
+        if: matrix.part == 'models'
+        run: |
+          CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
+          for act in int8 f32; do
+            ./build/litenpu_bench -m "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf,$CACHE_DIR/mamba2-130m-hf-q8_0.gguf" \
+              -p 128 -n 16 -d 0,64 -r 3 --act $act -ctk f16 -ctv f16 -o jsonl | tee -a bench.jsonl
+          done
+          python3 - <<'EOF'
+          import json
+          rows = [json.loads(line) for line in open("bench.jsonl")]
+          assert len(rows) == 16, len(rows)
+          assert all(r["avg_ts"] > 0 and r["kv_bytes"] > 0 and r["peak_rss_of"] == "test" for r in rows)
+          assert [r["activations"] for r in rows] == ["int8"] * 8 + ["f32"] * 8
+          EOF
       - name: Smoke-test litenpu_cli on real GGUF
         if: matrix.part == 'models'
         run: |
