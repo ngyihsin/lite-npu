@@ -23,6 +23,7 @@
 #include "llm/chat_prompt.hpp"
 #include "llm/chat_reply.hpp"
 #include "llm/chat_template.hpp"
+#include "llm/drafter.hpp"
 #include "llm/kv_cells.hpp"
 #include "llm/recurrent.hpp"
 #include "llm/sampler.hpp"
@@ -269,7 +270,8 @@ xpcom::Result MakeReshapedView(INpuDevice* device,
   return device->CreateTensor(new_desc, buf.Get(), out_view.Put());
 }
 
-class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt, IKvCacheExt, IBatchEvalExt, IEmbeddingExt> {
+class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInferenceContext, IGenerationExt, IKvCacheExt, IBatchEvalExt, IEmbeddingExt,
+                                                           ISpeculativeExt, llm::IDraftTraitsInternal> {
  public:
   LlamaContextImpl(std::shared_ptr<LoadedModelData> model, const ContextExParams& params)
       : model_(std::move(model)), params_(params), cells_(params.max_seq_len, size_t{2} * params.max_sequences),
@@ -596,8 +598,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     XPCOM_TRY(ResetKvCache());
     return RunGeneration(
         prompt_tokens, params.max_new_tokens, params.stop_token_id, false,
-        [&](int32_t* id) { return SampleNextToken(params.sampling, id); }, {}, std::nullopt, callback, out_text,
-        out_stats);
+        [&](const std::vector<int32_t>&, int32_t* id) { return SampleNextToken(params.sampling, id); }, {}, std::nullopt,
+        nullptr, callback, out_text, out_stats);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) GenerateEx(Int32Slice prompt_tokens,
@@ -605,6 +607,78 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
                                               ITokenStreamCallback* callback,
                                               xpcom::IBuffer** out_text,
                                               GenerationStats* out_stats) override {
+    return GenerateWith(prompt_tokens, params, nullptr, callback, out_text, out_stats);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GenerateSpeculative(Int32Slice prompt_tokens,
+                                                       GenerationExParams* params,
+                                                       SpeculativeParams* speculative,
+                                                       ITokenStreamCallback* callback,
+                                                       xpcom::IBuffer** out_text,
+                                                       GenerationStats* out_stats,
+                                                       SpeculativeStats* out_speculative_stats) override {
+    XPCOM_ENSURE_ARG_POINTER(speculative);
+    XPCOM_ENSURE_ARG_POINTER(out_text);
+    XPCOM_ENSURE_ARG_POINTER(out_stats);
+    *out_text = nullptr;
+    *out_stats = GenerationStats{};
+    const uint32_t stats_size = out_speculative_stats != nullptr ? out_speculative_stats->struct_size : sizeof(uint32_t);
+    if (speculative->struct_size < sizeof(uint32_t) || stats_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+    SpeculativeParams p{};
+    std::memcpy(&p, speculative, std::min<size_t>(speculative->struct_size, sizeof(p)));
+    const auto write_stats = [&](SpeculativeStats stats) {
+      if (out_speculative_stats == nullptr) return;
+      stats.struct_size = stats_size;
+      std::memcpy(out_speculative_stats, &stats, std::min<size_t>(stats_size, sizeof(stats)));
+    };
+    write_stats({});
+    if (p.drafter == nullptr || p.draft_max == 0u || p.draft_min > p.draft_max) return xpcom::Result::ErrInvalidArg;
+    if (model_->encoder || IsRecurrent()) return xpcom::Result::ErrNotImplemented;
+    if (auto with_model = xpcom::QueryInterface<llm::IModelDrafterInternal>(p.drafter);
+        with_model && with_model->UsesContext(static_cast<IInferenceContext*>(this))) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    Speculation speculation(p);
+    const xpcom::Result hr = GenerateWith(prompt_tokens, params, &speculation, callback, out_text, out_stats);
+    write_stats(speculation.stats);
+    return hr;
+  }
+
+  XPCOM_METHOD_IMPL(void) GetDraftTraits(llm::DraftTraits* out_traits) const override {
+    *out_traits = MakeDraftTraits(*model_);
+    out_traits->max_seq_len = params_.max_seq_len;
+    out_traits->max_sequences = params_.max_sequences;
+  }
+
+  static llm::DraftTraits MakeDraftTraits(const LoadedModelData& model) noexcept {
+    llm::DraftTraits traits{};
+    traits.tokenizer = &model.tokenizer;
+    traits.vocab_size = model.info.vocab_size;
+    traits.eos_token_id = model.info.eos_token_id;
+    traits.can_go_back = !model.encoder && model.recurrent.kind == llm::Recurrence::None;
+    return traits;
+  }
+
+ private:
+  // Of one GenerateSpeculative call.
+  struct Speculation {
+    explicit Speculation(const SpeculativeParams& p) : params(p), length(p.draft_min, p.draft_max, p.adaptive != 0u) {}
+
+    SpeculativeParams params;
+    llm::DraftLength length;
+    SpeculativeStats stats{};
+    std::vector<int32_t> text;     // the accepted tokens, with the last one that was picked
+    std::vector<int32_t> drafted;  // of the last evaluation, and behind text in the cache
+    size_t used = 0;               // how many of them were accepted
+    std::vector<float> logits;     // after the token before the draft, and after each one of it
+  };
+
+  xpcom::Result GenerateWith(Int32Slice prompt_tokens,
+                             GenerationExParams* params,
+                             Speculation* speculation,
+                             ITokenStreamCallback* callback,
+                             xpcom::IBuffer** out_text,
+                             GenerationStats* out_stats) {
     XPCOM_ENSURE_ARG_POINTER(params);
     XPCOM_ENSURE_ARG_POINTER(out_text);
     XPCOM_ENSURE_ARG_POINTER(out_stats);
@@ -666,13 +740,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (p.grammar != nullptr) XPCOM_TRY(p.grammar->Reset());
       std::vector<TokenCandidate> candidates;
       std::vector<float> allowed_logits;
-      const auto pick = [&](const std::vector<float>& logits, int32_t* id) {
+      const auto pick = [&](const std::vector<float>& logits, const std::vector<int32_t>& text, int32_t* id) {
         if (p.sampler != nullptr) return SampleWith(p.sampler, logits, candidates, id);
-        *id = llm::SampleToken(logits, cells_.Get(0).tokens, cfg, rng);
+        *id = llm::SampleToken(logits, text, cfg, rng);
         return xpcom::Result::Ok;
       };
-      const auto sample = [&](int32_t* id) {
-        XPCOM_TRY(pick(logits_, id));
+      const auto sample = [&](const std::vector<int32_t>& text, int32_t* id) {
+        XPCOM_TRY(pick(logits_, text, id));
         if (p.grammar != nullptr) {
           TokenCandidate picked{*id, 0.0f, 0.0f};
           TokenCandidates one{};
@@ -681,7 +755,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
           XPCOM_TRY(p.grammar->Apply(&one));
           if (one.size == 0u || !(picked.logit > -std::numeric_limits<float>::infinity())) {
             XPCOM_TRY(FindAllowedLogits(p.grammar, candidates, allowed_logits));
-            XPCOM_TRY(pick(allowed_logits, id));
+            XPCOM_TRY(pick(allowed_logits, text, id));
             // Rounding could pick a token without any probability.
             if (!(allowed_logits[static_cast<size_t>(*id)] > -std::numeric_limits<float>::infinity())) {
               *id = static_cast<int32_t>(std::max_element(allowed_logits.begin(), allowed_logits.end()) -
@@ -694,8 +768,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       };
       XPCOM_TRY(RunGeneration(Int32Slice(prompt_tokens.data + common, prompt_tokens.length - common),
                               p.max_new_tokens, p.stop_token_id, p.grammar != nullptr, sample, std::move(stops),
-                              p.context_shift != 0u ? std::optional(p.context_keep) : std::nullopt, callback,
-                              out_text, out_stats));
+                              p.context_shift != 0u ? std::optional(p.context_keep) : std::nullopt, speculation,
+                              callback, out_text, out_stats));
       out_stats->prompt_tokens = static_cast<uint32_t>(prompt_tokens.length);
       return xpcom::Result::Ok;
     } catch (const std::bad_alloc&) {
@@ -705,6 +779,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     }
   }
 
+ public:
   XPCOM_METHOD_IMPL(xpcom::Result) GetReusedTokenCount(uint32_t* out_value) const override {
     XPCOM_ENSURE_ARG_POINTER(out_value);
     *out_value = reused_tokens_;
@@ -2248,6 +2323,58 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
+  // How many tokens can be drafted so that the small window cache can take them back, and can go back later as far as
+  // without drafts.
+  size_t MaxDraft() const noexcept {
+    if (!small_window_) return std::numeric_limits<size_t>::max();
+    if (params_.max_sequences > 1u) return 0;
+    return std::min<size_t>(params_.max_ubatch_tokens - 1u, model_->sliding_window);
+  }
+
+  // Asks for a draft after s.text, for at most limit tokens.
+  xpcom::Result AskDrafter(Speculation& s, size_t limit) {
+    s.drafted.clear();
+    s.used = 0;
+    limit = std::min({limit, size_t{s.length.Get()}, MaxDraft(), cells_.FreeCount() - 1u});
+    if (limit == 0u || limit < s.params.draft_min) return xpcom::Result::Ok;
+    s.drafted.resize(limit);
+    DraftRequest request{};
+    request.tokens = Int32Slice(s.text.data(), s.text.size());
+    request.out_tokens = MutableInt32Slice(s.drafted.data(), limit);
+    uint32_t count = 0;
+    const xpcom::Result hr = s.params.drafter->Draft(&request, &count);
+    const bool valid = count <= limit && std::all_of(s.drafted.begin(), s.drafted.begin() + std::min<std::ptrdiff_t>(
+        count, static_cast<std::ptrdiff_t>(limit)), [&](int32_t id) { return IsToken(id); });
+    s.drafted.resize(xpcom::Succeeded(hr) && valid && count >= s.params.draft_min ? count : 0u);
+    XPCOM_TRY(hr);
+    return valid ? xpcom::Result::Ok : xpcom::Result::ErrInvalidArg;
+  }
+
+  // Evaluates the last token of s.text and the draft after it. logits_ then has those after that token.
+  xpcom::Result EvalDraft(Speculation& s) {
+    std::vector<BatchToken> batch(s.drafted.size() + 1u);
+    for (size_t i = 0; i < batch.size(); ++i) {
+      batch[i].id = i == 0u ? s.text.back() : s.drafted[i - 1u];
+      batch[i].position = cells_.Get(0).End() + static_cast<int32_t>(i);
+      batch[i].output = static_cast<int32_t>(i);
+    }
+    s.logits.resize(batch.size() * logits_.size());
+    XPCOM_TRY(EvalAll(batch, OutputKind::Logits, LogitsTo(s.logits.data())));
+    std::copy_n(s.logits.begin(), logits_.size(), logits_.begin());
+    ++s.stats.drafts;
+    s.stats.drafted_tokens += static_cast<uint32_t>(s.drafted.size());
+    return xpcom::Result::Ok;
+  }
+
+  // Takes the rest of a draft out of the cache.
+  xpcom::Result DropDraft(Speculation& s) {
+    const size_t rest = s.drafted.size() - s.used;
+    s.length.Update(static_cast<uint32_t>(s.drafted.size()), static_cast<uint32_t>(s.used));
+    s.drafted.clear();
+    s.used = 0;
+    return rest == 0u ? xpcom::Result::Ok : RemoveTokens(0, int64_t{cells_.Get(0).End()} - static_cast<int64_t>(rest), kEnd);
+  }
+
   // Evaluates new_tokens after the current position, then generates.
   template <typename Sample>
   xpcom::Result RunGeneration(Int32Slice new_tokens,
@@ -2257,17 +2384,19 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
                               Sample&& sample,
                               std::vector<std::string> stop_strings,
                               std::optional<uint32_t> shift_keep,
+                              Speculation* speculation,
                               ITokenStreamCallback* callback,
                               xpcom::IBuffer** out_text,
                               GenerationStats* out_stats) {
     GenerationStats stats{};
-    const auto eval = [&](Int32Slice tokens) {
-      XPCOM_TRY(EvalTokens(tokens));
+    const auto count = [&](xpcom::Result hr) {
+      XPCOM_TRY(hr);
       stats.npu_opbatches += last_graphs_;
       stats.npu_fused_ops += last_fused_ops_;
       stats.npu_dsp_cycles += last_dsp_cycles_;
       return xpcom::Result::Ok;
     };
+    const auto eval = [&](Int32Slice tokens) { return count(EvalTokens(tokens)); };
 
     const auto pre_t0 = std::chrono::steady_clock::now();
     XPCOM_TRY(eval(new_tokens));
@@ -2276,9 +2405,18 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     std::string generated_text;
     llm::StopMatcher matcher(std::move(stop_strings));
     bool cancelled = false;
+    if (speculation != nullptr) speculation->text = cells_.Get(0).tokens;
+    // However the loop ends, a draft must not stay in the cache.
+    struct DraftGuard {
+      LlamaContextImpl* self;
+      Speculation* s;
+      ~DraftGuard() {
+        if (s != nullptr) (void)self->DropDraft(*s);
+      }
+    } draft_guard{this, speculation};
     for (uint32_t step = 0; step < max_new_tokens; ++step) {
       int32_t next_id = 0;
-      XPCOM_TRY(sample(&next_id));
+      XPCOM_TRY(sample(speculation != nullptr ? speculation->text : cells_.Get(0).tokens, &next_id));
       if ((stop_token_id >= 0 && next_id == stop_token_id) ||
           ((stop_token_id < 0 || always_stop_at_end) &&
            (next_id == model_->info.eos_token_id || model_->tokenizer.IsEndOfGeneration(next_id)))) {
@@ -2296,6 +2434,18 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (matcher.Stopped()) break;
 
       if (step + 1 < max_new_tokens) {
+        if (speculation != nullptr) {
+          Speculation& s = *speculation;
+          if (s.used < s.drafted.size() && s.drafted[s.used] == next_id) {
+            ++s.used;
+            ++s.stats.accepted_tokens;
+            s.text.push_back(next_id);
+            std::copy_n(s.logits.begin() + static_cast<std::ptrdiff_t>(s.used * logits_.size()), logits_.size(),
+                        logits_.begin());
+            continue;
+          }
+          XPCOM_TRY(DropDraft(s));
+        }
         if (cells_.FreeCount() == 0u) {
           const uint32_t pos = Position();
           const uint32_t discard = shift_keep && *shift_keep < pos ? (pos - *shift_keep + 1u) / 2u : 0u;
@@ -2303,6 +2453,19 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
           const xpcom::Result hr = ShiftKvCache(*shift_keep, discard);
           if (hr == xpcom::Result::ErrNotImplemented) break;  // the small window cache lacks rows for that
           XPCOM_TRY(hr);
+          if (speculation != nullptr) speculation->text = cells_.Get(0).tokens;
+        }
+        if (speculation != nullptr) {
+          speculation->text.push_back(next_id);
+          // The last token that is picked needs no logits after it.
+          XPCOM_TRY(AskDrafter(*speculation, max_new_tokens - step - 2u));
+          ++speculation->stats.evaluations;
+          if (!speculation->drafted.empty()) {
+            const xpcom::Result hr = EvalDraft(*speculation);
+            if (xpcom::Failed(hr)) speculation->drafted.clear();  // they are not in the cache
+            XPCOM_TRY(count(hr));
+            continue;
+          }
         }
         XPCOM_TRY(eval(Int32Slice(&next_id, 1)));
       }
@@ -2431,7 +2594,7 @@ class ChatReplyParserImpl final : public xpcom::Implements<ChatReplyParserImpl, 
 
 class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IChatTemplateExExt,
                                                          IChatReplyExt, IModelContextExt, ISamplerFactoryExt,
-                                                         IRerankExt> {
+                                                         IRerankExt, IDrafterFactoryExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -2614,6 +2777,17 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
     } catch (...) {
       return xpcom::Result::ErrFailure;
     }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateModelDrafter(IInferenceContext* draft_context,
+                                                      ModelDrafterParams* params,
+                                                      IDrafter** out_drafter) const override {
+    return llm::CreateModelDrafter(LlamaContextImpl::MakeDraftTraits(*data_), draft_context, params, out_drafter);
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) CreateLookupDrafter(LookupDrafterParams* params,
+                                                       IDrafter** out_drafter) const override {
+    return llm::CreateLookupDrafter(params, out_drafter);
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) CreateChain(ISamplerChain** out_chain) const override {

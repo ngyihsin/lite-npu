@@ -339,6 +339,34 @@ eval->SeqCopy(0, 1, -1, -1);  // sequence 1 goes on from the same text, without 
   does not change the results.
 - **Backends** need `IBatchGraphExt` for this. The CPU and Hexagon backends have it.
 
+### Speculative decoding
+Something cheap drafts the next few tokens, and the model checks all of them in one evaluation. Right ones save time, and
+wrong ones are dropped. The result is exactly that of `GenerateEx`, also with samplers and grammars.
+
+```cpp
+auto factory = xpcom::QueryInterface<IDrafterFactoryExt>(model.Get());
+LookupDrafterParams lookup{};  // looks for the last few tokens earlier in the text
+xpcom::ComPtr<IDrafter> drafter;
+factory->CreateLookupDrafter(&lookup, drafter.Put());
+
+GenerationExParams params{};
+SpeculativeParams speculative{};
+speculative.drafter = drafter.Get();
+SpeculativeStats spec_stats{};
+GenerationStats stats{};
+xpcom::ComPtr<xpcom::IBuffer> text;
+xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
+    Int32Slice(prompt.data(), prompt.size()), &params, &speculative, nullptr, text.Put(), &stats, &spec_stats);
+```
+
+- **Lookup** needs no other model. It helps with text that repeats itself, such as code edits and summaries. Where
+  its drafts are mostly wrong, it can be about 10 % slower than `GenerateEx`.
+- **A draft model:** `CreateModelDrafter` takes a context of a smaller model with the same vocabulary. Nothing else may use
+  that context meanwhile. This only pays off if the draft model is much faster than the main one.
+- **Your own:** implement `IDrafter`. It must not use the context that it drafts for.
+- **Not supported:** Mamba and RWKV, which can't take tokens back, and encoders. They fail with `ErrNotImplemented`.
+- **After a context shift**, a draft model reads the text that is left again, which takes a moment.
+
 ### Embeddings
 `--embedding` turns each `--prompt` into a vector and shows how similar the texts are:
 

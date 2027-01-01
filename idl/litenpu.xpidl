@@ -46,6 +46,9 @@ interface IExpertGraphExt;
 interface IRowGraphExt;
 interface IRecurrentGraphExt;
 interface IBiasedAttentionExt;
+interface IDrafter;
+interface IDrafterFactoryExt;
+interface ISpeculativeExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -650,4 +653,62 @@ interface IBiasedAttentionExt : ISupports {
                              in ITensor* positions,
                              in AlibiParams* params,
                              out ITensor* out_tensor);
+};
+
+/// Suggests how a text may go on. Applications can implement it too. Not safe for use by several threads at once.
+///
+/// Drafters that read the hidden states of the target model, such as MTP or EAGLE-3, do not fit into this interface.
+[uuid("8f10a100-1111-4000-8000-00000000002c")]
+interface IDrafter : ISupports {
+  /// Writes up to request->out_tokens.length tokens that may follow request->tokens. No suggestion is Ok with a count of
+  /// 0. The drafters of IDrafterFactoryExt also do this for a text that does not fit into the draft context, and for
+  /// tokens that the draft model does not have. A request without tokens says that the text of seq_id is over. The drafter
+  /// can free what it keeps for it, and returns Ok with a count of 0. Fields beyond request->struct_size take their
+  /// defaults.
+  Result Draft(in DraftRequest* request, out uint32 out_count);
+};
+
+/// Extension interface queried via QueryInterface on IModel, the target.
+[uuid("8f10a100-1111-4000-8000-00000000002d")]
+interface IDrafterFactoryExt : ISupports {
+  /// Drafts with a smaller model. The drafter keeps a reference to draft_context and clears it, and nothing else may use
+  /// that context while the drafter exists. Each DraftRequest::seq_id is a sequence of it. Draft fails with ErrInvalidArg
+  /// for a seq_id that draft_context does not have.
+  ///
+  /// Fails with ErrInvalidArg for values outside of the ranges that the struct gives, and if the two vocabularies do not
+  /// fit together: each token that both have must have the same text, and the tokens that begin and end a text must be the
+  /// same. Fails with ErrNotImplemented if the draft model can't go back in its text (Mamba, RWKV) or is an encoder.
+  Result CreateModelDrafter(in IInferenceContext* draft_context, in ModelDrafterParams* params, out IDrafter* out_drafter) const;
+
+  /// Looks for the last few tokens earlier in the text, and suggests what followed them there. Needs no other model, and
+  /// takes any seq_id. Fails with ErrInvalidArg for values outside of the ranges that the struct gives.
+  Result CreateLookupDrafter(in LookupDrafterParams* params, out IDrafter* out_drafter) const;
+};
+
+/// Extension interface queried via QueryInterface on IInferenceContext.
+[uuid("8f10a100-1111-4000-8000-00000000002e")]
+interface ISpeculativeExt : ISupports {
+  /// Like IGenerationExt::GenerateEx, but checks several drafted tokens in one evaluation. The tokens, the text, the
+  /// callbacks, and afterwards the KV cache, the logits, the saved state and ReusedTokenCount are those of GenerateEx.
+  ///
+  /// speculative->drafter is borrowed for the call and is asked with seq_id 0. Samplers, grammars and penalties only see
+  /// tokens that were accepted. Drafts are cut to the free cells, to max_new_tokens and to what the cache can take back.
+  /// If it can't take anything back, as with a small window cache and several sequences, no drafts are used. After a
+  /// context shift, DraftRequest::tokens is the shorter text that is left in the cache, with the last token that was
+  /// picked.
+  ///
+  /// Fails with ErrInvalidArg for values outside of the ranges that the struct gives, if there is no drafter, or if it is
+  /// one of CreateModelDrafter with this context. An application's own drafter must not use this context either, but that
+  /// is not checked. Fails with ErrNotImplemented if the model can't go back in its text or is an encoder. Nothing changes
+  /// then. If Draft fails, its error is returned. A count larger than out_tokens.length or a token outside of the
+  /// vocabulary is ErrInvalidArg. The cache then only has accepted tokens.
+  ///
+  /// out_speculative_stats may be null, and is filled up to its struct_size.
+  Result GenerateSpeculative(in Int32Slice prompt_tokens,
+                             in GenerationExParams* params,
+                             in SpeculativeParams* speculative,
+                             in ITokenStreamCallback* callback,
+                             out IBuffer* out_text,
+                             out GenerationStats out_stats,
+                             in SpeculativeStats* out_speculative_stats);
 };
