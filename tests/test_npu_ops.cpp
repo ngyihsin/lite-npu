@@ -831,7 +831,7 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
       for (float v : x) largest = std::max(largest, std::fabs(static_cast<double>(v)));
       double size = 1e-3;
       for (float v : wf) size += std::fabs(static_cast<double>(v)) * largest;
-      for (size_t tokens : {8u, 5u}) {
+      for (size_t tokens : {8u, 5u, 4u, 3u}) {
         ForEachPanelToken(dt, w, x, tokens, [&](size_t, float got, float expected) {
           EXPECT_NEAR(got, expected, size * 2e-6);
         });
@@ -1083,12 +1083,12 @@ TEST_CASE(Int8ActivationsApplyOnlyToWholeQuantizedBlocks) {
 }
 
 TEST_CASE(MulMatInt8ActivationBuffers) {
-  // One token at a time, panels, and both: up to 3 tokens after the last full panel of 8 are handled one at a time.
+  // One token at a time, panels, and both: 1 or 2 tokens after the last full panel of 8 are handled one at a time.
   // Few tokens use stack buffers, others the heap. N covers both split modes.
   core::ThreadPool pool(4);
   constexpr uint32_t K = 256;
   for (uint32_t N : {3u, 40u}) {
-    for (uint32_t M : {1u, 3u, 4u, 8u, 11u, 13u, 32u, 33u, 200u}) {
+    for (uint32_t M : {1u, 2u, 3u, 4u, 8u, 10u, 11u, 13u, 32u, 33u, 200u}) {
       std::vector<float> wf(static_cast<size_t>(K) * N), x(static_cast<size_t>(K) * M);
       for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::sin(static_cast<float>(i) * 0.37f);
       for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.8f;

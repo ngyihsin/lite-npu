@@ -527,7 +527,8 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
 
 // MulMat handles prompt tokens in tiles of this many.
 constexpr size_t kTile = kInt8PanelRows;
-// With fewer tokens than this in a tile, one at a time is faster than a panel.
+// With fewer tokens than this in a tile, one at a time is faster than a panel. Measured with AVX2, where 3 tokens gain
+// little for some formats; not measured on ARM64.
 constexpr size_t kMinPanelTokens = 3;
 // A panel for 4 tokens takes about 0.7 times as long as one for 8.
 constexpr size_t PanelRows(size_t tokens) noexcept {

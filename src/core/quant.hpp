@@ -216,11 +216,11 @@ float VecDotInt8(DataType weight_type, const void* weight_row, const Int8Row& ac
 constexpr size_t kInt8PanelRows = 8;
 constexpr size_t kInt8HalfPanelRows = 4;
 struct Int8Panel {
-  const int8_t* qs;        // k * kInt8PanelRows values
+  const int8_t* qs;        // k * rows values
   const float* scales;     // for each 32 values: one scale per token
   const float* sums;       // for each 32 values: scale * (sum of the 32 qs) per token
   const float* half_sums;  // for each 16 values: the same for 16
-  size_t rows = kInt8PanelRows;  // or kInt8HalfPanelRows
+  size_t rows = kInt8PanelRows;  // must be this or kInt8HalfPanelRows
 };
 // Where values 4 * four to 4 * four + 3 of every 32 start in a panel for 4 tokens.
 constexpr size_t HalfPanelOffset(size_t four) noexcept { return ((four % 4u) * 2u + four / 4u) * 16u; }
