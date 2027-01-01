@@ -20,6 +20,9 @@
 #else
 #include <sys/resource.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -89,6 +92,9 @@ inline const char* ActivationsName(Activations a) {
 // Makes PeakRssBytes start again from what is used now. Only Linux can do that.
 inline bool ResetPeakRss() {
 #if defined(__linux__)
+#if defined(__GLIBC__)
+  (void)malloc_trim(0);  // or memory that is free already would count
+#endif
   std::ofstream out("/proc/self/clear_refs");
   out << "5" << std::flush;
   return out.good();
