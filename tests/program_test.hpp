@@ -44,10 +44,13 @@ inline Output RunProgram(const std::string& path, const std::string& arguments) 
 // A model file that is deleted again.
 class ModelFile {
  public:
-  ModelFile() {
+  static litenpu::llm::SyntheticLlamaConfig Config() {
     litenpu::llm::SyntheticLlamaConfig config{};
     config.weight_type = litenpu::DataType::Q8_0;
     config.n_heads = config.n_kv_heads = 2;  // heads of 32 values, for a Q8_0 cache
+    return config;
+  }
+  explicit ModelFile(const litenpu::llm::SyntheticLlamaConfig& config = Config()) {
     const std::vector<uint8_t> bytes = litenpu::llm::BuildSyntheticLlamaGguf(config);
     path_ = std::filesystem::temp_directory_path() /
             ("litenpu test_program " + std::to_string(reinterpret_cast<uintptr_t>(this)) + ".gguf");

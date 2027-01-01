@@ -867,6 +867,20 @@ jobs:
           assert ours["f32"]["kld"] < ours["q8_cache"]["kld"] < 0.001
           assert ours["f32"]["kld"] < ours["int8"]["kld"] <= llama("llama")
           EOF
+
+          # The perplexity itself. Only Stories starts each chunk with a start token.
+          for name in SmolLM2-135M-Q4_K_M stories15M-q4_0; do
+            llama llama-quantize --allow-requantize "$HOME/.cache/litenpu-real-gguf/$name.gguf" "$WORK/f32.gguf" F32 > /dev/null
+            llama llama-perplexity -m "$WORK/f32.gguf" -f README.md -c 256 --chunks 8 > "$WORK/llama.txt" 2>&1
+            ./build/litenpu_perplexity -m "$WORK/f32.gguf" -f README.md -c 256 --chunks 8 --act f32 -o json > "$WORK/ppl.json"
+            python3 - "$WORK" <<'EOF'
+          import json, re, sys
+          ours = json.load(open(f"{sys.argv[1]}/ppl.json"))["ppl"]
+          theirs = float(re.search(r"Final estimate: PPL = (\S+)", open(f"{sys.argv[1]}/llama.txt").read())[1])
+          print("perplexity:", ours, "llama.cpp:", theirs)
+          assert abs(ours / theirs - 1) < 0.0005
+          EOF
+          done
           rm -r "$WORK"
       - name: Smoke-test litenpu_cli on real GGUF
         if: matrix.part == 'models'

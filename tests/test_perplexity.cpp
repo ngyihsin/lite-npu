@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "litenpu.hpp"
+#include "litenpu/sdk.hpp"
 #include "llm/json.hpp"
 #include "perplexity_report.hpp"
 #include "program_test.hpp"
@@ -230,8 +231,69 @@ TEST_CASE(ProgramAgreesWithItself) {
   EXPECT_TRUE(damage(rows, std::numeric_limits<float>::quiet_NaN()) != 0);
   EXPECT_TRUE(damage(rows, -1.0f) != 0);
   EXPECT_TRUE(damage(rows + 4u, std::numeric_limits<float>::infinity()) != 0);
+  EXPECT_TRUE(damage(rows + 4u, 50.0f) != 0);  // a probability above 1
   WriteFile(base, good.substr(0, good.size() / 2u));
   EXPECT_TRUE(Run(compare).status != 0);
+}
+
+// One token at a time, and the scores from their definition.
+TEST_CASE(ProgramScoresTheNextToken) {
+  const ModelFile model;
+  const Folder folder;
+  const std::string path = folder / "text.txt", text = SomeText(200);
+  WriteFile(path, text);
+  auto rt = sdk::AcquireRuntime();
+  auto device = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+  const std::vector<uint8_t> bytes = llm::BuildSyntheticLlamaGguf(ModelFile::Config());
+  auto loaded = sdk::LoadModelFromMemory(rt.Get(), device.Get(), xpcom::ByteSlice(bytes.data(), bytes.size()));
+  auto ctx = sdk::CreateContextEx(loaded.Get(), {});
+  auto batches = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+  ModelInfo info{};
+  EXPECT_EQ(loaded->GetModelInfo(&info), xpcom::Result::Ok);
+  EXPECT_TRUE(info.add_bos_token);  // so that the start token of each chunk is tested too
+  std::vector<int32_t> tokens;
+  EXPECT_EQ(sdk::TokenizeToVector(loaded.Get(), text, true, tokens), xpcom::Result::Ok);
+  for (const uint32_t stride : {0u, 9u}) {
+    constexpr size_t kChunk = 32, kChunks = 3;
+    const size_t step = stride == 0u ? kChunk : stride, first = stride == 0u ? kChunk / 2u : kChunk - stride - 1u;
+    double sum = 0.0;
+    size_t count = 0;
+    for (size_t c = 0; c < kChunks; ++c) {
+      EXPECT_EQ(ctx->ResetKvCache(), xpcom::Result::Ok);
+      for (size_t i = 0; i + 1u < kChunk; ++i) {
+        sdk::Batch batch;
+        batch.Add(i == 0u ? info.bos_token_id : tokens[c * step + i], 0, true);
+        BatchDesc desc = batch.Get();
+        EXPECT_EQ(batches->EvalBatch(&desc), xpcom::Result::Ok);
+        if (i < first) continue;
+        std::vector<float> logits(info.vocab_size);
+        EXPECT_EQ(batches->GetBatchLogits(0, MutableFloatSlice(logits.data(), logits.size())), xpcom::Result::Ok);
+        double total = 0.0;
+        for (float x : logits) total += std::exp(double{x});
+        sum += std::log(total) - logits[static_cast<size_t>(tokens[c * step + i + 1u])];
+        ++count;
+      }
+    }
+    const double ppl = Field(Run(model.Argument() + "-o json -c 32 --chunks 3 -f " + Quoted(path) +
+                                 (stride == 0u ? "" : "--ppl-stride 9")), "ppl");
+    EXPECT_NEAR(ppl / std::exp(sum / static_cast<double>(count)), 1.0, 1e-5);
+  }
+}
+
+// An error before the start must not empty a file that took long to compute.
+TEST_CASE(ErrorsKeepAnExistingReference) {
+  const ModelFile model;
+  const Folder folder;
+  const std::string text = folder / "text.txt", base = folder / "base.bin";
+  WriteFile(text, SomeText(200));
+  WriteFile(base, "precious");
+  const std::string arguments = "-f " + Quoted(text) + "--kl-divergence-base " + Quoted(base);
+  EXPECT_TRUE(Run(model.Argument() + arguments + "-c 100000").status != 0);
+  llm::SyntheticLlamaConfig small = ModelFile::Config();
+  small.n_heads = small.n_kv_heads = 4;  // heads of 16 values do not fit a Q8_0 cache
+  const ModelFile other(small);
+  EXPECT_TRUE(Run(other.Argument() + arguments + "-c 32 -ctk q8_0").status != 0);
+  EXPECT_EQ(ReadFile(base), "precious");
 }
 
 // With a stride, each token is predicted from at least c - stride others. The same as chunks if nothing overlaps.
@@ -265,4 +327,8 @@ TEST_CASE(WrongOptionsAreErrors) {
   }
 }
 
-int main() { return litenpu_test::RunAll("test_perplexity"); }
+int main() {
+  const int rc = litenpu_test::RunAll("test_perplexity");
+  (void)ShutdownRuntime();
+  return rc;
+}

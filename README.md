@@ -403,7 +403,8 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 - **`activations`** is the mode of the device. Models with F32, F16 or BF16 weights never round activations, whatever it says.
 - **Compared with `llama-bench`:** its KV cache is `f16` by default, and this one `f32`, as elsewhere in lite-npu. Use
   `-ctk f16 -ctv f16` here for a fair comparison.
-- **Memory:** the peak is that of each test on Linux, without what fills the cache for `-d`. Other systems only know the peak since the program started.
+- **Memory:** the peak is that of each test on Linux, without what fills the cache for `-d`. It
+  includes a copy of the filled cache, from which each repetition starts. Other systems only know the peak since the program started.
 - **For numbers you can trust,** run nothing else meanwhile. A large deviation means that something disturbed the test.
 
 ### Measuring quality

@@ -229,19 +229,6 @@ int Run(const Options& o) {
   }
   const size_t n_rows = chunks.n_ctx - 1u - chunks.first_row;
   const size_t row_values = ppl::RowValues(n_vocab);
-  if (!o.compare && !o.reference.empty()) {
-    reference.n_ctx = o.n_ctx;
-    reference.n_vocab = info.vocab_size;
-    reference.n_chunks = static_cast<uint32_t>(chunks.count);
-    reference.tokens.assign(chunks.tokens.begin(),
-                            chunks.tokens.begin() + static_cast<std::ptrdiff_t>(chunks.count * chunks.n_ctx));
-    std::fprintf(stderr, "Writing %.1f MiB to %s\n",
-                 static_cast<double>(ppl::ReferenceFileSize(reference.n_ctx, reference.n_vocab, reference.n_chunks)) / 1048576.0,
-                 o.reference.c_str());
-    reference_out.open(o.reference, std::ios::binary | std::ios::trunc);
-    if (!reference_out || !ppl::WriteReferenceHeader(reference_out, reference)) return Fail("cannot write " + o.reference);
-  }
-
   ContextExParams params{};
   params.max_seq_len = static_cast<uint32_t>(chunks.n_ctx);
   params.max_ubatch_tokens = o.n_ubatch;
@@ -253,6 +240,20 @@ int Run(const Options& o) {
   if (!ctx || !batches) {
     return Fail(hr == xpcom::Result::ErrInvalidArg ? "cannot create the context. Does the head size fit the KV cache types?"
                                                   : "cannot create the context", hr);
+  }
+
+  // After everything that can fail before, because it empties a file that exists.
+  if (!o.compare && !o.reference.empty()) {
+    reference.n_ctx = o.n_ctx;
+    reference.n_vocab = info.vocab_size;
+    reference.n_chunks = static_cast<uint32_t>(chunks.count);
+    reference.tokens.assign(chunks.tokens.begin(),
+                            chunks.tokens.begin() + static_cast<std::ptrdiff_t>(chunks.count * chunks.n_ctx));
+    std::fprintf(stderr, "Writing %.1f MiB to %s\n",
+                 static_cast<double>(ppl::ReferenceFileSize(reference.n_ctx, reference.n_vocab, reference.n_chunks)) / 1048576.0,
+                 o.reference.c_str());
+    reference_out.open(o.reference, std::ios::binary | std::ios::trunc);
+    if (!reference_out || !ppl::WriteReferenceHeader(reference_out, reference)) return Fail("cannot write " + o.reference);
   }
 
   core::ThreadPool pool(o.n_threads);

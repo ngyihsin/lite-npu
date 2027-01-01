@@ -65,7 +65,8 @@ inline void EncodeRow(const float* logits, size_t n_vocab, const Softmax& softma
 inline bool IsValidRow(const uint16_t* row) {
   float head[2];
   std::memcpy(head, row, sizeof(head));
-  return std::isfinite(head[0]) && head[0] >= 0.0f && std::isfinite(head[1]);
+  // The most likely token has the value 65535, and no probability is above 1.
+  return std::isfinite(head[0]) && head[0] >= 0.0f && std::isfinite(head[1]) && head[0] * 65535.0f + head[1] < 0.01f;
 }
 
 inline Score ScoreToken(const float* logits, const Softmax& softmax, size_t token) {
