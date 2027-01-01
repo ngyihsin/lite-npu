@@ -693,7 +693,7 @@ interface ISpeculativeExt : ISupports {
   /// callbacks, and afterwards the KV cache, the logits, the saved state and ReusedTokenCount are those of GenerateEx.
   /// During a callback, the KV cache can also have drafted tokens that are not accepted yet, so the callback must not
   /// read or change it. With a small window cache, it may not be possible to go back as far as after GenerateEx. A later
-  /// call can then reuse less of its prompt, and the saved state after going back can be smaller.
+  /// call can then reuse less of its prompt, and the saved state after going back can be different.
   ///
   /// speculative->drafter is borrowed for the call and is asked with seq_id 0. Samplers, grammars and penalties only see
   /// tokens that were accepted. Drafts are cut to the free cells, to max_new_tokens and to what the cache can take back.

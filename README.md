@@ -343,6 +343,18 @@ eval->SeqCopy(0, 1, -1, -1);  // sequence 1 goes on from the same text, without 
 Something cheap drafts the next few tokens, and the model checks all of them in one evaluation. Right ones save time, and
 wrong ones are dropped. The result is exactly that of `GenerateEx`, also with samplers and grammars.
 
+```bash
+# A small model drafts for a large one with the same vocabulary
+./build/litenpu_cli --model Qwen2.5-7B-Instruct-Q4_K_M.gguf --backend cpu --chat \
+  --draft-model Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+
+# No second model: suggest what followed the last 2 to 4 tokens earlier in the text
+./build/litenpu_cli --model /path/to/model-instruct.gguf --backend cpu --chat --lookup-ngram 4
+```
+
+`--draft-max` (default 5) and `--draft-min` set how many tokens to draft, and `--draft-p-min` stops a draft model at a token
+that it finds unlikely. The statistics, or `/stats` in a chat, show how many drafts were right. In C++:
+
 ```cpp
 auto factory = xpcom::QueryInterface<IDrafterFactoryExt>(model.Get());
 LookupDrafterParams lookup{};  // looks for the last few tokens earlier in the text
@@ -360,9 +372,11 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 ```
 
 - **Lookup** needs no other model. It helps with text that repeats itself, such as code edits and summaries. Where
-  its drafts are mostly wrong, it can be about 10 % slower than `GenerateEx`.
+  its drafts are mostly wrong, it can be 10 to 20 % slower than `GenerateEx`.
 - **A draft model:** `CreateModelDrafter` takes a context of a smaller model with the same vocabulary. Nothing else may use
-  that context meanwhile. This only pays off if the draft model is much faster than the main one.
+  that context meanwhile. This only pays off if the draft model is much faster than the main one. On a 4-core CPU,
+  Qwen2.5-7B needed 7 to 28 % less time with Qwen2.5-0.5B in three of four tests, and 18 % more in one. The same draft
+  model slowed down Qwen2.5-1.5B, and SmolLM2-135M slowed down SmolLM2-360M.
 - **Your own:** implement `IDrafter`. It must not use the context that it drafts for.
 - **Callbacks** must not read or change the KV cache: it can have drafted tokens that are not accepted yet.
 - **Not supported:** Mamba and RWKV, which can't take tokens back, and encoders. They fail with `ErrNotImplemented`.

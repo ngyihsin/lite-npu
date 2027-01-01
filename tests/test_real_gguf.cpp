@@ -93,6 +93,8 @@ void PrintUsage(const char* argv0) {
             << " --model <path.gguf> --logits-out <file> --last <N> [--kv-type <F32|F16|Q8_0|Q4_0>] [--threads <N>] < token_ids\n"
             << "       " << argv0 << " --model <path.gguf> --batch --prompt <text> --prompt <text>... [--tokens <N>]"
             << " [--threads <N>]\n"
+            << "       " << argv0 << " --model <path.gguf> --speculative [--draft-model <path.gguf>] --prompt <text>..."
+            << " [--tokens <N>] [--threads <N>]\n"
             << "       " << argv0 << " --model <path.gguf> --compare-window-cache --prompt <text> --ctx-len <N> [--threads <N>]\n"
             << "       " << argv0 << " --model <path.gguf> --answer-chat [--tokens <N>] [--sample-seed <N>]"
             << " < NUL-separated messages, tools, JSON Schema of the reply (JSON), and"
@@ -388,6 +390,104 @@ int CompareBatch(const std::string& model_path, std::vector<std::string> prompts
   return run_batch(n);
 }
 
+// Continues each prompt without drafts and with those of a lookup and of a draft model, greedily and with sampling. The
+// tokens and the last logits must be the same, and some drafts of each drafter must be right.
+int CompareSpeculative(const std::string& model_path, const std::string& draft_path,
+                       const std::vector<std::string>& prompts, uint32_t n_new, uint32_t num_threads) {
+  auto rt = sdk::AcquireRuntime();
+  DeviceConfig cfg{};
+  cfg.hvx_threads = num_threads;
+  auto dev = rt ? sdk::CreateDevice(rt.Get(), BackendKind::Cpu, cfg) : nullptr;
+  auto model = dev ? sdk::LoadModelFromFile(rt.Get(), dev.Get(), model_path, {}) : nullptr;
+  auto factory = model ? xpcom::QueryInterface<IDrafterFactoryExt>(model.Get()) : nullptr;
+  ModelInfo mi{};
+  if (!factory || xpcom::Failed(model->GetModelInfo(&mi))) {
+    std::cerr << "Failed to load " << model_path << "\n";
+    return 1;
+  }
+  std::vector<std::vector<int32_t>> texts(prompts.size());
+  ContextExParams p{};
+  p.max_seq_len = 0;
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    if (xpcom::Failed(sdk::TokenizeToVector(model.Get(), prompts[i], mi.add_bos_token, texts[i]))) return 1;
+    p.max_seq_len = std::max(p.max_seq_len, static_cast<uint32_t>(texts[i].size()) + n_new);
+  }
+
+  std::vector<std::pair<std::string, xpcom::ComPtr<IDrafter>>> drafters(1);
+  drafters[0].first = "lookup";
+  LookupDrafterParams lookup{};
+  if (xpcom::Failed(factory->CreateLookupDrafter(&lookup, drafters[0].second.Put()))) return 1;
+  if (!draft_path.empty()) {
+    auto draft_model = sdk::LoadModelFromFile(rt.Get(), dev.Get(), draft_path, {});
+    auto draft_ctx = draft_model ? sdk::CreateContextEx(draft_model.Get(), p) : nullptr;
+    ModelDrafterParams with_model{};
+    drafters.emplace_back("draft model", nullptr);
+    if (!draft_ctx ||
+        xpcom::Failed(factory->CreateModelDrafter(draft_ctx.Get(), &with_model, drafters[1].second.Put()))) {
+      std::cerr << "Cannot draft with " << draft_path << "\n";
+      return 1;
+    }
+  }
+
+  struct Output {
+    std::vector<int32_t> ids;
+    std::vector<float> logits;
+    double ms = 0.0;
+  };
+  const auto run = [&](const std::vector<int32_t>& text, float temperature, IDrafter* drafter, SpeculativeStats& stats,
+                       Output& out) {
+    auto ctx = sdk::CreateContextEx(model.Get(), p);
+    GenerationExParams gen{};
+    gen.max_new_tokens = n_new;
+    gen.temperature = temperature;
+    gen.seed = 1;
+    std::string reply;
+    auto on_token = [&](int32_t id, xpcom::StringView) { out.ids.push_back(id); };
+    GenerationStats gs{};
+    xpcom::Result hr = xpcom::Result::Ok;
+    if (drafter == nullptr) {
+      hr = sdk::GenerateExWithCallback(ctx.Get(), text, gen, std::move(on_token), reply, &gs);
+    } else {
+      SpeculativeParams sp{};
+      sp.drafter = drafter;
+      hr = sdk::GenerateSpeculativeWithCallback(ctx.Get(), text, gen, sp, std::move(on_token), reply, &gs, &stats);
+    }
+    out.ms = gs.decode_ms;
+    out.logits.resize(mi.vocab_size);
+    return xpcom::Succeeded(hr) &&
+           xpcom::Succeeded(ctx->GetLogits(MutableFloatSlice(out.logits.data(), out.logits.size())));
+  };
+
+  bool ok = true;
+  std::vector<uint32_t> accepted(drafters.size());
+  for (size_t i = 0; i < texts.size(); ++i) {
+    for (const float temperature : {0.0f, 0.8f}) {
+      SpeculativeStats stats{};
+      Output expected;
+      if (!run(texts[i], temperature, nullptr, stats, expected)) return 1;
+      std::cout << "Prompt " << i << (temperature > 0.0f ? ", sampled: " : ", greedy: ") << expected.ids.size()
+                << " tokens, " << expected.ms << " ms";
+      for (size_t d = 0; d < drafters.size(); ++d) {
+        Output got;
+        if (!run(texts[i], temperature, drafters[d].second.Get(), stats, got)) return 1;
+        const bool same = got.ids == expected.ids && got.logits.size() == expected.logits.size() &&
+                          std::memcmp(got.logits.data(), expected.logits.data(), got.logits.size() * sizeof(float)) == 0;
+        std::cout << "; " << drafters[d].first << " " << got.ms << " ms, " << stats.accepted_tokens << " of "
+                  << stats.drafted_tokens << " accepted" << (same ? "" : ", DIFFERENT OUTPUT");
+        ok = ok && same;
+        accepted[d] += stats.accepted_tokens;
+      }
+      std::cout << "\n";
+    }
+  }
+  for (size_t d = 0; d < drafters.size(); ++d) {
+    if (accepted[d] != 0u) continue;
+    std::cerr << "No token of the " << drafters[d].first << " was accepted\n";
+    ok = false;
+  }
+  return ok ? 0 : 1;
+}
+
 // Fills a context with the full cache and one with the small window cache with the same text, which is the prompt over
 // and over. The logits must be the same, bit for bit.
 int CompareWindowCache(const std::string& model_path, const std::string& prompt, uint32_t ctx_len, uint32_t num_threads) {
@@ -490,6 +590,8 @@ int main(int argc, char** argv) {
   bool emit_json = false;
   bool batch = false;
   bool compare_window_cache = false;
+  bool speculative = false;
+  std::string draft_path;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -525,6 +627,10 @@ int main(int argc, char** argv) {
       prompts_stdin = true;
     } else if (arg == "--compare-window-cache") {
       compare_window_cache = true;
+    } else if (arg == "--speculative") {
+      speculative = true;
+    } else if (arg == "--draft-model" && i + 1 < argc) {
+      draft_path = argv[++i];
     } else if (arg == "--batch") {
       batch = true;
     } else if (arg == "--json") {
@@ -571,6 +677,11 @@ int main(int argc, char** argv) {
       return 2;
     }
     const int rc = CompareWindowCache(model_path, prompts.front(), ctx_len, num_threads);
+    return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
+  }
+
+  if (speculative) {
+    const int rc = CompareSpeculative(model_path, draft_path, prompts, max_tokens, num_threads);
     return (ShutdownRuntime() == xpcom::Result::Ok) ? rc : 1;
   }
 
