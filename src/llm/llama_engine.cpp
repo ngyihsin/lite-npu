@@ -668,6 +668,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     llm::DraftLength length;
     SpeculativeStats stats{};
     std::vector<int32_t> text;     // the accepted tokens, with the last one that was picked
+    std::vector<int32_t> draft;    // what the drafter suggested; not in the cache
     std::vector<int32_t> drafted;  // of the last evaluation, and behind text in the cache
     size_t used = 0;               // how many of them were accepted
     std::vector<float> logits;     // after the token before the draft, and after each one of it
@@ -2323,8 +2324,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return xpcom::Result::Ok;
   }
 
-  // How many tokens can be drafted so that the small window cache can take them back, and can go back later as far as
-  // without drafts.
+  // How many tokens can be drafted so that the small window cache can take them back.
   size_t MaxDraft() const noexcept {
     if (!small_window_) return std::numeric_limits<size_t>::max();
     if (params_.max_sequences > 1u) return 0;
@@ -2333,34 +2333,37 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   // Asks for a draft after s.text, for at most limit tokens.
   xpcom::Result AskDrafter(Speculation& s, size_t limit) {
-    s.drafted.clear();
-    s.used = 0;
+    s.draft.clear();
+    // The last token of the text needs one itself. A shift may not have freed any, if other sequences share its cells.
+    if (cells_.FreeCount() == 0u) return xpcom::Result::ErrOutOfRange;
     limit = std::min({limit, size_t{s.length.Get()}, MaxDraft(), cells_.FreeCount() - 1u});
     if (limit == 0u || limit < s.params.draft_min) return xpcom::Result::Ok;
-    s.drafted.resize(limit);
+    s.draft.resize(limit);
     DraftRequest request{};
     request.tokens = Int32Slice(s.text.data(), s.text.size());
-    request.out_tokens = MutableInt32Slice(s.drafted.data(), limit);
+    request.out_tokens = MutableInt32Slice(s.draft.data(), limit);
     uint32_t count = 0;
     const xpcom::Result hr = s.params.drafter->Draft(&request, &count);
-    const bool valid = count <= limit && std::all_of(s.drafted.begin(), s.drafted.begin() + std::min<std::ptrdiff_t>(
+    const bool valid = count <= limit && std::all_of(s.draft.begin(), s.draft.begin() + std::min<std::ptrdiff_t>(
         count, static_cast<std::ptrdiff_t>(limit)), [&](int32_t id) { return IsToken(id); });
-    s.drafted.resize(xpcom::Succeeded(hr) && valid && count >= s.params.draft_min ? count : 0u);
+    s.draft.resize(xpcom::Succeeded(hr) && valid && count >= s.params.draft_min ? count : 0u);
     XPCOM_TRY(hr);
     return valid ? xpcom::Result::Ok : xpcom::Result::ErrInvalidArg;
   }
 
-  // Evaluates the last token of s.text and the draft after it. logits_ then has those after that token.
+  // Evaluates the last token of s.text and the draft after it. logits_ then has those after that token. If this fails or
+  // throws, the draft is not in the cache.
   xpcom::Result EvalDraft(Speculation& s) {
-    std::vector<BatchToken> batch(s.drafted.size() + 1u);
+    std::vector<BatchToken> batch(s.draft.size() + 1u);
     for (size_t i = 0; i < batch.size(); ++i) {
-      batch[i].id = i == 0u ? s.text.back() : s.drafted[i - 1u];
+      batch[i].id = i == 0u ? s.text.back() : s.draft[i - 1u];
       batch[i].position = cells_.Get(0).End() + static_cast<int32_t>(i);
       batch[i].output = static_cast<int32_t>(i);
     }
     s.logits.resize(batch.size() * logits_.size());
     XPCOM_TRY(EvalAll(batch, OutputKind::Logits, LogitsTo(s.logits.data())));
     std::copy_n(s.logits.begin(), logits_.size(), logits_.begin());
+    s.drafted.swap(s.draft);
     ++s.stats.drafts;
     s.stats.drafted_tokens += static_cast<uint32_t>(s.drafted.size());
     return xpcom::Result::Ok;
@@ -2437,9 +2440,9 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         if (speculation != nullptr) {
           Speculation& s = *speculation;
           if (s.used < s.drafted.size() && s.drafted[s.used] == next_id) {
+            s.text.push_back(next_id);  // first, as it can throw
             ++s.used;
             ++s.stats.accepted_tokens;
-            s.text.push_back(next_id);
             std::copy_n(s.logits.begin() + static_cast<std::ptrdiff_t>(s.used * logits_.size()), logits_.size(),
                         logits_.begin());
             continue;
@@ -2460,10 +2463,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
           // The last token that is picked needs no logits after it.
           XPCOM_TRY(AskDrafter(*speculation, max_new_tokens - step - 2u));
           ++speculation->stats.evaluations;
-          if (!speculation->drafted.empty()) {
-            const xpcom::Result hr = EvalDraft(*speculation);
-            if (xpcom::Failed(hr)) speculation->drafted.clear();  // they are not in the cache
-            XPCOM_TRY(count(hr));
+          if (!speculation->draft.empty()) {
+            XPCOM_TRY(count(EvalDraft(*speculation)));
             continue;
           }
         }

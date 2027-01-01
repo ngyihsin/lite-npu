@@ -3,8 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <random>
 #include <string>
 #include <utility>
@@ -16,6 +18,16 @@
 
 using namespace litenpu;
 using xpcom::Result;
+
+// While this is positive, each larger allocation of this thread counts it down, and the one that gets to 0 fails.
+static thread_local int g_allocations_until_failure = 0;
+void* operator new(size_t size) {
+  if (size > 64u && g_allocations_until_failure > 0 && --g_allocations_until_failure == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(size != 0u ? size : 1u)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -424,6 +436,149 @@ TEST_CASE(BadDraftersLeaveOnlyAcceptedTokens) {
       const Outcome e = Run(other.Get(), prompt, fewer, recorder.Get());
       EXPECT_TRUE(o.ids == e.ids && o.state == e.state && o.logits == e.logits);
     }
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(FailedAllocationsLeaveOnlyAcceptedTokens) {
+  {
+    const Model m(ModelConfig());
+    const auto prompt = Bytes("hello");
+    GenerationExParams gp{};
+    gp.max_new_tokens = 12;
+    gp.stop_token_id = 0;
+    auto wanted = xpcom::MakeCom<Recorder>();
+    const Outcome expected = Run(m.Context(32).Get(), prompt, gp, wanted.Get());
+    ASSERT_TRUE(expected.ids.size() == 12u);
+    // What a context has after the prompt and some of the tokens.
+    std::vector<Outcome> after(expected.ids.size() + 1u);
+    {
+      auto ctx = m.Context(32);
+      EXPECT_EQ(ctx->EvalTokens(Int32Slice(prompt.data(), prompt.size())), Result::Ok);
+      for (size_t n = 0; n < after.size(); ++n) {
+        if (n > 0u) EXPECT_EQ(ctx->EvalTokens(Int32Slice(&expected.ids[n - 1u], 1)), Result::Ok);
+        ReadContext(ctx.Get(), after[n]);
+      }
+    }
+    int failures = 0, later = 0;
+    for (const int percent_wrong : {0, 20}) {
+      for (int n = 1;; ++n) {
+        auto ctx = m.Context(32);
+        auto got = xpcom::MakeCom<Recorder>();
+        got->ids.reserve(20);
+        got->pieces.reserve(20);
+        auto drafter = xpcom::MakeCom<TestDrafter>(expected.ids, got.Get(), percent_wrong, 5u);
+        const auto as_drafter = AsDrafter(drafter);
+        SpeculativeParams sp{};
+        sp.drafter = as_drafter.Get();
+        sp.draft_max = 4;
+        auto ext = xpcom::QueryInterface<ISpeculativeExt>(ctx.Get());
+        xpcom::ComPtr<xpcom::IBuffer> text;
+        GenerationStats stats{};
+        g_allocations_until_failure = n;
+        const Result hr = ext->GenerateSpeculative(Int32Slice(prompt.data(), prompt.size()), &gp, &sp, got.Get(),
+                                                   text.Put(), &stats, nullptr);
+        const bool failed = g_allocations_until_failure == 0;
+        g_allocations_until_failure = 0;
+        if (!failed) {
+          EXPECT_EQ(hr, Result::Ok);
+          break;
+        }
+        ++failures;
+        EXPECT_TRUE(xpcom::Failed(hr));
+        if (got->ids.empty()) continue;
+        ++later;
+        Outcome o;
+        ReadContext(ctx.Get(), o);
+        // The last token that was picked may not be in the cache yet.
+        const size_t in_cache = o.position - prompt.size();
+        ASSERT_TRUE(o.position >= prompt.size() && in_cache + 1u >= got->ids.size() && in_cache <= got->ids.size());
+        EXPECT_TRUE(o.logits == after[in_cache].logits && o.state == after[in_cache].state);
+      }
+    }
+#if !defined(_WIN32)  // there, a DLL has its own operator new
+    EXPECT_TRUE(failures > later && later > 100);
+#endif
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(ShiftsThatFreeNothingDoNotTouchOtherSequences) {
+  {
+    const Model m(ModelConfig());
+    const auto prompt = Bytes("abcdefghijklmnopqrstuvwxyz0123");
+    uint32_t full = 0;
+    for (int32_t shared = 2; shared <= 30; shared += 2) {
+      for (const uint32_t keep : {0u, 3u, 9u}) {
+        GenerationExParams gp{};
+        gp.max_new_tokens = 25;
+        gp.stop_token_id = 0;
+        gp.context_shift = 1;
+        gp.context_keep = keep;
+        // Sequence 1 has the start of the text. Afterwards it goes on.
+        const auto run = [&](Recorder* recorder, SpeculativeParams* sp, std::vector<float>& other) {
+          auto ctx = m.Context(40, 2);
+          auto batch = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+          EXPECT_EQ(ctx->EvalTokens(Int32Slice(prompt.data(), prompt.size())), Result::Ok);
+          EXPECT_EQ(batch->SeqCopy(0, 1, 0, shared), Result::Ok);
+          const Outcome o = Run(ctx.Get(), prompt, gp, recorder, sp);
+          EXPECT_EQ(batch->SeqRemove(0, -1, -1), Result::Ok);
+          sdk::Batch next;
+          const uint32_t at = next.Add(kFirstByte + 'x', 1, true);
+          BatchDesc desc = next.Get();
+          EXPECT_EQ(batch->EvalBatch(&desc), Result::Ok);
+          other.resize(kVocab);
+          EXPECT_EQ(batch->GetBatchLogits(at, MutableFloatSlice(other.data(), other.size())), Result::Ok);
+          return o;
+        };
+        std::vector<float> other_wanted, other_got;
+        auto wanted = xpcom::MakeCom<Recorder>(), got = xpcom::MakeCom<Recorder>();
+        const Outcome expected = run(wanted.Get(), nullptr, other_wanted);
+        // It also drafts where GenerateEx stopped.
+        std::vector<int32_t> drafts = expected.ids;
+        drafts.resize(40, kFirstByte + 'x');
+        auto drafter = xpcom::MakeCom<TestDrafter>(drafts, got.Get(), 20, 5u);
+        const auto as_drafter = AsDrafter(drafter);
+        SpeculativeParams sp{};
+        sp.drafter = as_drafter.Get();
+        EXPECT_TRUE(Same(run(got.Get(), &sp, other_got), expected));
+        EXPECT_TRUE(other_got == other_wanted);
+        full += expected.hr == Result::ErrOutOfRange ? 1u : 0u;
+      }
+    }
+    EXPECT_TRUE(full > 0u);
+  }
+  EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(DraftModelsCanHaveMoreTokens) {
+  {
+    const Model m(ModelConfig());
+    auto cfg = ModelConfig();
+    for (int i = 0; i < 300; ++i) {
+      cfg.custom_vocab.push_back("more" + std::to_string(i));
+      cfg.custom_scores.push_back(-1.0f);
+      cfg.custom_token_types.push_back(1);
+    }
+    const Model larger(cfg);
+    auto draft_ctx = larger.Context(64);
+    auto d = m.WithModel(draft_ctx.Get());
+    uint32_t drafted = 0;
+    for (char c = 'a'; c <= 'z'; ++c) {
+      GenerationExParams gp{};
+      gp.max_new_tokens = 12;
+      gp.stop_token_id = 0;
+      SpeculativeParams sp{};
+      sp.drafter = d.Get();
+      auto wanted = xpcom::MakeCom<Recorder>(), got = xpcom::MakeCom<Recorder>();
+      const auto prompt = Bytes(std::string(3, c));
+      const Outcome expected = Run(m.Context(64).Get(), prompt, gp, wanted.Get());
+      EXPECT_EQ(expected.hr, Result::Ok);
+      const Outcome o = Run(m.Context(64).Get(), prompt, gp, got.Get(), &sp);
+      EXPECT_TRUE(Same(o, expected));
+      drafted += o.stats.drafted_tokens;
+    }
+    EXPECT_TRUE(drafted > 0u);
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }

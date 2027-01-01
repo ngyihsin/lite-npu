@@ -38,9 +38,10 @@ bool ReadRequest(const DraftRequest* in, DraftRequest& out) noexcept {
 
 class ModelDrafter final : public xpcom::Implements<ModelDrafter, IDrafter, IModelDrafterInternal> {
  public:
-  ModelDrafter(IInferenceContext* context, IBatchEvalExt* batch, const DraftTraits& traits, float p_min)
-      : context_(context), batch_(batch), traits_(traits), p_min_(p_min), cached_(traits.max_sequences),
-        logits_(traits.vocab_size) {}
+  ModelDrafter(IInferenceContext* context, IBatchEvalExt* batch, const DraftTraits& traits, uint32_t target_vocab_size,
+               float p_min)
+      : context_(context), batch_(batch), traits_(traits), target_vocab_size_(target_vocab_size), p_min_(p_min),
+        cached_(traits.max_sequences), logits_(traits.vocab_size) {}
 
   XPCOM_METHOD_IMPL(xpcom::Result) Draft(DraftRequest* request, uint32_t* out_count) override {
     XPCOM_ENSURE_ARG_POINTER(request);
@@ -74,6 +75,7 @@ class ModelDrafter final : public xpcom::Implements<ModelDrafter, IDrafter, IMod
         const auto best = std::max_element(logits_.begin(), logits_.end());
         const auto id = static_cast<int32_t>(best - logits_.begin());
         if (id == traits_.eos_token_id || traits_.tokenizer->IsEndOfGeneration(id)) break;
+        if (static_cast<uint32_t>(id) >= target_vocab_size_) break;
         if (p_min_ > 0.0f && !(Probability(*best) >= p_min_)) break;
         r.out_tokens.data[n] = id;
         *out_count = n + 1u;
@@ -129,6 +131,7 @@ class ModelDrafter final : public xpcom::Implements<ModelDrafter, IDrafter, IMod
   xpcom::ComPtr<IInferenceContext> context_;
   xpcom::ComPtr<IBatchEvalExt> batch_;
   DraftTraits traits_;
+  uint32_t target_vocab_size_;  // the draft model can have more tokens
   float p_min_;
   std::vector<std::vector<int32_t>> cached_;  // what each sequence of the context has
   std::vector<float> logits_;
@@ -202,7 +205,7 @@ xpcom::Result CreateModelDrafter(const DraftTraits& target,
     internal->GetDraftTraits(&draft);
     if (!draft.can_go_back) return xpcom::Result::ErrNotImplemented;
     if (!VocabulariesFit(target, draft)) return xpcom::Result::ErrInvalidArg;
-    auto drafter = xpcom::MakeCom<ModelDrafter>(draft_context, batch.Get(), draft, p.p_min);
+    auto drafter = xpcom::MakeCom<ModelDrafter>(draft_context, batch.Get(), draft, target.vocab_size, p.p_min);
     XPCOM_TRY(draft_context->ResetKvCache());
     return drafter->QueryInterface(xpcom::InterfaceId<IDrafter>(), reinterpret_cast<void**>(out_drafter));
   });

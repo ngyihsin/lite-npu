@@ -364,6 +364,7 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 - **A draft model:** `CreateModelDrafter` takes a context of a smaller model with the same vocabulary. Nothing else may use
   that context meanwhile. This only pays off if the draft model is much faster than the main one.
 - **Your own:** implement `IDrafter`. It must not use the context that it drafts for.
+- **Callbacks** must not read or change the KV cache: it can have drafted tokens that are not accepted yet.
 - **Not supported:** Mamba and RWKV, which can't take tokens back, and encoders. They fail with `ErrNotImplemented`.
 - **After a context shift**, a draft model reads the text that is left again, which takes a moment.
 

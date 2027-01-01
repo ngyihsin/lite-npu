@@ -675,9 +675,10 @@ interface IDrafterFactoryExt : ISupports {
   /// that context while the drafter exists. Each DraftRequest::seq_id is a sequence of it. Draft fails with ErrInvalidArg
   /// for a seq_id that draft_context does not have.
   ///
-  /// Fails with ErrInvalidArg for values outside of the ranges that the struct gives, and if the two vocabularies do not
-  /// fit together: each token that both have must have the same text, and the tokens that begin and end a text must be the
-  /// same. Fails with ErrNotImplemented if the draft model can't go back in its text (Mamba, RWKV) or is an encoder.
+  /// Fails with ErrInvalidArg for values outside of the ranges that the struct gives, for a context that is not from
+  /// this library, and if the two vocabularies do not fit together: each token that both have must have the same text, and
+  /// the tokens that begin and end a text must be the same. Fails with ErrNotImplemented if the draft model can't go back
+  /// in its text (Mamba, RWKV) or is an encoder.
   Result CreateModelDrafter(in IInferenceContext* draft_context, in ModelDrafterParams* params, out IDrafter* out_drafter) const;
 
   /// Looks for the last few tokens earlier in the text, and suggests what followed them there. Needs no other model, and
@@ -690,6 +691,9 @@ interface IDrafterFactoryExt : ISupports {
 interface ISpeculativeExt : ISupports {
   /// Like IGenerationExt::GenerateEx, but checks several drafted tokens in one evaluation. The tokens, the text, the
   /// callbacks, and afterwards the KV cache, the logits, the saved state and ReusedTokenCount are those of GenerateEx.
+  /// During a callback, the KV cache can also have drafted tokens that are not accepted yet, so the callback must not
+  /// read or change it. With a small window cache, it may not be possible to go back as far as after GenerateEx. A later
+  /// call can then reuse less of its prompt, and the saved state after going back can be smaller.
   ///
   /// speculative->drafter is borrowed for the call and is asked with seq_id 0. Samplers, grammars and penalties only see
   /// tokens that were accepted. Drafts are cut to the free cells, to max_new_tokens and to what the cache can take back.
