@@ -290,9 +290,9 @@ TEST_CASE(ErrorsKeepAnExistingReference) {
   WriteFile(base, "precious");
   const std::string arguments = "-f " + Quoted(text) + "--kl-divergence-base " + Quoted(base);
   EXPECT_TRUE(Run(model.Argument() + arguments + "-c 100000").status != 0);
-  llm::SyntheticLlamaConfig small = ModelFile::Config();
-  small.n_heads = small.n_kv_heads = 4;  // heads of 16 values do not fit a Q8_0 cache
-  const ModelFile other(small);
+  llm::SyntheticLlamaConfig narrow = ModelFile::Config();
+  narrow.n_heads = narrow.n_kv_heads = 4;  // heads of 16 values do not fit a Q8_0 cache
+  const ModelFile other(narrow);
   EXPECT_TRUE(Run(other.Argument() + arguments + "-c 32 -ctk q8_0").status != 0);
   EXPECT_EQ(ReadFile(base), "precious");
 }
