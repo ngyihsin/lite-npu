@@ -146,7 +146,7 @@ TEST_CASE(ProgramMeasuresAllCombinations) {
 // A small test after a large one must not show the peak of that, and neither must one whose depth was costly to fill.
 TEST_CASE(PeakMemoryIsThatOfEachTest) {
   const ModelFile model;
-  const Output out = RunBench(model.Argument() + "-p 800 -n 1 -d 0,800 -ub 800 -t 1 -r 1 --no-warmup -o json");
+  const Output out = RunBench(model.Argument() + "-p 1200 -n 1 -d 0,1200 -ub 1200 -t 1 -r 1 --no-warmup -o json");
   llm::Json rows;
   std::string error;
   EXPECT_TRUE(llm::ParseJson(out.text, rows, error));
@@ -157,8 +157,8 @@ TEST_CASE(PeakMemoryIsThatOfEachTest) {
                static_cast<int>(peak(2)), static_cast<int>(peak(3)));
 #if !defined(__SANITIZE_ADDRESS__)  // which keeps freed memory
   if (Text(rows.array[0], "peak_rss_of") != "test") return;
-  EXPECT_TRUE(peak(1) + 4 < peak(0));
-  EXPECT_TRUE(peak(3) + 4 < peak(0));
+  EXPECT_TRUE(peak(1) + 2 < peak(0));
+  EXPECT_TRUE(peak(3) + 2 < peak(2));
 #endif
 }
 

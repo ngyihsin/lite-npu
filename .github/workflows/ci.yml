@@ -71,6 +71,12 @@ jobs:
         env:
           LITENPU_DISABLE_INT8_ACT: "1"
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      # Results in a graph share memory. NaN in the unused parts shows one that is given up too early.
+      - name: Test with NaN in unused memory
+        if: matrix.test_scalar
+        env:
+          LITENPU_FILL_UNUSED_MEMORY: "1"
+        run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Run CLI demos
         run: |
           ./build/litenpu_cli --demo --backend hexagon

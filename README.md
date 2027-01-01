@@ -284,6 +284,8 @@ The error is measured against the same model with `F32` weights, so it includes 
 
 In the C++ API, `sdk::LoadModelFromFileEx` takes these options.
 
+**Graphs on the CPU** use the same memory for several results, once the later operations no longer need them. Results that the application still has a pointer to when `Compute` starts keep their own memory, and so do their views and buffers. `Compute` gets all memory before the first operation, so `ErrOutOfMemory` changes nothing. With `LITENPU_FILL_UNUSED_MEMORY=1`, unused memory is filled with NaN, to find errors in this or in a kernel.
+
 **DeepSeek models** (`deepseek2`) cache one short vector for each token, instead of keys and values for each head. For GLM-4.7-Flash, which has this architecture too, that takes 108 KB per token instead of 1.9 MB with `F32`. Keys and values are then made from the same rows, so only the type for keys counts. GGUF files from before April 2025 have `attn_kv_b` matrices, which need the full-size cache; convert the model again to get the smaller one. If a file has extra layers for predicting several tokens at once, they are not used.
 
 **BitNet** needs weights as `TQ1_0` or `TQ2_0`. Microsoft's own GGUF file has the type `i2_s`, which only their fork of `llama.cpp` knows, so it is refused. BitNet b1.58 2B4T also needs `bitnet.hidden_activation` = `relu2` in the file. Some older files do not have it, and then the text is wrong, as in `llama.cpp`.

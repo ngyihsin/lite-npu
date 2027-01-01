@@ -8,7 +8,7 @@
 
 namespace litenpu::core {
 
-// The methods of IRecurrentGraphExt, for both backends. Graph has CreateNodeTensor and RecordOp.
+// The methods of IRecurrentGraphExt, for both backends. Graph has CreateResult and RecordOp.
 
 inline xpcom::Result ReadStateParams(const SequenceStateParams* params, SequenceStateParams& out, TensorDesc& states,
                                      TensorDesc& runs) {
@@ -31,7 +31,7 @@ xpcom::Result AddCausalConv(Graph& graph, ITensor* x, ITensor* kernel, const Seq
   XPCOM_TRY(x->GetDesc(&xd));
   XPCOM_TRY(kernel->GetDesc(&kd));
   if (!IsCausalConv(xd, kd, sd, rd)) return xpcom::Result::ErrInvalidArg;
-  XPCOM_TRY(graph.CreateNodeTensor(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[1]), out));
+  XPCOM_TRY(graph.CreateResult(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[1]), out));
   graph.RecordOp(HTP_OP_CAUSAL_CONV, {x, kernel, s.runs}, {*out, s.states}, {});
   return xpcom::Result::Ok;
 }
@@ -50,7 +50,7 @@ xpcom::Result AddSelectiveScan(Graph& graph, ITensor* x, ITensor* step, ITensor*
   TensorDesc sd{}, rd{};
   XPCOM_TRY(ReadStateParams(state, s, sd, rd));
   if (!IsSelectiveScan(d[0], d[1], d[2], d[3], d[4], sd, rd)) return xpcom::Result::ErrInvalidArg;
-  XPCOM_TRY(graph.CreateNodeTensor(TensorDesc::Make2D(DataType::F32, d[0].ne[0], d[0].ne[1]), out));
+  XPCOM_TRY(graph.CreateResult(TensorDesc::Make2D(DataType::F32, d[0].ne[0], d[0].ne[1]), out));
   graph.RecordOp(HTP_OP_SELECTIVE_SCAN, {x, step, a, b, c, s.runs}, {*out, s.states}, {});
   return xpcom::Result::Ok;
 }
@@ -75,8 +75,8 @@ xpcom::Result AddRwkv7Scan(Graph& graph, ITensor* r, ITensor* w, ITensor* k, ITe
   }
   // An operation has at most six inputs.
   xpcom::ComPtr<ITensor> ab;
-  XPCOM_TRY(graph.CreateNodeTensor(TensorDesc::Make3D(DataType::F32, 2u * size, n_heads, n_tokens), ab.Put()));
-  XPCOM_TRY(graph.CreateNodeTensor(TensorDesc::Make3D(DataType::F32, size, n_heads, n_tokens), out));
+  XPCOM_TRY(graph.CreateResult(TensorDesc::Make3D(DataType::F32, 2u * size, n_heads, n_tokens), ab.Put()));
+  XPCOM_TRY(graph.CreateResult(TensorDesc::Make3D(DataType::F32, size, n_heads, n_tokens), out));
   graph.RecordOp(HTP_OP_JOIN_ROWS, {a, b}, {ab.Get()}, {});
   graph.RecordOp(HTP_OP_RWKV7_SCAN, {r, w, k, v, ab.Get(), s.runs}, {*out, s.states}, {});
   return xpcom::Result::Ok;
@@ -89,7 +89,7 @@ xpcom::Result AddSumRows(Graph& graph, ITensor* x, ITensor** out) {
   TensorDesc xd{};
   XPCOM_TRY(x->GetDesc(&xd));
   if (xd.dtype != DataType::F32) return xpcom::Result::ErrInvalidArg;
-  XPCOM_TRY(graph.CreateNodeTensor(TensorDesc::Make(DataType::F32, xd.rank, 1u, xd.ne[1], xd.ne[2], xd.ne[3]), out));
+  XPCOM_TRY(graph.CreateResult(TensorDesc::Make(DataType::F32, xd.rank, 1u, xd.ne[1], xd.ne[2], xd.ne[3]), out));
   graph.RecordOp(HTP_OP_SUM_ROWS, {x}, {*out}, {});
   return xpcom::Result::Ok;
 }
