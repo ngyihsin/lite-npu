@@ -471,6 +471,13 @@ std::string QuantizeTypeNames() {
   return names;
 }
 
+std::string FileTypeName(uint32_t file_type) {
+  for (const MixInfo& info : kMixes) {
+    if (static_cast<uint32_t>(info.mix) == file_type) return info.name;
+  }
+  return {};
+}
+
 bool QuantizeGguf(const QuantizeOptions& options, std::string* error) {
   try {
     Quantize(options);

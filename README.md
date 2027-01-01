@@ -383,6 +383,27 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 - **Not supported:** Mamba and RWKV, which can't take tokens back, and encoders. They fail with `ErrNotImplemented`.
 - **After a context shift**, a draft model reads the text that is left again, which takes a moment.
 
+### Measuring speed
+`litenpu_bench` measures how fast a model reads a prompt (`pp`) and writes text (`tg`), like `llama-bench`:
+
+```bash
+# All combinations of two models, three numbers of threads and two cache types, as a Markdown table
+./build/litenpu_bench -m model-q4_k_m.gguf,model-q8_0.gguf -p 512 -n 128 -t 1,2,4 -ctk f32,f16 -ctv f16
+
+# Int8 and F32 activations need a run each
+./build/litenpu_bench -m model.gguf --act int8 -o jsonl >> results.jsonl
+./build/litenpu_bench -m model.gguf --act f32  -o jsonl >> results.jsonl
+```
+
+- **Tests:** `-p` and `-n` set the numbers of tokens, `-pg 512,128` measures both together, and `-d 1024` puts tokens into the
+  KV cache first. Each test runs once to warm up and then 5 times (`-r`). The result is the mean and the standard deviation.
+- **Formats:** `-o md`, `csv`, `json` or `jsonl`. Fields that `llama-bench` has too are named the same. It has more, such as
+  `build_number`, `n_batch` and those for GPUs, which are missing here.
+- **Compared with `llama-bench`:** its KV cache is `f16` by default, and this one `f32`, as elsewhere in lite-npu. Use
+  `-ctk f16 -ctv f16` here for a fair comparison.
+- **Memory:** the peak is that of each test on Linux. Other systems only know the peak since the program started.
+- **For numbers you can trust,** run nothing else meanwhile. A large deviation means that something disturbed the test.
+
 ### Embeddings
 `--embedding` turns each `--prompt` into a vector and shows how similar the texts are:
 

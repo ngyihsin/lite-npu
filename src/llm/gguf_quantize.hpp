@@ -41,4 +41,7 @@ bool QuantizeGguf(const QuantizeOptions& options, std::string* error);
 // The accepted types, separated by spaces.
 std::string QuantizeTypeNames();
 
+// The name of a value of general.file_type, such as Q4_K_M for 15. Empty if it is not one of the above.
+std::string FileTypeName(uint32_t file_type);
+
 }  // namespace litenpu::llm
