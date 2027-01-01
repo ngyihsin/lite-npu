@@ -1861,9 +1861,19 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       if (lw.w_gate) {
         xpcom::ComPtr<ITensor> gate, silu;
         XPCOM_TRY(graph->MulMat(lw.w_gate.Get(), attended.Get(), gate.Put()));
-        XPCOM_TRY(model_->activation == llm::Activation::GeluErf ? unary->Unary(UnaryOp::GeluErf, gate.Get(), silu.Put())
-                  : model_->activation == llm::Activation::Gelu  ? encoder->GELU(gate.Get(), silu.Put())
-                                                                 : graph->SiLU(gate.Get(), silu.Put()));
+        switch (model_->activation) {
+          case llm::Activation::SiLU:
+            XPCOM_TRY(graph->SiLU(gate.Get(), silu.Put()));
+            break;
+          case llm::Activation::Gelu:
+            XPCOM_TRY(encoder->GELU(gate.Get(), silu.Put()));
+            break;
+          case llm::Activation::GeluErf:
+            XPCOM_TRY(unary->Unary(UnaryOp::GeluErf, gate.Get(), silu.Put()));
+            break;
+          case llm::Activation::ReluSquared:  // refused when the model is loaded
+            return xpcom::Result::ErrNotImplemented;
+        }
         XPCOM_TRY(graph->Mul(silu.Get(), up.Get(), active.Put()));
       } else {
         XPCOM_TRY(encoder->GELU(up.Get(), active.Put()));
@@ -3057,6 +3067,7 @@ class ModelLoaderImpl final : public xpcom::Implements<ModelLoaderImpl, IModelLo
       } else if (kind == "silu" || kind == "swish") {
         data->activation = llm::Activation::SiLU;
       } else if (kind == "relu2") {
+        if (traits->encoder) return xpcom::Result::ErrNotImplemented;
         data->activation = llm::Activation::ReluSquared;
       } else {
         return xpcom::Result::ErrNotImplemented;

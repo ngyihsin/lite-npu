@@ -767,8 +767,6 @@ TEST_CASE(ArchitecturesMatchThePlainImplementation) {
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
 
-// With one layer, a key only depends on its token and position. So a text that is moved to the start of the cache must
-// give what it gives alone, which needs the RoPE of that layer.
 TEST_CASE(EncodersMatchThePlainImplementation) {
   {
     std::vector<Case> cases;
@@ -780,6 +778,12 @@ TEST_CASE(EncodersMatchThePlainImplementation) {
     cfg.causal = false;
     cases.push_back({"modern-bert without a window", cfg, e});
     cfg.joint_qkv = true;
+    cfg.sliding_window = e.window = 4;
+    e.window_rope_base = 10000.0;  // without freq_base_swa in the file
+    e.windowed = [](uint32_t layer) { return layer % 3u != 0u; };
+    cfg.rope_freq_base = 500.0f;
+    e.rope_base = 500.0;
+    cases.push_back({"modern-bert with the usual RoPE for the window", cfg, e});
     cfg.window_rope_freq_base = 300.0f;
     e.window_rope_base = 300.0;
     e.windowed = [](uint32_t layer) { return layer % 3u != 0u; };
@@ -943,12 +947,29 @@ TEST_CASE(AlibiFollowsItsFormula) {
       };
       EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::Ok);
       const auto three_heads = make(TensorDesc::Make3D(DataType::F32, kDim, 3, kCells), nullptr);
+      const auto int_kv = make(TensorDesc::Make3D(DataType::I32, kDim, 2, kCells), nullptr);
+      // With the size of a proper tensor, so that the buffer is large enough.
+      const auto view = [&](TensorDesc desc) {
+        xpcom::ComPtr<IDeviceBuffer> buffer;
+        xpcom::ComPtr<ITensor> tensor;
+        EXPECT_EQ(m.dev->AllocateBuffer(4096, 0u, buffer.Put()), Result::Ok);
+        EXPECT_EQ(m.dev->CreateTensor(desc, buffer.Get(), tensor.Put()), Result::Ok);
+        return tensor;
+      };
+      const auto short_blocks = view(TensorDesc::Make3D(DataType::Q8_0, kDim, 2, kCells));
+      const auto no_heads = view(TensorDesc::Make3D(DataType::F32, kDim, 0, kTokens));
       const auto fewer = make(TensorDesc::Make3D(DataType::F32, kDim, 2, kCells - 1u), nullptr);
       const auto short_rows = make(TensorDesc::Make2D(DataType::I32, 3, kTokens), nullptr);
       const auto one_row = make(TensorDesc::Make2D(DataType::I32, 4, 1), nullptr);
       const auto few_positions = make(TensorDesc::Make1D(DataType::I32, kCells - 1u), nullptr);
       const auto float_positions = make(TensorDesc::Make1D(DataType::F32, kCells), nullptr);
       EXPECT_EQ(add(q.Get(), three_heads.Get(), three_heads.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), int_kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), int_kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      // Rows of 8 values are only a quarter of a block.
+      EXPECT_EQ(add(q.Get(), short_blocks.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(q.Get(), kv.Get(), short_blocks.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(no_heads.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), fewer.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), rows.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), short_rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
@@ -985,6 +1006,8 @@ TEST_CASE(AlibiFollowsItsFormula) {
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
 
+// With one layer, a key only depends on its token and position. So a text that is moved to the start of the cache must
+// give what it gives alone, which needs the RoPE of that layer.
 TEST_CASE(ShiftUsesTheRopeOfEachLayer) {
   {
     std::vector<llm::SyntheticLlamaConfig> configs;
@@ -1215,6 +1238,9 @@ TEST_CASE(BadFilesOfOtherArchitecturesAreRefused) {
       cfg.n_kv_heads = cfg.n_heads;
       cfg.causal = false;
       EXPECT_EQ(load(cfg), Result::Ok);
+      cfg.hidden_activation = "relu2";  // jina-bert-v2 files do not name one, so it is ignored there
+      EXPECT_EQ(load(cfg), cfg.architecture == "modern-bert" ? Result::ErrNotImplemented : Result::Ok);
+      cfg.hidden_activation.clear();
       const bool modern = cfg.architecture == "modern-bert";
       for (const char* name : {"token_embd_norm.weight", modern ? "output_norm.weight" : "blk.0.attn_output_norm.weight",
                                modern ? "blk.1.attn_norm.weight" : "blk.1.layer_output_norm.weight", "blk.0.ffn_up.weight",

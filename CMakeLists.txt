@@ -404,7 +404,7 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_gguf_llama PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_batch tests/test_batch.cpp src/llm/kv_cells.cpp)
   target_link_libraries(test_batch PRIVATE litenpu_gguf_tools)
-  set_tests_properties(test_batch PROPERTIES TIMEOUT 180)  # slow with a sanitizer
+  set_tests_properties(test_batch PROPERTIES TIMEOUT 400)  # about 50 times slower with ThreadSanitizer
   litenpu_add_test(test_chat_and_sampling tests/test_chat_and_sampling.cpp src/llm/sampler.cpp)
   target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_samplers tests/test_samplers.cpp)

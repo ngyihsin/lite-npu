@@ -201,6 +201,7 @@ constexpr Architecture ModernBert() {
   a.has_window = true;
   a.window_pattern = 3;
   a.window_after_full = true;
+  a.window_rope_base = 10000.0f;
   return a;
 }
 

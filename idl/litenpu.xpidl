@@ -639,7 +639,8 @@ interface IBiasedAttentionExt : ISupports {
   ///   rows:      I32 [4, n_tokens]: {first run, rows to skip from there, rows to read after them, position of the token}
   ///   positions: I32 [n_rows], the position of each row of the caches. Only those of rows that are read matter.
   ///   out:       F32 [value_dim, n_heads, n_tokens]
-  /// Wrong shapes or types fail with ErrInvalidArg here. Runs or rows outside of the caches fail when the graph runs.
+  /// Wrong shapes or types fail with ErrInvalidArg here, and so do a negative scale or max_bias. Runs or rows outside of
+  /// the caches fail when the graph runs. A token that reads no rows gets zeros.
   /// Fields beyond params->struct_size take their defaults.
   Result FlashAttentionAlibi(in ITensor* q,
                              in ITensor* k_cache,

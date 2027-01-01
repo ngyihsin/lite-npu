@@ -364,20 +364,6 @@ llm::SyntheticLlamaConfig WindowModel(uint32_t window) {
 
 // The same random operations with the full cache and the small one. What the small one does not refuse has to give the
 // same logits, bit for bit.
-// Random operations check the bookkeeping, not the threads, and are about 50 times slower with ThreadSanitizer.
-#if defined(__SANITIZE_THREAD__)
-#define LITENPU_TEST_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define LITENPU_TEST_TSAN 1
-#endif
-#endif
-#ifdef LITENPU_TEST_TSAN
-constexpr int kWindowRoundsDivisor = 3;
-#else
-constexpr int kWindowRoundsDivisor = 1;
-#endif
-
 TEST_CASE(SmallWindowCacheMatchesTheFullOne) {
   {
     int checked = 0, refused = 0, went_back = 0, shifted = 0, loaded = 0;
@@ -387,7 +373,7 @@ TEST_CASE(SmallWindowCacheMatchesTheFullOne) {
           auto cfg = WindowModel(window);
           if (all_windowed) cfg.windowed_layers = {true, true};
           Model m(backend, cfg);
-          for (int round = 0; round < Rounds(12) / kWindowRoundsDivisor; ++round) {
+          for (int round = 0; round < Rounds(12); ++round) {
             Rng rng(static_cast<uint32_t>(round) + 100u * window);
             const int n_seqs = 1 + rng.Below(3);
             const uint32_t chunk = round % 2 == 0 ? 1u : 1u + static_cast<uint32_t>(rng.Below(6));
@@ -488,8 +474,7 @@ TEST_CASE(SmallWindowCacheMatchesTheFullOne) {
         }
       }
     }
-    constexpr int d = kWindowRoundsDivisor;
-    EXPECT_TRUE(checked > 2000 / d && refused > 50 / d && went_back > 200 / d && shifted > 500 / d && loaded > 400 / d);
+    EXPECT_TRUE(checked > 2000 && refused > 50 && went_back > 200 && shifted > 500 && loaded > 400);
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
 }
