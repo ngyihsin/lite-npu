@@ -80,21 +80,6 @@ void PrintUsage(std::FILE* to) {
                "a later row can show the memory of an earlier one. The fields of json and jsonl say which it is.\n");
 }
 
-bool ParseCacheType(const std::string& name, DataType& out) {
-  for (const auto& [known, type] : {std::pair{"f32", DataType::F32}, std::pair{"f16", DataType::F16},
-                                    std::pair{"q8_0", DataType::Q8_0}, std::pair{"q4_0", DataType::Q4_0}}) {
-    if (name == known) {
-      out = type;
-      return true;
-    }
-  }
-  return false;
-}
-
-const char* CacheTypeName(DataType type) {
-  return type == DataType::F16 ? "f16" : type == DataType::Q8_0 ? "q8_0" : type == DataType::Q4_0 ? "q4_0" : "f32";
-}
-
 // Returns 0 to go on, or the exit code + 1.
 int ParseOptions(int argc, char** argv, Options& options) {
   for (int i = 1; i < argc; ++i) {
@@ -118,7 +103,7 @@ int ParseOptions(int argc, char** argv, Options& options) {
     const auto cache_types = [&](std::vector<DataType>& out) {
       for (const std::string& name : bench::SplitList(value)) {
         DataType type = DataType::F32;
-        ok = ok && ParseCacheType(name, type);
+        ok = ok && tools::ParseCacheType(name, type);
         out.push_back(type);
       }
     };
@@ -395,7 +380,7 @@ xpcom::Result WriteTokens(IInferenceContext* ctx, uint32_t n, TokenSource& token
 
 // Measures one test. samples_ns gets a value for each repetition.
 xpcom::Result Measure(const Options& options, const Test& test, const Loaded& loaded, std::vector<double>& samples_ns,
-                      uint64_t& kv_bytes) {
+                      uint64_t& kv_bytes, bool& peak_of_test) {
   ContextExParams params{};
   const uint64_t n_ctx = uint64_t{test.n_depth} + test.n_prompt + test.n_gen;
   if (n_ctx > UINT32_MAX / 2u) return xpcom::Result::ErrInvalidArg;
@@ -421,6 +406,7 @@ xpcom::Result Measure(const Options& options, const Test& test, const Loaded& lo
     XPCOM_TRY(ReadPrompt(ctx.Get(), test.n_depth, tokens));
     XPCOM_TRY(cache->SaveState(state.Put()));
   }
+  peak_of_test = tools::ResetPeakRss();  // without what was only needed to prepare the test
   for (uint32_t i = 0; i < options.repetitions; ++i) {
     XPCOM_TRY(ctx->ResetKvCache());
     if (state) XPCOM_TRY(cache->LoadState(xpcom::ByteSlice(state->Data(), state->Size())));
@@ -429,6 +415,9 @@ xpcom::Result Measure(const Options& options, const Test& test, const Loaded& lo
     if (test.n_gen != 0u) XPCOM_TRY(WriteTokens(ctx.Get(), test.n_gen, tokens));
     samples_ns.push_back(std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count());
   }
+  uint32_t position = 0;
+  XPCOM_TRY(ctx->GetCurrentPosition(&position));
+  if (position != n_ctx) return xpcom::Result::ErrFailure;
   KvCacheStats stats{};
   XPCOM_TRY(cache->GetKvCacheStats(&stats));
   kv_bytes = stats.allocated_bytes;
@@ -467,11 +456,11 @@ int Run(const Options& options) {
       loaded = {};
       if (!Load(rt.Get(), t, loaded)) return 1;
     }
-    const bool peak_of_test = tools::ResetPeakRss();
+    bool peak_of_test = false;
     const std::string time = UtcTime();
     std::vector<double> ns;
     uint64_t kv_bytes = 0;
-    hr = Measure(options, t, loaded, ns, kv_bytes);
+    hr = Measure(options, t, loaded, ns, kv_bytes, peak_of_test);
     if (xpcom::Failed(hr)) {
       std::fprintf(stderr, "Error: a test failed: %s%s\n", xpcom::ResultToString(hr),
                    hr == xpcom::Result::ErrInvalidArg ? ". Does the head size fit the KV cache types?" : "");
@@ -491,8 +480,8 @@ int Run(const Options& options) {
         {"model_n_params", loaded.n_params},
         {"n_ubatch", uint64_t{t.n_ubatch}},
         {"n_threads", uint64_t{t.n_threads}},
-        {"type_k", std::string(CacheTypeName(t.k_type))},
-        {"type_v", std::string(CacheTypeName(t.v_type))},
+        {"type_k", std::string(tools::CacheTypeName(t.k_type))},
+        {"type_v", std::string(tools::CacheTypeName(t.v_type))},
         {"n_prompt", uint64_t{t.n_prompt}},
         {"n_gen", uint64_t{t.n_gen}},
         {"n_depth", uint64_t{t.n_depth}},

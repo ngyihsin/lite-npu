@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -18,6 +19,9 @@
 #include <psapi.h>
 #else
 #include <sys/resource.h>
+#endif
+#if defined(__GLIBC__)
+#include <malloc.h>
 #endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -65,6 +69,22 @@ inline Activations FindActivations(INpuDevice* device) {
   return product > 0.12f && product < 0.13f ? Activations::F32 : Activations::Unknown;
 }
 
+// The types that a KV cache can have.
+inline bool ParseCacheType(const std::string& name, DataType& out) {
+  for (const auto& [known, type] : {std::pair{"f32", DataType::F32}, std::pair{"f16", DataType::F16},
+                                    std::pair{"q8_0", DataType::Q8_0}, std::pair{"q4_0", DataType::Q4_0}}) {
+    if (name == known) {
+      out = type;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline const char* CacheTypeName(DataType type) {
+  return type == DataType::F16 ? "f16" : type == DataType::Q8_0 ? "q8_0" : type == DataType::Q4_0 ? "q4_0" : "f32";
+}
+
 inline const char* ActivationsName(Activations a) {
   return a == Activations::Int8 ? "int8" : a == Activations::F32 ? "f32" : "unknown";
 }
@@ -72,6 +92,9 @@ inline const char* ActivationsName(Activations a) {
 // Makes PeakRssBytes start again from what is used now. Only Linux can do that.
 inline bool ResetPeakRss() {
 #if defined(__linux__)
+#if defined(__GLIBC__)
+  (void)malloc_trim(0);  // or memory that is free already would count
+#endif
   std::ofstream out("/proc/self/clear_refs");
   out << "5" << std::flush;
   return out.good();

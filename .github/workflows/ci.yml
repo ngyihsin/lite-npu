@@ -839,6 +839,49 @@ jobs:
           assert all(r["avg_ts"] > 0 and r["kv_bytes"] > 0 and r["peak_rss_of"] == "test" for r in rows)
           assert [r["activations"] for r in rows] == ["int8"] * 8 + ["f32"] * 8
           EOF
+      # The probabilities of llama.cpp with F32 weights are the reference, and each program has to read the other's file.
+      - name: Measure the quality of a real model
+        if: matrix.part == 'models'
+        run: |
+          MODEL="$HOME/.cache/litenpu-real-gguf/SmolLM2-135M-Q4_K_M.gguf"
+          LLAMA_DIR="${RUNNER_TEMP:-/tmp}/litenpu-llama-b13800/llama-b13800"
+          WORK="$(mktemp -d)"
+          llama() { LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/$@"; }
+          llama llama-quantize --allow-requantize "$MODEL" "$WORK/f32.gguf" F32 > /dev/null
+          llama llama-perplexity -m "$WORK/f32.gguf" -f README.md -c 256 --chunks 8 --kl-divergence-base "$WORK/llama.base"
+          ours() { ./build/litenpu_perplexity -m "$MODEL" --kl-divergence-base "$WORK/$1" --kl-divergence -o json "${@:2}"; }
+          ours llama.base --act f32 > "$WORK/f32.json"
+          ours llama.base --act int8 > "$WORK/int8.json"
+          ours llama.base --act f32 -ctk q8_0 -ctv q8_0 > "$WORK/q8_cache.json"
+          llama llama-perplexity -m "$MODEL" --kl-divergence-base "$WORK/llama.base" --kl-divergence > "$WORK/llama.txt"
+          ./build/litenpu_perplexity -m "$WORK/f32.gguf" -f README.md -c 256 --chunks 8 --act f32 \
+            --kl-divergence-base "$WORK/ours.base"
+          llama llama-perplexity -m "$WORK/f32.gguf" --kl-divergence-base "$WORK/ours.base" --kl-divergence > "$WORK/same.txt"
+          python3 - "$WORK" <<'EOF'
+          import json, re, sys
+          def llama(name):
+              return float(re.search(r"Mean +KLD: +(\S+)", open(f"{sys.argv[1]}/{name}.txt").read())[1])
+          ours = {n: json.load(open(f"{sys.argv[1]}/{n}.json")) for n in ("f32", "int8", "q8_cache")}
+          print({n: r["kld"] for n, r in ours.items()}, "llama.cpp:", llama("llama"), "same weights:", llama("same"))
+          assert abs(ours["f32"]["kld"]) < 0.0001 and abs(llama("same")) < 0.0001
+          assert ours["f32"]["kld"] < ours["q8_cache"]["kld"] < 0.001
+          assert ours["f32"]["kld"] < ours["int8"]["kld"] <= llama("llama")
+          EOF
+
+          # The perplexity itself. Only Stories starts each chunk with a start token.
+          for name in SmolLM2-135M-Q4_K_M stories15M-q4_0; do
+            llama llama-quantize --allow-requantize "$HOME/.cache/litenpu-real-gguf/$name.gguf" "$WORK/f32.gguf" F32 > /dev/null
+            llama llama-perplexity -m "$WORK/f32.gguf" -f README.md -c 256 --chunks 8 > "$WORK/llama.txt" 2>&1
+            ./build/litenpu_perplexity -m "$WORK/f32.gguf" -f README.md -c 256 --chunks 8 --act f32 -o json > "$WORK/ppl.json"
+            python3 - "$WORK" <<'EOF'
+          import json, re, sys
+          ours = json.load(open(f"{sys.argv[1]}/ppl.json"))["ppl"]
+          theirs = float(re.search(r"Final estimate: PPL = (\S+)", open(f"{sys.argv[1]}/llama.txt").read())[1])
+          print("perplexity:", ours, "llama.cpp:", theirs)
+          assert abs(ours / theirs - 1) < 0.0005
+          EOF
+          done
+          rm -r "$WORK"
       - name: Smoke-test litenpu_cli on real GGUF
         if: matrix.part == 'models'
         run: |

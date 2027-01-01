@@ -3,18 +3,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
 
 #include "bench_report.hpp"
 #include "litenpu.hpp"
 #include "llm/json.hpp"
-#include "llm/synthetic_gguf.hpp"
+#include "program_test.hpp"
 #include "test_harness.hpp"
 
 using namespace litenpu;
+using litenpu_test::Float;
+using litenpu_test::ModelFile;
+using litenpu_test::Output;
+using litenpu_test::Text;
 
 namespace {
 
@@ -29,31 +31,7 @@ bool IsRefused(const char* text) {
   return !bench::ParseNumbers(text, out);
 }
 
-struct Output {
-  int status = -1;
-  std::string text;
-};
-
-// Runs litenpu_bench and returns what it writes to standard output.
-Output RunBench(const std::string& arguments) {
-  std::string command = std::string("\"") + LITENPU_BENCH_PATH + "\" " + arguments;
-#if defined(_WIN32)
-  command = "\"" + command + "\"";  // cmd.exe drops the outer quotes
-  std::FILE* pipe = _popen(command.c_str(), "r");
-#else
-  std::FILE* pipe = popen(command.c_str(), "r");
-#endif
-  Output out;
-  if (pipe == nullptr) return out;
-  char buffer[4096];
-  for (size_t n = 0; (n = std::fread(buffer, 1, sizeof(buffer), pipe)) > 0u;) out.text.append(buffer, n);
-#if defined(_WIN32)
-  out.status = _pclose(pipe);
-#else
-  out.status = pclose(pipe);
-#endif
-  return out;
-}
+Output RunBench(const std::string& arguments) { return litenpu_test::RunProgram(LITENPU_BENCH_PATH, arguments); }
 
 void SetActivationVariable(const char* value) {
 #if defined(_WIN32)
@@ -63,42 +41,9 @@ void SetActivationVariable(const char* value) {
 #endif
 }
 
-// A model file that is deleted again.
-class ModelFile {
- public:
-  ModelFile() {
-    llm::SyntheticLlamaConfig config{};
-    config.weight_type = DataType::Q8_0;
-    config.n_heads = config.n_kv_heads = 2;  // heads of 32 values, for a Q8_0 cache
-    const std::vector<uint8_t> bytes = llm::BuildSyntheticLlamaGguf(config);
-    path_ = std::filesystem::temp_directory_path() /
-            ("litenpu test_bench " + std::to_string(reinterpret_cast<uintptr_t>(this)) + ".gguf");
-    std::ofstream out(path_, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    EXPECT_TRUE(out.good());
-  }
-  ~ModelFile() {
-    std::error_code ignored;
-    std::filesystem::remove(path_, ignored);
-  }
-  std::string Argument() const { return "-m \"" + path_.string() + "\" "; }
-
- private:
-  std::filesystem::path path_;
-};
-
 bool IsInteger(const llm::Json& row, const char* key, int64_t at_least) {
   const llm::Json* v = row.Find(key);
   return v != nullptr && v->type == llm::Json::Type::Int && v->integer >= at_least;
-}
-
-std::string Text(const llm::Json& row, const char* key) {
-  const llm::Json* v = row.Find(key);
-  return v != nullptr && v->IsString() ? v->string : "(no text)";
-}
-
-double Float(const llm::Json& v) {
-  return v.type == llm::Json::Type::Int ? static_cast<double>(v.integer) : v.number;
 }
 
 }  // namespace
@@ -196,6 +141,25 @@ TEST_CASE(ProgramMeasuresAllCombinations) {
   }
   for (size_t half : {at_depth, two_threads, hexagon, q8_keys}) EXPECT_EQ(half, 24u);
   EXPECT_EQ(both, 16u);
+}
+
+// A small test after a large one must not show the peak of that, and neither must one whose depth was costly to fill.
+TEST_CASE(PeakMemoryIsThatOfEachTest) {
+  const ModelFile model;
+  const Output out = RunBench(model.Argument() + "-p 800 -n 1 -d 0,800 -ub 800 -t 1 -r 1 --no-warmup -o json");
+  llm::Json rows;
+  std::string error;
+  EXPECT_TRUE(llm::ParseJson(out.text, rows, error));
+  EXPECT_EQ(rows.array.size(), 4u);
+  if (rows.array.size() != 4u) return;
+  const auto peak = [&](size_t i) { return rows.array[i].Find("peak_rss_bytes")->integer / 1048576; };
+  std::fprintf(stderr, "  peaks in MiB: %d %d %d %d\n", static_cast<int>(peak(0)), static_cast<int>(peak(1)),
+               static_cast<int>(peak(2)), static_cast<int>(peak(3)));
+#if !defined(__SANITIZE_ADDRESS__)  // which keeps freed memory
+  if (Text(rows.array[0], "peak_rss_of") != "test") return;
+  EXPECT_TRUE(peak(1) + 4 < peak(0));
+  EXPECT_TRUE(peak(3) + 4 < peak(0));
+#endif
 }
 
 TEST_CASE(OtherFormatsHaveOneLineForEachTest) {

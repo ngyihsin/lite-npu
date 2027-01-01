@@ -356,7 +356,7 @@ if(LITENPU_BUILD_EXAMPLES)
 endif()
 
 # ---------------------------------------------------------------------------
-# Speed measurements (like llama-bench)
+# Measurements of speed and quality (like llama-bench and llama-perplexity)
 # ---------------------------------------------------------------------------
 if(LITENPU_BUILD_EXAMPLES)
   # The commit is that of the last time CMake ran, which this makes happen after each commit.
@@ -378,18 +378,20 @@ if(LITENPU_BUILD_EXAMPLES)
     endif()
   endif()
 
-  add_executable(litenpu_bench examples/litenpu_bench.cpp)
-  target_link_libraries(litenpu_bench PRIVATE litenpu::litenpu litenpu_gguf_tools)
-  target_compile_definitions(litenpu_bench PRIVATE
-    LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
-    LITENPU_BUILD_COMMIT="${LITENPU_BUILD_COMMIT}"
-  )
-  add_dependencies(litenpu_bench litenpu_hexagon_plugin)
-  if(MSVC)
-    target_compile_options(litenpu_bench PRIVATE /W4)
-  else()
-    target_compile_options(litenpu_bench PRIVATE -Wall -Wextra -Wpedantic)
-  endif()
+  foreach(tool litenpu_bench litenpu_perplexity)
+    add_executable(${tool} examples/${tool}.cpp)
+    target_link_libraries(${tool} PRIVATE litenpu::litenpu litenpu_gguf_tools)
+    target_compile_definitions(${tool} PRIVATE
+      LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+      LITENPU_BUILD_COMMIT="${LITENPU_BUILD_COMMIT}"
+    )
+    add_dependencies(${tool} litenpu_hexagon_plugin)
+    if(MSVC)
+      target_compile_options(${tool} PRIVATE /W4)
+    else()
+      target_compile_options(${tool} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -480,6 +482,12 @@ if(LITENPU_BUILD_TESTS)
     target_include_directories(test_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/examples")
     target_compile_definitions(test_bench PRIVATE LITENPU_BENCH_PATH="$<TARGET_FILE:litenpu_bench>")
     add_dependencies(test_bench litenpu_bench)
+
+    litenpu_add_test(test_perplexity tests/test_perplexity.cpp src/llm/json.cpp)
+    target_link_libraries(test_perplexity PRIVATE litenpu_gguf_tools)
+    target_include_directories(test_perplexity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/examples")
+    target_compile_definitions(test_perplexity PRIVATE LITENPU_PERPLEXITY_PATH="$<TARGET_FILE:litenpu_perplexity>")
+    add_dependencies(test_perplexity litenpu_perplexity)
   endif()
 
   add_executable(test_quantize tests/test_quantize.cpp)
