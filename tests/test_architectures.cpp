@@ -781,9 +781,11 @@ TEST_CASE(EncodersMatchThePlainImplementation) {
     cfg.sliding_window = e.window = 4;
     e.window_rope_base = 10000.0;  // without freq_base_swa in the file
     e.windowed = [](uint32_t layer) { return layer % 3u != 0u; };
+    cfg.rope_freq_base = 10.0f;  // far from the above, so that it shows if the window used this
+    e.rope_base = 10.0;
+    cases.push_back({"modern-bert with the usual RoPE for the window", cfg, e});
     cfg.rope_freq_base = 500.0f;
     e.rope_base = 500.0;
-    cases.push_back({"modern-bert with the usual RoPE for the window", cfg, e});
     cfg.window_rope_freq_base = 300.0f;
     e.window_rope_base = 300.0;
     e.windowed = [](uint32_t layer) { return layer % 3u != 0u; };
@@ -958,6 +960,8 @@ TEST_CASE(AlibiFollowsItsFormula) {
       };
       const auto short_blocks = view(TensorDesc::Make3D(DataType::Q8_0, kDim, 2, kCells));
       const auto no_heads = view(TensorDesc::Make3D(DataType::F32, kDim, 0, kTokens));
+      const auto no_tokens = view(TensorDesc::Make3D(DataType::F32, kDim, 2, 0));
+      const auto no_token_rows = view(TensorDesc::Make2D(DataType::I32, 4, 0));
       const auto fewer = make(TensorDesc::Make3D(DataType::F32, kDim, 2, kCells - 1u), nullptr);
       const auto short_rows = make(TensorDesc::Make2D(DataType::I32, 3, kTokens), nullptr);
       const auto one_row = make(TensorDesc::Make2D(DataType::I32, 4, 1), nullptr);
@@ -970,6 +974,7 @@ TEST_CASE(AlibiFollowsItsFormula) {
       EXPECT_EQ(add(q.Get(), short_blocks.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), short_blocks.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(no_heads.Get(), kv.Get(), kv.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
+      EXPECT_EQ(add(no_tokens.Get(), kv.Get(), kv.Get(), runs.Get(), no_token_rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), fewer.Get(), runs.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), rows.Get(), rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);
       EXPECT_EQ(add(q.Get(), kv.Get(), kv.Get(), runs.Get(), short_rows.Get(), positions.Get(), {}), Result::ErrInvalidArg);

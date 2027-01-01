@@ -212,6 +212,8 @@ struct ChatOptions {
   litenpu::SpeculativeParams speculative{};  // without a drafter = not used
 };
 
+constexpr const char* kCannotDraft = "This model can't go back in its text, so it cannot use drafts.\n";
+
 // Generates with drafts if there is a drafter.
 template <typename Callable>
 xpcom::Result Generate(litenpu::IInferenceContext* ctx,
@@ -791,6 +793,10 @@ int RunChat(litenpu::IModel* model,
       turns.pop_back();
       continue;
     }
+    if (hr == xpcom::Result::ErrNotImplemented && options.speculative.drafter != nullptr) {
+      std::cerr << kCannotDraft;
+      return 1;
+    }
     if (xpcom::Failed(hr)) {
       std::cerr << "Generation failed: " << xpcom::ResultToString(hr) << "\n";
       return 1;
@@ -1207,6 +1213,7 @@ int main(int argc, char** argv) {
       u32(sampling.seed);
     } else if (arg == "--draft-model") {
       text(draft_path);
+      ok = ok && !draft_path.empty();
     } else if (arg == "--lookup-ngram") {
       u32(lookup_ngram);
       ok = ok && lookup_ngram != 0u;
@@ -1241,6 +1248,10 @@ int main(int argc, char** argv) {
   }
   if (draft_options && !drafts) {
     std::cerr << "--draft-max, --draft-min and --draft-p-min need --draft-model or --lookup-ngram.\n";
+    return 2;
+  }
+  if (draft_p_min > 0.0f && draft_path.empty()) {
+    std::cerr << "--draft-p-min needs --draft-model.\n";
     return 2;
   }
   if (options.speculative.draft_min > options.speculative.draft_max) {
@@ -1449,7 +1460,7 @@ int main(int argc, char** argv) {
     std::cout << "\n";
 
     if (hr == xpcom::Result::ErrNotImplemented && drafts) {
-      std::cerr << "This model can't go back in its text, so it cannot use drafts.\n";
+      std::cerr << kCannotDraft;
       return 1;
     }
     if (xpcom::Failed(hr)) {

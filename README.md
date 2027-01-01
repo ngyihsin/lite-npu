@@ -372,11 +372,12 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 ```
 
 - **Lookup** needs no other model. It helps with text that repeats itself, such as code edits and summaries. Where
-  its drafts are mostly wrong, it can be 10 to 20 % slower than `GenerateEx`.
+  its drafts are mostly wrong, it can be 10 to 20 % slower than `GenerateEx`, and
+  more with `LITENPU_DISABLE_INT8_ACT=1`.
 - **A draft model:** `CreateModelDrafter` takes a context of a smaller model with the same vocabulary. Nothing else may use
-  that context meanwhile. This only pays off if the draft model is much faster than the main one. On a 4-core CPU,
-  Qwen2.5-7B needed 7 to 28 % less time with Qwen2.5-0.5B in three of four tests, and 18 % more in one. The same draft
-  model slowed down Qwen2.5-1.5B, and SmolLM2-135M slowed down SmolLM2-360M.
+  that context meanwhile. This only pays off if the draft model is much faster than the main one. On a 4-core CPU
+  with int8 activations, Qwen2.5-7B needed up to 28 % less time with Qwen2.5-0.5B in three of four tests, and 18 % more in
+  one. The same draft model slowed down Qwen2.5-1.5B, and SmolLM2-135M slowed down SmolLM2-360M.
 - **Your own:** implement `IDrafter`. It must not use the context that it drafts for.
 - **Callbacks** must not read or change the KV cache: it can have drafted tokens that are not accepted yet.
 - **Not supported:** Mamba and RWKV, which can't take tokens back, and encoders. They fail with `ErrNotImplemented`.

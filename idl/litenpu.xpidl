@@ -636,7 +636,7 @@ interface IBiasedAttentionExt : ISupports {
   /// larger than n_heads and b as AlibiParams::max_bias:
   ///   slope(h) = 2^(-b * (h + 1) / m)                 for h < m
   ///   slope(h) = 2^(-b * (2 * (h - m) + 1) / (2 * m))  for the other heads
-  ///   q:         F32 [head_dim, n_heads, n_tokens]
+  ///   q:         F32 [head_dim, n_heads, n_tokens], with at least one token
   ///   k_cache, v_cache: [head_dim, n_kv_heads, n_rows] in any type that FlashAttentionRuns takes
   ///   runs:      I32 [2, n_runs], as for IBatchGraphExt::FlashAttentionRuns: {first row, count}
   ///   rows:      I32 [4, n_tokens]: {first run, rows to skip from there, rows to read after them, position of the token}
