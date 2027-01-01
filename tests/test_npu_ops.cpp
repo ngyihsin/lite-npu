@@ -741,25 +741,29 @@ void ForEachPanelToken(DataType dt, const std::vector<uint8_t>& w, const std::ve
     core::QuantizeInt8Row(row.data(), k, qs[t].data(), scales[t].data(), sums[t].data());
     rows.push_back({qs[t].data(), scales[t].data(), sums[t].data()});
   }
-  std::vector<int8_t> panel_qs(k * kTokens, 99);
-  std::vector<float> panel_scales(k / 32 * kTokens, 99.0f), panel_sums(k / 32 * kTokens, 99.0f);
-  std::vector<float> panel_half_sums(k / 16 * kTokens, 99.0f);
-  core::PackInt8Panel(rows.data(), n_tokens, k, panel_qs.data(), panel_scales.data(), panel_sums.data(),
-                      panel_half_sums.data());
-  const core::Int8Panel panel{panel_qs.data(), panel_scales.data(), panel_sums.data(), panel_half_sums.data()};
-  const auto run = [&](auto panel_kernel, auto row_kernel) {
-    float result[core::kInt8PanelRows];
-    panel_kernel(dt, w.data(), panel, k, result);
-    for (size_t t = 0; t < kTokens; ++t) {
-      EXPECT_EQ(result[t], t < n_tokens ? row_kernel(dt, w.data(), rows[t], k) : 0.0f);
-      check(t, result[t], t < n_tokens ? core::VecDotInt8Scalar(dt, w.data(), rows[t], k) : 0.0f);
-    }
-  };
-  run(core::VecDotInt8PanelScalar, core::VecDotInt8Scalar);
-  run(core::VecDotInt8Panel, core::VecDotInt8);
+  // Panels for 8 tokens, and for 4 if that is enough.
+  for (size_t panel_rows : {core::kInt8PanelRows, core::kInt8HalfPanelRows}) {
+    if (n_tokens > panel_rows) continue;
+    std::vector<int8_t> panel_qs(k * kTokens, 99);
+    std::vector<float> panel_scales(k / 32 * kTokens, 99.0f), panel_sums(k / 32 * kTokens, 99.0f);
+    std::vector<float> panel_half_sums(k / 16 * kTokens, 99.0f);
+    core::PackInt8Panel(rows.data(), n_tokens, k, panel_qs.data(), panel_scales.data(), panel_sums.data(),
+                        panel_half_sums.data(), panel_rows);
+    const core::Int8Panel panel{panel_qs.data(), panel_scales.data(), panel_sums.data(), panel_half_sums.data(), panel_rows};
+    const auto run = [&](auto panel_kernel, auto row_kernel) {
+      float result[core::kInt8PanelRows];
+      panel_kernel(dt, w.data(), panel, k, result);
+      for (size_t t = 0; t < panel_rows; ++t) {
+        EXPECT_EQ(result[t], t < n_tokens ? row_kernel(dt, w.data(), rows[t], k) : 0.0f);
+        check(t, result[t], t < n_tokens ? core::VecDotInt8Scalar(dt, w.data(), rows[t], k) : 0.0f);
+      }
+    };
+    run(core::VecDotInt8PanelScalar, core::VecDotInt8Scalar);
+    run(core::VecDotInt8Panel, core::VecDotInt8);
 #if defined(__aarch64__) || defined(_M_ARM64)
-  run(core::VecDotInt8PanelNeon, core::VecDotInt8Neon);
+    run(core::VecDotInt8PanelNeon, core::VecDotInt8Neon);
 #endif
+  }
 }
 
 TEST_CASE(Int8ActivationKernelsMatchReference) {
@@ -827,7 +831,7 @@ TEST_CASE(Int8ActivationKernelsMatchReference) {
       for (float v : x) largest = std::max(largest, std::fabs(static_cast<double>(v)));
       double size = 1e-3;
       for (float v : wf) size += std::fabs(static_cast<double>(v)) * largest;
-      for (size_t tokens : {8u, 5u}) {
+      for (size_t tokens : {8u, 5u, 4u, 3u}) {
         ForEachPanelToken(dt, w, x, tokens, [&](size_t, float got, float expected) {
           EXPECT_NEAR(got, expected, size * 2e-6);
         });
@@ -854,9 +858,11 @@ TEST_CASE(Int8PanelKernelsCannotOverflow) {
     }
     for (int byte = 0; byte < 256; ++byte) {
       fill(byte);
-      ForEachPanelToken(dt, w, std::vector<float>(k, 2.0f), 8, [&](size_t, float got, float expected) {
-        EXPECT_NEAR(got, expected, size * 2e-6);
-      });
+      for (size_t n_tokens : {8u, 4u}) {
+        ForEachPanelToken(dt, w, std::vector<float>(k, 2.0f), n_tokens, [&](size_t, float got, float expected) {
+          EXPECT_NEAR(got, expected, size * 2e-6);
+        });
+      }
     }
   }
 }
@@ -1077,12 +1083,12 @@ TEST_CASE(Int8ActivationsApplyOnlyToWholeQuantizedBlocks) {
 }
 
 TEST_CASE(MulMatInt8ActivationBuffers) {
-  // One token at a time, panels, and both: up to 3 tokens after the last full panel of 8 are handled one at a time.
+  // One token at a time, panels, and both: 1 or 2 tokens after the last full panel of 8 are handled one at a time.
   // Few tokens use stack buffers, others the heap. N covers both split modes.
   core::ThreadPool pool(4);
   constexpr uint32_t K = 256;
   for (uint32_t N : {3u, 40u}) {
-    for (uint32_t M : {1u, 3u, 4u, 8u, 11u, 13u, 32u, 33u, 200u}) {
+    for (uint32_t M : {1u, 2u, 3u, 4u, 8u, 10u, 11u, 13u, 32u, 33u, 200u}) {
       std::vector<float> wf(static_cast<size_t>(K) * N), x(static_cast<size_t>(K) * M);
       for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::sin(static_cast<float>(i) * 0.37f);
       for (size_t i = 0; i < x.size(); ++i) x[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.8f;

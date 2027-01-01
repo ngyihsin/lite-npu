@@ -1346,21 +1346,23 @@ float VecDotInt8Scalar(DataType weight_type, const void* weight_row, const Int8R
 }
 
 void PackInt8Panel(const Int8Row* rows, size_t n_rows, size_t k_elems, int8_t* qs, float* scales, float* sums,
-                   float* half_sums) noexcept {
-  for (size_t t = 0; t < kInt8PanelRows; ++t) {
+                   float* half_sums, size_t panel_rows) noexcept {
+  for (size_t t = 0; t < panel_rows; ++t) {
     const bool used = t < n_rows;
     for (size_t i = 0; i < k_elems; i += 4u) {
       int32_t four = 0;
       if (used) std::memcpy(&four, rows[t].qs + i, sizeof(four));
-      std::memcpy(qs + i * kInt8PanelRows + t * 4u, &four, sizeof(four));
+      const size_t at = panel_rows == kInt8PanelRows ? i * kInt8PanelRows
+                                                     : i / 32u * 32u * panel_rows + HalfPanelOffset(i % 32u / 4u);
+      std::memcpy(qs + at + t * 4u, &four, sizeof(four));
     }
     for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
-      scales[b * kInt8PanelRows + t] = used ? rows[t].scales[b] : 0.0f;
-      sums[b * kInt8PanelRows + t] = used ? rows[t].sums[b] : 0.0f;
+      scales[b * panel_rows + t] = used ? rows[t].scales[b] : 0.0f;
+      sums[b * panel_rows + t] = used ? rows[t].sums[b] : 0.0f;
       for (size_t half = 0; half < 2u; ++half) {
         int32_t sum = 0;
         for (size_t i = 0; used && i < 16u; ++i) sum += rows[t].qs[b * kQuantBlockSize + half * 16u + i];
-        half_sums[(b * 2u + half) * kInt8PanelRows + t] = used ? rows[t].scales[b] * static_cast<float>(sum) : 0.0f;
+        half_sums[(b * 2u + half) * panel_rows + t] = used ? rows[t].scales[b] * static_cast<float>(sum) : 0.0f;
       }
     }
   }
@@ -1371,12 +1373,19 @@ void VecDotInt8PanelScalar(DataType weight_type, const void* weight_row, const I
   double acc[kInt8PanelRows] = {};
   for (size_t b = 0; b < k_elems / kQuantBlockSize; ++b) {
     const WeightGroup g = UnpackWeightGroup(weight_type, weight_row, b);
-    for (size_t t = 0; t < kInt8PanelRows; ++t) {
-      acc[t] += DotWeightGroup(g, act.qs + b * kQuantBlockSize * kInt8PanelRows + t * 4u, 4u * kInt8PanelRows,
-                               act.scales[b * kInt8PanelRows + t]);
+    for (size_t t = 0; t < act.rows; ++t) {
+      const int8_t* qs = act.qs + b * kQuantBlockSize * act.rows + t * 4u;
+      const float scale = act.scales[b * act.rows + t];
+      if (act.rows == kInt8PanelRows) {
+        acc[t] += DotWeightGroup(g, qs, 4u * kInt8PanelRows, scale);
+      } else {
+        int8_t in_order[kQuantBlockSize];
+        for (size_t four = 0; four < 8u; ++four) std::memcpy(in_order + four * 4u, qs + HalfPanelOffset(four), 4);
+        acc[t] += DotWeightGroup(g, in_order, 4u, scale);
+      }
     }
   }
-  for (size_t t = 0; t < kInt8PanelRows; ++t) out[t] = static_cast<float>(acc[t]);
+  for (size_t t = 0; t < act.rows; ++t) out[t] = static_cast<float>(acc[t]);
 }
 
 void VecDotInt8Panel(DataType weight_type, const void* weight_row, const Int8Panel& act, size_t k_elems,

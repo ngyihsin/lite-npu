@@ -246,51 +246,57 @@ inline float NeonDotRow(const void* row, const Int8Row& act, size_t k) noexcept 
 }
 
 // Adds the products of weights 4 * lane to 4 * lane + 3 of w with 4 activations of each token.
-template <int lane>
-inline void NeonAddFour(int32x4_t sum[2], int8x16_t w, const int8_t* a) noexcept {
-  const int8x16_t a0 = vld1q_s8(a);
-  const int8x16_t a1 = vld1q_s8(a + 16);
+template <int lane, size_t kFours>
+inline void NeonAddFour(int32x4_t sum[kFours], int8x16_t w, const int8_t* a) noexcept {
 #if defined(__ARM_FEATURE_DOTPROD)
-  sum[0] = vdotq_laneq_s32(sum[0], a0, w, lane);
-  sum[1] = vdotq_laneq_s32(sum[1], a1, w, lane);
+  for (size_t h = 0; h < kFours; ++h) sum[h] = vdotq_laneq_s32(sum[h], vld1q_s8(a + 16u * h), w, lane);
 #else
   const int8x8_t four = vreinterpret_s8_s32(vdup_laneq_s32(vreinterpretq_s32_s8(w), lane));
   const auto dot = [&](int8x16_t v) {  // for the 4 tokens of v
     return vpaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(v), four)), vpaddlq_s16(vmull_s8(vget_high_s8(v), four)));
   };
-  sum[0] = vaddq_s32(sum[0], dot(a0));
-  sum[1] = vaddq_s32(sum[1], dot(a1));
+  for (size_t h = 0; h < kFours; ++h) sum[h] = vaddq_s32(sum[h], dot(vld1q_s8(a + 16u * h)));
 #endif
 }
 
-template <typename Block, bool kMins, bool kPer16>
+// kFours is the number of registers for the tokens: 2 for 8 of them, and 1 for 4.
+template <typename Block, bool kMins, bool kPer16, size_t kFours>
 inline void NeonDotPanel(const void* row, const Int8Panel& act, size_t k, float* out) noexcept {
   constexpr size_t kLanes = kPer16 ? 16u : 8u;
-  float32x4_t acc[kLanes][2];  // the lanes of NeonDotRow, for 8 tokens each
-  for (auto& a : acc) a[0] = a[1] = vdupq_n_f32(0.0f);
+  constexpr size_t kRows = kFours * 4u;
+  float32x4_t acc[kLanes][kFours];  // the lanes of NeonDotRow, for all tokens
+  for (auto& a : acc) {
+    for (auto& v : a) v = vdupq_n_f32(0.0f);
+  }
   NeonForEach256<Block>(row, k, [&](const NeonWeights256& u, size_t first, size_t groups) {
     for (size_t i = 0; i < groups * kLanes / 8u; ++i) {
-      int32x4_t sum[2] = {vdupq_n_s32(0), vdupq_n_s32(0)};
+      int32x4_t sum[kFours];
+      for (auto& v : sum) v = vdupq_n_s32(0);
       constexpr size_t kHalves = kPer16 ? 1u : 2u;
       for (size_t h = 0; h < kHalves; ++h) {
         const int8x16_t w = u.w[i * kHalves + h];
-        const int8_t* a = act.qs + (first * 2u + i * kHalves + h) * 16u * kInt8PanelRows;
-        NeonAddFour<0>(sum, w, a);
-        NeonAddFour<1>(sum, w, a + 32);
-        NeonAddFour<2>(sum, w, a + 64);
-        NeonAddFour<3>(sum, w, a + 96);
+        const size_t half = i * kHalves + h;
+        const int8_t* a = act.qs + (first + half / 2u) * 32u * kRows;
+        const auto offset = [&](size_t lane) {
+          const size_t four = half % 2u * 4u + lane;
+          return kFours == 1u ? HalfPanelOffset(four) : four * 32u;
+        };
+        NeonAddFour<0, kFours>(sum, w, a + offset(0));
+        NeonAddFour<1, kFours>(sum, w, a + offset(1));
+        NeonAddFour<2, kFours>(sum, w, a + offset(2));
+        NeonAddFour<3, kFours>(sum, w, a + offset(3));
       }
-      const float* scales = act.scales + (first + (kPer16 ? i / 2u : i)) * kInt8PanelRows;
-      const float* sums = kPer16 ? act.half_sums + (first * 2u + i) * kInt8PanelRows
-                                 : act.sums + (first + i) * kInt8PanelRows;
-      for (size_t h = 0; h < 2u; ++h) {
+      const float* scales = act.scales + (first + (kPer16 ? i / 2u : i)) * kRows;
+      const float* sums = kPer16 ? act.half_sums + (first * 2u + i) * kRows
+                                 : act.sums + (first + i) * kRows;
+      for (size_t h = 0; h < kFours; ++h) {
         const float32x4_t scale = vmulq_n_f32(vld1q_f32(scales + 4u * h), u.scale[i]);
         acc[i][h] = vfmaq_f32(acc[i][h], scale, vcvtq_f32_s32(sum[h]));
         if constexpr (kMins) acc[i][h] = vfmaq_f32(acc[i][h], vdupq_n_f32(u.min[i]), vld1q_f32(sums + 4u * h));
       }
     }
   });
-  for (size_t h = 0; h < 2u; ++h) {
+  for (size_t h = 0; h < kFours; ++h) {
     for (size_t n = kLanes / 2u; n >= 4u; n /= 2u) {
       for (size_t i = 0; i < n; ++i) acc[i][h] = vaddq_f32(acc[i][h], acc[n + i][h]);
     }
@@ -351,7 +357,11 @@ inline void VecDotInt8PanelNeonImpl(DataType weight_type, const void* row, const
                                     float* out) noexcept {
   VisitNeonFormat(weight_type, false, [&](auto* block, auto traits) {
     using Block = std::remove_const_t<std::remove_pointer_t<decltype(block)>>;
-    NeonDotPanel<Block, decltype(traits)::kMins, decltype(traits)::kPer16>(row, act, k, out);
+    if (act.rows == kInt8PanelRows) {
+      NeonDotPanel<Block, decltype(traits)::kMins, decltype(traits)::kPer16, 2>(row, act, k, out);
+    } else {
+      NeonDotPanel<Block, decltype(traits)::kMins, decltype(traits)::kPer16, 1>(row, act, k, out);
+    }
     return true;
   });
 }
