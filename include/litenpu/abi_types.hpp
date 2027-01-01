@@ -24,6 +24,7 @@ namespace litenpu {
 
 struct ITensor;
 struct ISampler;
+struct IDrafter;
 
 inline constexpr uint32_t kAbiVersion = 1u;
 
@@ -855,6 +856,55 @@ struct GenerationExParams {
   // The text then also ends at the model's own end tokens if stop_token_id is another one.
   ISampler* grammar = nullptr;
 };
+
+// ---------------------------------------------------------------------------
+// Speculative decoding. All of these structs may get more fields at the end.
+// ---------------------------------------------------------------------------
+
+// For IDrafter::Draft.
+struct DraftRequest {
+  uint32_t struct_size = sizeof(DraftRequest);
+  int32_t seq_id = 0;              // which text this is; the same number usually means the same text, continued
+  Int32Slice tokens{};             // the whole text, with the last token that was picked
+  MutableInt32Slice out_tokens{};  // its length is the most that can be used
+};
+
+// For IDrafterFactoryExt::CreateModelDrafter.
+struct ModelDrafterParams {
+  uint32_t struct_size = sizeof(ModelDrafterParams);
+  float p_min = 0.0f;  // stops at a token that is less likely than this; from 0 to 1
+};
+
+// For IDrafterFactoryExt::CreateLookupDrafter.
+struct LookupDrafterParams {
+  uint32_t struct_size = sizeof(LookupDrafterParams);
+  uint32_t ngram_min = 2;  // how many tokens have to match; not 0
+  uint32_t ngram_max = 4;  // the longest match is taken, up to this; at least ngram_min
+};
+
+// For ISpeculativeExt::GenerateSpeculative.
+struct SpeculativeParams {
+  uint32_t struct_size = sizeof(SpeculativeParams);
+  uint32_t draft_max = 5;  // not 0
+  uint32_t draft_min = 0;  // GenerateSpeculative drops shorter drafts; at most draft_max
+  uint32_t adaptive = 1;   // changes the length of the drafts, up to draft_max, by how many were accepted
+  IDrafter* drafter = nullptr;
+};
+
+struct SpeculativeStats {
+  uint32_t struct_size = sizeof(SpeculativeStats);
+  uint32_t drafts = 0;          // that were not empty
+  uint32_t drafted_tokens = 0;  // that were evaluated
+  uint32_t accepted_tokens = 0;
+  uint32_t evaluations = 0;     // of the target, after the prompt
+  uint32_t reserved = 0;
+};
+
+static_assert(std::is_standard_layout_v<DraftRequest> && std::is_trivially_copyable_v<DraftRequest>);
+static_assert(std::is_standard_layout_v<ModelDrafterParams> && std::is_trivially_copyable_v<ModelDrafterParams>);
+static_assert(std::is_standard_layout_v<LookupDrafterParams> && std::is_trivially_copyable_v<LookupDrafterParams>);
+static_assert(std::is_standard_layout_v<SpeculativeParams> && std::is_trivially_copyable_v<SpeculativeParams>);
+static_assert(std::is_standard_layout_v<SpeculativeStats> && std::is_trivially_copyable_v<SpeculativeStats>);
 
 // Filled in by IKvCacheExt::GetKvCacheStats. Passed by pointer; the caller sets struct_size.
 struct KvCacheStats {

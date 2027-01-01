@@ -127,6 +127,7 @@ add_library(litenpu ${_litenpu_lib_type}
   src/llm/json.cpp
   src/llm/sampler.cpp
   src/llm/sampler_chain.cpp
+  src/llm/drafter.cpp
   src/llm/grammar.cpp
   src/llm/json_schema.cpp
   src/llm/tool_grammar.cpp
@@ -409,6 +410,11 @@ if(LITENPU_BUILD_TESTS)
   target_link_libraries(test_chat_and_sampling PRIVATE litenpu_gguf_tools)
   litenpu_add_test(test_samplers tests/test_samplers.cpp)
   target_link_libraries(test_samplers PRIVATE litenpu_gguf_tools)
+  litenpu_add_test(test_speculative tests/test_speculative.cpp)
+  target_link_libraries(test_speculative PRIVATE litenpu_gguf_tools)
+  add_test(NAME test_speculative_exact COMMAND test_speculative)  # with the kernels for F32 activations
+  set_tests_properties(test_speculative_exact PROPERTIES ENVIRONMENT "LITENPU_DISABLE_INT8_ACT=1")
+  set_tests_properties(test_speculative test_speculative_exact PROPERTIES TIMEOUT 400)  # slow with a sanitizer
   litenpu_add_test(test_architectures tests/test_architectures.cpp)
   target_link_libraries(test_architectures PRIVATE litenpu_gguf_tools)
   set_tests_properties(test_architectures PROPERTIES TIMEOUT 180)  # slow with a sanitizer
