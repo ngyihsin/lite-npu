@@ -648,6 +648,31 @@ xpcom::Result GenerateExWithCallback(IInferenceContext* ctx,
   return hr;
 }
 
+// Like GenerateExWithCallback, through ISpeculativeExt. The callback must not read or change the KV cache.
+template <typename Callable>
+xpcom::Result GenerateSpeculativeWithCallback(IInferenceContext* ctx,
+                                              const std::vector<int32_t>& prompt_tokens,
+                                              GenerationExParams params,
+                                              SpeculativeParams speculative,
+                                              Callable&& on_token,
+                                              std::string& out_text,
+                                              GenerationStats* out_stats = nullptr,
+                                              SpeculativeStats* out_speculative_stats = nullptr) {
+  XPCOM_ENSURE_ARG_POINTER(ctx);
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto gen = xpcom::QueryInterface<ISpeculativeExt>(ctx, &hr);
+  if (!gen) return hr;
+  auto cb = MakeTokenCallback(std::forward<Callable>(on_token));
+  xpcom::ComPtr<xpcom::IBuffer> text_buf;
+  GenerationStats stats{};
+  hr = gen->GenerateSpeculative(Int32Slice(prompt_tokens.data(), prompt_tokens.size()), &params, &speculative, cb.Get(),
+                                text_buf.Put(), out_stats != nullptr ? out_stats : &stats, out_speculative_stats);
+  if (xpcom::Succeeded(hr) && text_buf) {
+    out_text = text_buf->ToString();
+  }
+  return hr;
+}
+
 // Header-only convenience helper for streaming text generation using a lambda.
 template <typename Callable>
 xpcom::Result GenerateWithCallback(IInferenceContext* ctx,

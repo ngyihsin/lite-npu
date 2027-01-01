@@ -165,7 +165,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/litenpu-real-gguf
-          key: real-gguf-v11-b13800-stories15m-smollm2-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia-moe-mamba2-rwkv7-modernbert-jina2-bitnet
+          key: real-gguf-v12-b13800-stories15m-smollm2-smollm2-360m-qwen25-qwen3-llama32-embedding-bert-rerank-gemma3-pythia-moe-mamba2-rwkv7-modernbert-jina2-bitnet
       - name: Download and verify pinned GGUF models and llama.cpp reference binaries
         run: |
           set -euo pipefail
@@ -194,6 +194,9 @@ jobs:
           download_file \
             "https://huggingface.co/ggml-org/SmolLM2-135M-GGUF/resolve/1076b85d135017971845b19b8d07df1479155988/SmolLM2-135M-Q4_K_M.gguf" \
             "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf"
+          download_file \
+            "https://huggingface.co/mradermacher/SmolLM2-360M-GGUF/resolve/630c4866d716e28f45a516ed00e2882149726c13/SmolLM2-360M.Q4_K_M.gguf" \
+            "$CACHE_DIR/SmolLM2-360M.Q4_K_M.gguf"
           download_file \
             "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/df5bf01389a39c743ab467d734bf501681e041c5/qwen2.5-0.5b-instruct-q4_k_m.gguf" \
             "$CACHE_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf"
@@ -251,6 +254,7 @@ jobs:
           7c3d012802bdb004a4b0a07fdd750e6aff465504d827337c91697bec0888aa08  llama-b13800-bin-ubuntu-x64.tar.gz
           6151b1929d7f5aa3385d9ddef3393e55587c0a55de661562322bc51dfda93a04  stories15M-q4_0.gguf
           e3131339bf4e8065265593d4fd8f7bb7ff2d3abff1edb5618aa1197b89cad9f5  SmolLM2-135M-Q4_K_M.gguf
+          4ac7aa712c43fe7d07ed910298b5eaab932292692954abd8e0703307724e4e04  SmolLM2-360M.Q4_K_M.gguf
           74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  qwen2.5-0.5b-instruct-q4_k_m.gguf
           ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a  Qwen3-0.6B-Q4_K_M.gguf
           3f5a22426976ab26cfe84dba63c1d08391717abb1af893e10f1b2968d862dcc1  Llama-3.2-1B-Instruct-Q4_K_M.gguf
@@ -797,6 +801,28 @@ jobs:
           for model in qwen2.5-0.5b-instruct-q4_k_m Qwen3-0.6B-Q4_K_M Llama-3.2-1B-Instruct-Q4_K_M; do
             python3 scripts/verify_strict_tool_calls.py --litenpu-runner ./build/test_real_gguf --model "$cache/$model.gguf"
           done
+      # Drafts must not change a single token or logit, in both activation modes.
+      - name: Verify speculative decoding on a pair of real models
+        if: matrix.part == 'models'
+        run: |
+          CACHE_DIR="$HOME/.cache/litenpu-real-gguf"
+          for f32 in "" 1; do
+            LITENPU_DISABLE_INT8_ACT="$f32" ./build/test_real_gguf --speculative --tokens 48 \
+              --model "$CACHE_DIR/SmolLM2-360M.Q4_K_M.gguf" --draft-model "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf" \
+              --prompt "The capital of France is" --prompt "def fibonacci(n):" \
+              --prompt "The cat sat on the mat. The dog sat on the rug. The cat sat on the mat."
+          done
+          text() {
+            ./build/litenpu_cli --model "$CACHE_DIR/SmolLM2-360M.Q4_K_M.gguf" --backend cpu --temp 0 --tokens 48 \
+              --prompt "The cat sat on the mat. The dog sat on the rug. The cat sat on the mat." "$@" > cli.log
+            sed -n '/^Output:/,/^=== Stats/p' cli.log
+          }
+          text > plain.txt
+          grep -q '^Output: .' plain.txt
+          text --draft-model "$CACHE_DIR/SmolLM2-135M-Q4_K_M.gguf" --draft-max 4 | cmp - plain.txt
+          grep -E 'Drafts: +[1-9][0-9]* of' cli.log
+          text --lookup-ngram 4 | cmp - plain.txt
+          grep -E 'Drafts: +[1-9][0-9]* of' cli.log
       - name: Smoke-test litenpu_cli on real GGUF
         if: matrix.part == 'models'
         run: |

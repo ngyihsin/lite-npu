@@ -209,7 +209,73 @@ struct ChatOptions {
   litenpu::GenerationExParams gen{};
   SamplingOptions sampling;
   std::vector<std::string> stops;
+  litenpu::SpeculativeParams speculative{};  // without a drafter = not used
 };
+
+// Generates with drafts if there is a drafter.
+template <typename Callable>
+xpcom::Result Generate(litenpu::IInferenceContext* ctx,
+                       const std::vector<int32_t>& tokens,
+                       const litenpu::GenerationExParams& gen,
+                       const litenpu::SpeculativeParams& speculative,
+                       Callable&& on_token,
+                       std::string& text,
+                       litenpu::GenerationStats& stats,
+                       litenpu::SpeculativeStats& draft_stats) {
+  if (speculative.drafter == nullptr) {
+    return litenpu::sdk::GenerateExWithCallback(ctx, tokens, gen, std::forward<Callable>(on_token), text, &stats);
+  }
+  return litenpu::sdk::GenerateSpeculativeWithCallback(ctx, tokens, gen, speculative, std::forward<Callable>(on_token), text,
+                                                       &stats, &draft_stats);
+}
+
+// Makes the drafter for --draft-model or --lookup-ngram. Null and a message if that fails.
+xpcom::ComPtr<litenpu::IDrafter> MakeDrafter(litenpu::IRuntime* rt,
+                                             litenpu::INpuDevice* dev,
+                                             litenpu::IModel* model,
+                                             const std::string& draft_path,
+                                             const litenpu::ModelLoadExParams& load_params,
+                                             uint32_t ctx_len,
+                                             float p_min,
+                                             uint32_t lookup_ngram) {
+  using namespace litenpu;
+  xpcom::ComPtr<IDrafter> drafter;
+  auto factory = xpcom::QueryInterface<IDrafterFactoryExt>(model);
+  if (!factory) return drafter;
+  if (draft_path.empty()) {
+    LookupDrafterParams p{};
+    p.ngram_max = lookup_ngram;
+    p.ngram_min = std::min(p.ngram_min, lookup_ngram);
+    const xpcom::Result hr = factory->CreateLookupDrafter(&p, drafter.Put());
+    if (xpcom::Failed(hr)) std::cerr << "Cannot draft: " << xpcom::ResultToString(hr) << "\n";
+    return drafter;
+  }
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto draft_model = sdk::LoadModelFromFileEx(rt, dev, draft_path, load_params, &hr);
+  ContextExParams cparams{};
+  cparams.max_seq_len = ctx_len;
+  auto draft_ctx = draft_model ? sdk::CreateContextEx(draft_model.Get(), cparams, &hr) : nullptr;
+  if (!draft_ctx) {
+    std::cerr << "Failed to load the draft model: " << xpcom::ResultToString(hr) << "\n";
+    return drafter;
+  }
+  ModelDrafterParams p{};
+  p.p_min = p_min;
+  hr = factory->CreateModelDrafter(draft_ctx.Get(), &p, drafter.Put());  // keeps the context, and that the model
+  if (hr == xpcom::Result::ErrInvalidArg) {
+    std::cerr << "The draft model has another vocabulary than the model.\n";
+  } else if (hr == xpcom::Result::ErrNotImplemented) {
+    std::cerr << "This draft model cannot be used: it can't go back in its text, or does not write text.\n";
+  } else if (xpcom::Failed(hr)) {
+    std::cerr << "Cannot draft: " << xpcom::ResultToString(hr) << "\n";
+  }
+  return drafter;
+}
+
+void PrintDraftStats(const litenpu::SpeculativeStats& s) {
+  std::cout << s.accepted_tokens << " of " << s.drafted_tokens << " drafted tokens accepted, " << s.evaluations
+            << " evaluations\n";
+}
 
 void PrintUsage(const char* argv0) {
   std::cerr
@@ -243,6 +309,12 @@ void PrintUsage(const char* argv0) {
       << "  --samplers <names>        Which to use and in what order, by default penalties;dry;top_n_sigma;\n"
       << "                            top_k;typ_p;top_p;min_p;xtc;temperature\n"
       << "  --stop <text>             End the output before this text (repeatable)\n"
+      << "Speculative decoding (the same output, and faster if most suggestions are right):\n"
+      << "  --draft-model <file>      A model with the same vocabulary that is much faster suggests the next tokens\n"
+      << "  --lookup-ngram <n>        Suggest what followed the last 2 to n tokens earlier in the text, such as 4\n"
+      << "  --draft-max <n>           Most tokens to suggest at once (default 5)\n"
+      << "  --draft-min <n>           Ignore shorter suggestions (default 0)\n"
+      << "  --draft-p-min <p>         --draft-model stops at a token that is less likely than this (default 0)\n"
       << "Embeddings:\n"
       << "  --embedding               Turn each --prompt (repeatable) into a vector and compare them\n"
       << "  --pooling <type>          none, mean, cls or last, instead of what the model says\n"
@@ -616,6 +688,7 @@ int RunChat(litenpu::IModel* model,
 
   const bool dim = CanDim();
   GenerationStats stats{};
+  SpeculativeStats draft_stats{};
   uint32_t reused = 0;
   if (single_prompt == nullptr) {
     std::cout << "Type a message. /reset starts over, /stats shows speed, /quit ends.\n";
@@ -649,6 +722,10 @@ int RunChat(litenpu::IModel* model,
         std::cout << "KV cache: " << kv.current_pos << " of " << kv.max_seq_len << " tokens, "
                   << DataTypeName(kv.k_cache_type) << "/" << DataTypeName(kv.v_cache_type) << ", "
                   << static_cast<double>(kv.allocated_bytes) / (1024.0 * 1024.0) << " MiB\n";
+        if (options.speculative.drafter != nullptr) {
+          std::cout << "Drafts: ";
+          PrintDraftStats(draft_stats);
+        }
         continue;
       }
       if (line[0] == '/') {
@@ -684,8 +761,8 @@ int RunChat(litenpu::IModel* model,
       return 1;
     }
     ReplyPrinter printer(dim);
-    hr = sdk::GenerateExWithCallback(
-        ctx, tokens, gen,
+    hr = Generate(
+        ctx, tokens, gen, options.speculative,
         [&](int32_t id, xpcom::StringView piece) {
           if (!parser) {
             std::cout << piece.ToStd() << std::flush;
@@ -695,7 +772,7 @@ int RunChat(litenpu::IModel* model,
           if (id >= 0) (void)parser->AddTokens(Int32Slice(&id, 1), delta.Put());
           printer.Print(delta.Get());
         },
-        reply, &stats);
+        reply, stats, draft_stats);
     std::string message;
     if (parser) {
       xpcom::ComPtr<xpcom::IBuffer> delta;
@@ -932,6 +1009,10 @@ int main(int argc, char** argv) {
   DataType quant = DataType::Q4_0;
   HexagonPowerMode power = HexagonPowerMode::Burst;
   std::string prompt_cache;
+  std::string draft_path;
+  float draft_p_min = 0.0f;
+  uint32_t lookup_ngram = 0;
+  bool draft_options = false;  // some were given
   ModelLoadExParams load_params{};
   bool small_window_cache = false;
   ChatOptions options;
@@ -1124,6 +1205,22 @@ int main(int argc, char** argv) {
       ok = ok && ParseSamplerOrder(value, options.sampling.order);
     } else if (arg == "--seed") {
       u32(sampling.seed);
+    } else if (arg == "--draft-model") {
+      text(draft_path);
+    } else if (arg == "--lookup-ngram") {
+      u32(lookup_ngram);
+      ok = ok && lookup_ngram != 0u;
+    } else if (arg == "--draft-max") {
+      u32(options.speculative.draft_max);
+      draft_options = true;
+      ok = ok && options.speculative.draft_max != 0u;
+    } else if (arg == "--draft-min") {
+      u32(options.speculative.draft_min);
+      draft_options = true;
+    } else if (arg == "--draft-p-min") {
+      f32(draft_p_min);
+      draft_options = true;
+      ok = ok && draft_p_min >= 0.0f && draft_p_min <= 1.0f;
     } else if (arg == "--stop") {
       ok = ok && *value != '\0';
       if (ok) options.stops.emplace_back(value);
@@ -1136,6 +1233,19 @@ int main(int argc, char** argv) {
       std::cerr << "Missing or invalid value for " << arg << "\n";
       return 2;
     }
+  }
+  const bool drafts = !draft_path.empty() || lookup_ngram != 0u;
+  if (!draft_path.empty() && lookup_ngram != 0u) {
+    std::cerr << "Use either --draft-model or --lookup-ngram.\n";
+    return 2;
+  }
+  if (draft_options && !drafts) {
+    std::cerr << "--draft-max, --draft-min and --draft-p-min need --draft-model or --lookup-ngram.\n";
+    return 2;
+  }
+  if (options.speculative.draft_min > options.speculative.draft_max) {
+    std::cerr << "--draft-min must not be larger than --draft-max.\n";
+    return 2;
   }
   if (max_tokens == 0) max_tokens = chat ? 512 : 16;
   if (rerank && (documents.empty() || !has_prompt)) {
@@ -1289,6 +1399,13 @@ int main(int argc, char** argv) {
       options.gen.grammar = grammar.Get();
     }
 
+    xpcom::ComPtr<IDrafter> drafter;
+    if (drafts) {
+      drafter = MakeDrafter(rt.Get(), dev.Get(), model.Get(), draft_path, load_params, ctx_len, draft_p_min, lookup_ngram);
+      if (!drafter) return 1;
+      options.speculative.drafter = drafter.Get();
+    }
+
     if (!prompt_cache.empty()) LoadPromptCache(ctx.Get(), prompt_cache);
 
     if (chat) {
@@ -1297,6 +1414,7 @@ int main(int argc, char** argv) {
       if (rc == 0 && !prompt_cache.empty() && !SavePromptCache(ctx.Get(), prompt_cache)) rc = 1;
       sampler.Reset();
       grammar.Reset();
+      drafter.Reset();
       ctx.Reset();
       model.Reset();
       dev.Reset();
@@ -1315,18 +1433,25 @@ int main(int argc, char** argv) {
     std::cout << "=== Generation Stream ===\nPrompt: \"" << prompt << "\"\nOutput: ";
     std::string generated;
     GenerationStats gstats{};
-    hr = sdk::GenerateExWithCallback(
+    SpeculativeStats draft_stats{};
+    hr = Generate(
         ctx.Get(),
         prompt_tokens,
         options.gen,
+        options.speculative,
         [](int32_t /*id*/, xpcom::StringView piece) {
           std::cout << piece.ToStd() << std::flush;
           return true;
         },
         generated,
-        &gstats);
+        gstats,
+        draft_stats);
     std::cout << "\n";
 
+    if (hr == xpcom::Result::ErrNotImplemented && drafts) {
+      std::cerr << "This model can't go back in its text, so it cannot use drafts.\n";
+      return 1;
+    }
     if (xpcom::Failed(hr)) {
       std::cerr << "Generation failed: " << xpcom::ResultToString(hr) << "\n";
       return 1;
@@ -1347,6 +1472,10 @@ int main(int argc, char** argv) {
               << "  NPU opbatches:    " << gstats.npu_opbatches << "\n"
               << "  Fused ops/step:   " << (gstats.npu_opbatches ? gstats.npu_fused_ops / gstats.npu_opbatches : 0) << "\n"
               << "  DSP cycles:       " << gstats.npu_dsp_cycles << "\n";
+    if (drafts) {
+      std::cout << "  Drafts:           ";
+      PrintDraftStats(draft_stats);
+    }
 
     if (auto hex = sdk::AsHexagonDevice(dev.Get())) {
       HexagonTelemetry tel{};
