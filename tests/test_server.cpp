@@ -760,7 +760,7 @@ namespace {
 
 constexpr const char* kChatPath = "/v1/chat/completions";
 constexpr int32_t kFirstByte = 3;
-constexpr int32_t kThink = kFirstByte + 256, kEndThink = kThink + 1, kChannel = kThink + 6, kMessage = kChannel + 1,
+constexpr int32_t kThink = kFirstByte + 256, kEndThink = kThink + 1, kCall = kThink + 2, kChannel = kThink + 6, kMessage = kChannel + 1,
                   kStart = kChannel + 2, kEndMessage = kChannel + 3, kAssistant = kChannel + 4;
 
 // A model with one token for each byte and some control tokens, and a template in the style of Qwen3.
@@ -805,6 +805,12 @@ Options ChatOptions() {
 
 // This model writes anything, but should not start to reason.
 const char kNoThinking[] = ", \"logit_bias\": {\"259\": -100, \"260\": -100}";
+
+// It always begins another call if it can.
+std::string ChatBodyWithCalls(const std::string& more) {
+  return R"({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0, "max_tokens": 200, "logit_bias": {"259": -100, "260": -100, ")" +
+         std::to_string(kCall) + "\": 100}" + more + "}";
+}
 
 std::string ChatBody(const std::string& more, int tokens = 200) {
   return "{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}], \"temperature\": 0, \"max_tokens\": " + std::to_string(tokens) + kNoThinking + more + "}";
@@ -932,6 +938,10 @@ TEST_CASE(ToolCallsAreValid) {
   const std::string once = ", \"parallel_tool_calls\": false";
   (void)call_of(", \"tool_choice\": \"required\", \"tools\": [" + day + "]" + once);
   EXPECT_TRUE(s.log.empty());
+  const Reply several = Post(s, ChatBodyWithCalls(", \"tools\": [" + day + "]"), kChatPath);
+  EXPECT_TRUE(At(Message(several), {"tool_calls"}).array.size() > 1u);
+  const Reply one = Post(s, ChatBodyWithCalls(", \"tools\": [" + day + "]" + once), kChatPath);
+  EXPECT_EQ(At(Message(one), {"tool_calls"}).array.size(), size_t{1});
   // A strict tool and another one together: only the other can have such a keyword.
   (void)call_of(", \"tool_choice\": \"required\", \"tools\": [" + day + ", " + odd + "]" + once);
   EXPECT_TRUE(s.log.find("parameters of odd: /properties/day/not") != std::string::npos);

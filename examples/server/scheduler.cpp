@@ -288,7 +288,7 @@ xpcom::Result Scheduler::PickToken(Slot& slot, TokenInfo& out) {
   XPCOM_TRY(ApplySampler(slot, c, out.id));
   if (ISampler* grammar = slot.job.grammar.Get()) {
     // As in GenerateEx: a grammar is slow for a whole vocabulary, so first it only checks the token that was picked.
-    constexpr float kNever = -std::numeric_limits<float>::infinity();
+    static constexpr float kNever = -std::numeric_limits<float>::infinity();
     TokenCandidate picked{out.id, 0.0f, 0.0f};
     TokenCandidates one{};
     one.data = &picked;

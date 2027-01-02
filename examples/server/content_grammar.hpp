@@ -58,10 +58,10 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
         if (!Leaves(token_id)) return xpcom::Result::ErrInvalidArg;
       }
       reply_.push_back(token_id);
-      // Looking is slow after much text, and reasoning only ends with a marker such as </think> or [/THINK].
+      // Looking is slow after much text, and this only changes with a marker such as </think> or [/THINK].
       xpcom::ComPtr<xpcom::IBuffer> piece;
       XPCOM_TRY(model_->TokenToPiece(token_id, piece.Put()));
-      if (!in_reasoning_ || piece->ToString().find_first_of(">]") != std::string::npos) in_answer_ = IsAnswerAfter(-1);
+      if (piece->ToString().find_first_of(">]") != std::string::npos) in_answer_ = IsAnswerAfter(-1);
     } catch (...) {
       return xpcom::Result::ErrOutOfMemory;
     }
@@ -71,7 +71,6 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
   XPCOM_METHOD_IMPL(xpcom::Result) Reset() override {
     reply_.clear();
     started_ = false;
-    in_reasoning_ = false;
     in_answer_ = in_answer_at_start_;
     return grammar_->Reset();
   }
@@ -99,9 +98,7 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
     // Not what Finish adds: a header that is not complete would be text then.
     xpcom::ComPtr<xpcom::IBuffer> delta;
     if (xpcom::Failed(parser->AddTokens(Int32Slice(tokens.data(), tokens.size()), delta.Put()))) return true;
-    const std::string json = delta ? delta->ToString() : std::string("{}");
-    if (token < 0) in_reasoning_ = !sdk::GetJsonString(json, "reasoning_content").empty();
-    return !sdk::GetJsonString(json, "content").empty();
+    return delta && !sdk::GetJsonString(delta->ToString(), "content").empty();
   }
 
   const xpcom::ComPtr<IModel> model_;
@@ -111,7 +108,6 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
   const std::vector<int32_t> prompt_;  // its end
   const std::vector<int32_t> probe_;   // a piece of text
   std::vector<int32_t> reply_;         // before the answer
-  bool in_reasoning_ = false;
   const bool in_answer_at_start_;
   bool in_answer_;
   bool started_ = false;  // the grammar has accepted a token
