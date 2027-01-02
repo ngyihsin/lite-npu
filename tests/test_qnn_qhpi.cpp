@@ -257,17 +257,17 @@ TEST_CASE(DynamicQhpiOpPackageMultiSliceAndPrecompute) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
-TEST_CASE(SourceDestructiveInPlaceReuseVsAppWriteSafety) {
+static void SourceDestructiveInPlaceReuseVsAppWriteSafetyOn(BackendKind kind) {
   {
     auto rt = sdk::AcquireRuntime();
     ASSERT_TRUE(rt != nullptr);
     ASSERT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
-    auto qnn = sdk::AcquireQnnBackend(rt.Get(), BackendKind::HexagonHtp);
+    auto qnn = sdk::AcquireQnnBackend(rt.Get(), kind);
     ASSERT_EQ(qnn->LoadOpPackagePlugin(LITENPU_SAMPLE_QHPI_PKG_PATH, {}), xpcom::Result::Ok);
 
     DeviceConfig dcfg{};
     dcfg.transport = HexagonTransportMode::Simulator;
-    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::HexagonHtp, dcfg);
+    auto dev = sdk::CreateDevice(rt.Get(), kind, dcfg);
 
     QnnContextConfig ccfg{};
     ccfg.enable_source_destructive_reuse = true;
@@ -330,6 +330,10 @@ TEST_CASE(SourceDestructiveInPlaceReuseVsAppWriteSafety) {
     }
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(SourceDestructiveInPlaceReuseVsAppWriteSafety) {
+  for (const BackendKind kind : {BackendKind::Cpu, BackendKind::HexagonHtp}) SourceDestructiveInPlaceReuseVsAppWriteSafetyOn(kind);
 }
 
 TEST_CASE(PredicateMatchingAndExclusiveHmxSrmEnforcement) {
@@ -395,12 +399,12 @@ TEST_CASE(PredicateMatchingAndExclusiveHmxSrmEnforcement) {
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
 }
 
-TEST_CASE(HybridGraphAndContextBinaryRoundtripWithoutRePrecompute) {
+static void HybridGraphAndContextBinaryRoundtripWithoutRePrecomputeOn(BackendKind kind) {
   {
     auto rt = sdk::AcquireRuntime();
     ASSERT_TRUE(rt != nullptr);
     ASSERT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
-    auto qnn = sdk::AcquireQnnBackend(rt.Get(), BackendKind::HexagonHtp);
+    auto qnn = sdk::AcquireQnnBackend(rt.Get(), kind);
     ASSERT_EQ(qnn->LoadOpPackagePlugin(LITENPU_SAMPLE_QHPI_PKG_PATH, {}), xpcom::Result::Ok);
 
     std::atomic<int> precompute_calls{0};
@@ -410,7 +414,7 @@ TEST_CASE(HybridGraphAndContextBinaryRoundtripWithoutRePrecompute) {
 
     DeviceConfig dcfg{};
     dcfg.transport = HexagonTransportMode::Simulator;
-    auto dev = sdk::CreateDevice(rt.Get(), BackendKind::HexagonHtp, dcfg);
+    auto dev = sdk::CreateDevice(rt.Get(), kind, dcfg);
 
     QnnContextConfig ccfg{};
     ccfg.enable_fusion = true;
@@ -497,6 +501,10 @@ TEST_CASE(HybridGraphAndContextBinaryRoundtripWithoutRePrecompute) {
     }
   }
   EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
+TEST_CASE(HybridGraphAndContextBinaryRoundtripWithoutRePrecompute) {
+  for (const BackendKind kind : {BackendKind::Cpu, BackendKind::HexagonHtp}) HybridGraphAndContextBinaryRoundtripWithoutRePrecomputeOn(kind);
 }
 
 TEST_CASE(RegisterMemoryDmaFdZeroCopy) {

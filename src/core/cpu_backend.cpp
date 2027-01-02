@@ -9,13 +9,12 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <unordered_map>
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
 #include "core/biased_attention_graph.hpp"
-#include "core/graph_memory.hpp"
 #include "core/recurrent_graph.hpp"
+#include "core/result_memory.hpp"
 #include "core/thread_pool.hpp"
 #include "qnn/qnn_engine.hpp"
 #include "xpcom/implements.hpp"
@@ -32,12 +31,6 @@ void CopyCString(char* dst, size_t dst_size, const char* src) noexcept {
     std::memcpy(dst, src, n);
   }
   dst[n] = '\0';
-}
-
-// The number of references to an object.
-uint32_t CountReferences(xpcom::ISupports* object) noexcept {
-  object->AddRef();
-  return object->Release();
 }
 
 class CpuBuffer final : public xpcom::Implements<CpuBuffer, IDeviceBuffer> {
@@ -803,12 +796,10 @@ class CpuComputeGraph final
       KernelTensorView dst_views[HTP_MAX_OP_OUTPUTS]{};
 
       for (size_t i = 0; i < node.srcs.size(); ++i) {
-        // SetRows writes to its first input.
-        const bool writable = node.desc.opcode == HTP_OP_SET_ROWS && i == 0u;
-        XPCOM_TRY(MakeView(node.srcs[i].Get(), writable, operand_memory_[operand++], src_views[i]));
+        XPCOM_TRY(MakeView(node.srcs[i].Get(), operand_memory_[operand++], src_views[i]));
       }
       for (size_t i = 0; i < node.dsts.size(); ++i) {
-        XPCOM_TRY(MakeView(node.dsts[i].Get(), true, operand_memory_[operand++], dst_views[i]));
+        XPCOM_TRY(MakeView(node.dsts[i].Get(), operand_memory_[operand++], dst_views[i]));
       }
 
       FillUnused(n, &MemoryUse::first_use);
@@ -871,18 +862,20 @@ class CpuComputeGraph final
     compiled_ = false;
   }
 
-  // memory is that of the buffer, if the graph knows it.
-  static xpcom::Result MakeView(ITensor* t, bool writable, uint8_t* memory, KernelTensorView& out) {
+  // memory is that of the buffer.
+  static xpcom::Result MakeView(ITensor* t, uint8_t* memory, KernelTensorView& out) {
     TensorDesc desc{};
     XPCOM_TRY(t->GetDesc(&desc));
-    if (memory == nullptr) {
-      xpcom::ComPtr<IDeviceBuffer> buf;
-      XPCOM_TRY(t->GetBuffer(buf.Put()));
-      void* ptr = nullptr;
-      XPCOM_TRY(writable ? buf->MapMutable(&ptr) : buf->MapReadOnly(&ptr));
-      memory = static_cast<uint8_t*>(ptr);
-    }
     out = KernelTensorView::FromDesc(memory != nullptr ? (memory + desc.byte_offset) : nullptr, desc);
+    return xpcom::Result::Ok;
+  }
+
+  static xpcom::Result MapTensor(ITensor* t, bool writable, uint8_t** out) {
+    xpcom::ComPtr<IDeviceBuffer> buffer;
+    XPCOM_TRY(t->GetBuffer(buffer.Put()));
+    void* memory = nullptr;
+    XPCOM_TRY(writable ? buffer->MapMutable(&memory) : buffer->MapReadOnly(&memory));
+    *out = static_cast<uint8_t*>(memory);
     return xpcom::Result::Ok;
   }
 
@@ -896,93 +889,42 @@ class CpuComputeGraph final
   }
 
   xpcom::Result PlanMemory() {
-    constexpr size_t kNone = SIZE_MAX;
-    struct Place {
-      MemoryUse use;
-      uint32_t n_tensors = 0;  // of the graph, on this buffer
-      bool used = false;
-      bool shared = true;
-      uint8_t* memory = nullptr;
-    };
-    struct TensorUse {
-      uint32_t n_references = 0;  // from the operations
-      size_t result = SIZE_MAX;
-    };
-    std::vector<Place> results(results_.size());
-    std::unordered_map<const IDeviceBuffer*, size_t> index_of;
-    index_of.reserve(results_.size());
-    for (size_t r = 0; r < results_.size(); ++r) {
-      size_t byte_size = 0;
-      XPCOM_TRY(results_[r]->GetByteSize(&byte_size));
-      results[r].use.byte_size = byte_size;
-      index_of.emplace(results_[r].Get(), r);
-    }
-
-    std::unordered_map<ITensor*, TensorUse> tensors;
-    tensors.reserve(results_.size() * 2u);
-    std::vector<size_t> operand_results;
-    for (size_t n = 0; n < nodes_.size(); ++n) {
-      for (const auto* list : {&nodes_[n].srcs, &nodes_[n].dsts}) {
-        for (const auto& tensor : *list) {
-          const auto [at, is_new] = tensors.try_emplace(tensor.Get());
-          TensorUse& t = at->second;
-          ++t.n_references;
-          if (is_new) {
-            xpcom::ComPtr<IDeviceBuffer> buffer;
-            XPCOM_TRY(tensor->GetBuffer(buffer.Put()));
-            if (const auto found = index_of.find(buffer.Get()); found != index_of.end()) {
-              t.result = found->second;
-              ++results[t.result].n_tensors;
-            }
-          }
-          operand_results.push_back(t.result);
-          if (t.result == kNone) continue;
-          Place& r = results[t.result];
-          if (!r.used) r.use.first_use = n;
-          r.used = true;
-          r.use.last_use = n;
-        }
-      }
-    }
-    // Nobody can get a tensor from a graph, so nobody can gain a reference after this.
-    for (const auto& [tensor, t] : tensors) {
-      if (t.result != kNone && CountReferences(tensor) != t.n_references) results[t.result].shared = false;
-    }
-    shared_.clear();
-    std::vector<size_t> shared_results;
-    for (size_t r = 0; r < results.size(); ++r) {
-      if (!results[r].used) continue;
-      if (results[r].shared && !results_[r]->IsExposed() &&
-          CountReferences(results_[r].Get()) == results[r].n_tensors + 1u) {
-        shared_.push_back(results[r].use);
-        shared_results.push_back(r);
-      } else {
-        results[r].memory = results_[r]->Memory();
-      }
-    }
-    const size_t byte_size = PlaceMemory(shared_);
-    if (byte_size > arena_size_) {
+    ResultPlan plan;
+    XPCOM_TRY(PlanResults(nodes_, {}, results_, plan));
+    if (plan.shared_size > arena_size_) {
       arena_.reset();
       arena_size_ = 0;
-      arena_.reset(new uint8_t[byte_size]);
-      arena_size_ = byte_size;
+      arena_.reset(new uint8_t[plan.shared_size]);
+      arena_size_ = plan.shared_size;
     }
-    for (size_t i = 0; i < shared_.size(); ++i) results[shared_results[i]].memory = arena_.get() + shared_[i].offset;
-    operand_memory_.resize(operand_results.size());
-    for (size_t i = 0; i < operand_results.size(); ++i) {
-      operand_memory_[i] = operand_results[i] != kNone ? results[operand_results[i]].memory : nullptr;
+    shared_.clear();
+    std::vector<uint8_t*> memory(plan.results.size());
+    for (size_t r = 0; r < memory.size(); ++r) {
+      const auto& result = plan.results[r];
+      if (!result.used) continue;
+      memory[r] = result.shared ? arena_.get() + result.use.offset : results_[r]->Memory();
+      if (result.shared) shared_.push_back(result.use);
+    }
+    operand_memory_.assign(plan.operands.size(), nullptr);
+    size_t operand = 0;
+    for (const Node& node : nodes_) {
+      for (size_t i = 0; i < node.srcs.size() + node.dsts.size(); ++i, ++operand) {
+        const bool is_input = i < node.srcs.size();
+        ITensor* tensor = is_input ? node.srcs[i].Get() : node.dsts[i - node.srcs.size()].Get();
+        // SetRows writes to its first input.
+        const bool writable = !is_input || (node.desc.opcode == HTP_OP_SET_ROWS && i == 0u);
+        if (plan.operands[operand] != ResultPlan::kNone) {
+          operand_memory_[operand] = memory[plan.operands[operand]];
+        } else {
+          XPCOM_TRY(MapTensor(tensor, writable, &operand_memory_[operand]));
+        }
+      }
     }
     return xpcom::Result::Ok;
   }
 
-  // For tests: fills shared memory with NaN before its first and after its last use. Errors in the plan, and operations
-  // that do not write all of their result, then change what the graph computes.
   void FillUnused(size_t node, size_t MemoryUse::*when) noexcept {
-    static const bool enabled = [] {
-      const char* env = std::getenv("LITENPU_FILL_UNUSED_MEMORY");
-      return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-    }();
-    if (!enabled) return;
+    if (!FillsUnusedMemory()) return;
     for (const MemoryUse& use : shared_) {
       if (use.*when == node && use.byte_size != 0u) std::memset(arena_.get() + use.offset, 0xff, use.byte_size);
     }
@@ -993,8 +935,8 @@ class CpuComputeGraph final
   std::vector<Node> nodes_;
   std::vector<xpcom::ComPtr<CpuBuffer>> results_;  // the buffers from CreateResult
   // From AssignMemory:
-  std::vector<MemoryUse> shared_;        // the places in the arena
-  std::vector<uint8_t*> operand_memory_;  // for each input and output of each operation, or null for the buffer's own
+  std::vector<MemoryUse> shared_;         // the places in the arena
+  std::vector<uint8_t*> operand_memory_;  // for each input and output of each operation
   std::unique_ptr<uint8_t[]> arena_;
   size_t arena_size_ = 0;
   bool compiled_ = false;
