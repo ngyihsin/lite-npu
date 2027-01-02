@@ -13,6 +13,7 @@ include(FetchContent)
 option(LITENPU_BUILD_SHARED "Build litenpu as a shared library" ON)
 option(LITENPU_BUILD_TESTS "Build lite-npu unit and integration tests" ${PROJECT_IS_TOP_LEVEL})
 option(LITENPU_BUILD_EXAMPLES "Build lite-npu CLI example" ${PROJECT_IS_TOP_LEVEL})
+option(LITENPU_BUILD_SERVER "Build litenpu_server, an HTTP server" ${PROJECT_IS_TOP_LEVEL})
 option(LITENPU_BUILD_HEXAGON_SKEL "Build Hexagon DSP skeleton (requires HEXAGON_SDK_ROOT)" OFF)
 
 # On Windows, place all DLLs (including fetched xpcom.dll) and executables in one directory
@@ -395,6 +396,50 @@ if(LITENPU_BUILD_EXAMPLES)
 endif()
 
 # ---------------------------------------------------------------------------
+# HTTP server (like llama-server)
+# ---------------------------------------------------------------------------
+if(LITENPU_BUILD_SERVER)
+  find_package(Threads REQUIRED)
+  add_library(litenpu_httplib INTERFACE)
+  target_include_directories(litenpu_httplib SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib")
+  target_compile_definitions(litenpu_httplib INTERFACE
+    CPPHTTPLIB_LISTEN_BACKLOG=512
+    CPPHTTPLIB_REQUEST_URI_MAX_LENGTH=8192
+  )
+  target_link_libraries(litenpu_httplib INTERFACE Threads::Threads)
+  if(WIN32)
+    target_compile_definitions(litenpu_httplib INTERFACE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(litenpu_httplib INTERFACE ws2_32)
+  endif()
+
+  # A library, so that the tests can use it too.
+  add_library(litenpu_server_core STATIC
+    examples/server/api.cpp
+    examples/server/http_server.cpp
+    examples/server/scheduler.cpp
+    src/llm/json.cpp
+  )
+  target_include_directories(litenpu_server_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_link_libraries(litenpu_server_core PUBLIC litenpu::litenpu PRIVATE litenpu_httplib)
+  add_executable(litenpu_server examples/server/litenpu_server.cpp)
+  target_link_libraries(litenpu_server PRIVATE litenpu_server_core)
+  target_compile_definitions(litenpu_server PRIVATE
+    LITENPU_HEXAGON_PLUGIN_PATH="$<TARGET_FILE:litenpu_hexagon_plugin>"
+  )
+  add_dependencies(litenpu_server litenpu_hexagon_plugin)
+  foreach(target litenpu_server_core litenpu_server)
+    if(MSVC)
+      target_compile_options(${target} PRIVATE /W4 /bigobj)
+    else()
+      target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+  endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
 # CTest Unit & Integration Tests
 # ---------------------------------------------------------------------------
 if(LITENPU_BUILD_TESTS)
@@ -489,6 +534,14 @@ if(LITENPU_BUILD_TESTS)
     target_include_directories(test_perplexity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/examples")
     target_compile_definitions(test_perplexity PRIVATE LITENPU_PERPLEXITY_PATH="$<TARGET_FILE:litenpu_perplexity>")
     add_dependencies(test_perplexity litenpu_perplexity)
+  endif()
+
+  if(LITENPU_BUILD_SERVER)
+    litenpu_add_test(test_server tests/test_server.cpp)
+    target_link_libraries(test_server PRIVATE litenpu_server_core litenpu_httplib litenpu_gguf_tools)
+    target_compile_definitions(test_server PRIVATE LITENPU_SERVER_PATH="$<TARGET_FILE:litenpu_server>")
+    add_dependencies(test_server litenpu_server)
+    set_tests_properties(test_server PROPERTIES TIMEOUT 300)  # slow with a sanitizer
   endif()
 
   add_executable(test_quantize tests/test_quantize.cpp)

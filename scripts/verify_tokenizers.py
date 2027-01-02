@@ -25,6 +25,11 @@ PIECES = ["'s", "'LL", "'", " ", "  ", "     ", "\n", "\n\n", "\r\n", "\t", "\u0
           "\u0915\u094d\u0937", "(", "[", "\\", "-", "^", "|", "\u0416\u0438", "\u0627\u0644", "na\u00efve"]
 
 
+# llama.cpp takes any token that ends a turn if there are several, so these are fixed.
+END_OF_TURN = {"ggml-vocab-qwen2": 151645, "ggml-vocab-llama-bpe": 128009, "ggml-vocab-phi-3": 32007,
+               "ggml-vocab-deepseek-coder": 32014, "ggml-vocab-gemma-4": 106}
+
+
 def long_text(control: bool) -> str:
     """Files of this repository, then random mixtures of pieces and characters."""
     rng = random.Random(13)
@@ -46,7 +51,10 @@ def special_tokens_match(args: argparse.Namespace, vocabulary: pathlib.Path) -> 
     expected = set(re.findall(r": (BOS|EOS|SEP|PAD|FIM PRE|FIM SUF|FIM MID|FIM REP|FIM SEP|EOG) token += (\d+) ", log))
     out = subprocess.run([args.test_tokenizer, "--special", vocabulary], check=True, stdout=subprocess.PIPE, text=True)
     found = {tuple(line.rsplit(" ", 1)) for line in out.stdout.splitlines()}
-    # If there are several that end a turn, llama.cpp takes any of them.
+    end_of_turn = END_OF_TURN.get(vocabulary.stem)
+    if end_of_turn is not None and ("EOT", str(end_of_turn)) not in found:
+        print(f"{vocabulary}: the token that ends a turn is not {end_of_turn}")
+        return False
     found = {pair for pair in found if pair[0] != "EOT"}
     # BERT ends texts with its separator. If the file does not say so, only lite-npu also calls that the end token.
     if not any(name == "EOS" for name, _ in expected):

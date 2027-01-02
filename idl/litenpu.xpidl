@@ -425,7 +425,7 @@ interface ISamplerFactoryExt : ISupports {
 /// Extension interface queried via QueryInterface on IInferenceContext. Evaluates several texts at once.
 ///
 /// A sequence is a text of its own. All sequences of a context share the max_seq_len cells of its KV cache, and
-/// ContextExParams::max_sequences says how many there can be. Each token gets exactly the same logits as in a context
+/// ContextExParams::max_sequences says how many there can be, and max_sequence_tokens how long they can get. Each token gets exactly the same logits as in a context
 /// of its own.
 ///
 /// Ranges of positions are half open: p0 belongs to the range and p1 does not. p0 < 0 means from the start, and

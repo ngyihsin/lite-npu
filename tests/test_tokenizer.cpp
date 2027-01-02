@@ -393,6 +393,9 @@ TEST_CASE(SpecialTokens) {
   EXPECT_EQ(find({"<|end_of_text|>", "<|eot_id|>"}, Kind::EndOfTurn), "<|eot_id|>");
   EXPECT_EQ(find({"<|end|>", "<|endoftext|>"}, Kind::EndOfTurn), "<|end|>");
   EXPECT_EQ(find({"<|end|>", "<|return|>", "<|call|>"}, Kind::EndOfTurn), "<|return|>");
+  for (const char* name : {"<|eot|>", "<|ifm|im_end|>", "[e~["}) {
+    EXPECT_EQ(find({"<|end_of_text|>", name}, Kind::EndOfTurn), name);
+  }
   EXPECT_EQ(find({"</s>"}, Kind::EndOfTurn), "");
   // A key goes first, if there is such a token.
   EXPECT_EQ(find({"<|im_end|>"}, Kind::EndOfTurn, "eot_token_id", 3), "$");

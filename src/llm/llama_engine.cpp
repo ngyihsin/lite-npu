@@ -340,7 +340,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     if (tokens.Empty() || tokens.data == nullptr) {
       return xpcom::Result::ErrInvalidArg;
     }
-    if (tokens.length > cells_.FreeCount() ||
+    if (tokens.length > RoomFor(0) ||
         int64_t{cells_.Get(0).End()} + static_cast<int64_t>(tokens.length) > std::numeric_limits<int32_t>::max()) {
       return xpcom::Result::ErrOutOfRange;
     }
@@ -646,7 +646,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
 
   XPCOM_METHOD_IMPL(void) GetDraftTraits(llm::DraftTraits* out_traits) const override {
     *out_traits = MakeDraftTraits(*model_);
-    out_traits->max_seq_len = params_.max_seq_len;
+    out_traits->max_seq_len = SequenceLimit();
     out_traits->max_sequences = params_.max_sequences;
   }
 
@@ -698,7 +698,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
         !std::isfinite(p.presence_penalty) || (p.stop_strings.data == nullptr && p.stop_strings.length != 0)) {
       return xpcom::Result::ErrInvalidArg;
     }
-    if (prompt_tokens.length > params_.max_seq_len) {
+    if (prompt_tokens.length > SequenceLimit()) {
       return xpcom::Result::ErrOutOfRange;
     }
 
@@ -895,6 +895,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       XPCOM_TRY(MakeStateHeader(header.n_tokens, expected));
       if (std::memcmp(&header, &expected, sizeof(header)) != 0) return xpcom::Result::ErrInvalidArg;
       const llm::KvCells::Sequence& old = cells_.Get(0);
+      if (header.n_tokens > SequenceLimit()) return xpcom::Result::ErrOutOfRange;
       if (header.n_tokens > cells_.FreeCount() + cells_.CountOwn(0, 0, old.Size())) return xpcom::Result::ErrOutOfRange;
       const uint8_t* at = state.data + sizeof(header);
       uint32_t n_window = 0;
@@ -1089,6 +1090,18 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   bool IsSequence(int32_t seq) const noexcept {
     return seq >= 0 && static_cast<uint32_t>(seq) < params_.max_sequences;
   }
+  uint32_t SequenceLimit() const noexcept {
+    return params_.max_sequence_tokens != 0u ? params_.max_sequence_tokens : params_.max_seq_len;
+  }
+  bool IsTooLong(int64_t end) const noexcept {
+    return params_.max_sequence_tokens != 0u && end > int64_t{params_.max_sequence_tokens};
+  }
+  // How many tokens can follow in a sequence.
+  size_t RoomFor(size_t seq) const noexcept {
+    if (params_.max_sequence_tokens == 0u) return cells_.FreeCount();
+    const int64_t left = int64_t{params_.max_sequence_tokens} - cells_.Get(seq).End();
+    return std::min(cells_.FreeCount(), static_cast<size_t>(std::max<int64_t>(left, 0)));
+  }
   static constexpr int64_t kEnd = std::numeric_limits<int32_t>::max();  // behind all positions
   static int64_t RangeEnd(int32_t p1) noexcept { return p1 < 0 ? kEnd : p1; }
   const float* BatchLogits(int32_t row) const noexcept {
@@ -1127,6 +1140,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     batch.resize(d.n_tokens);
     texts.resize(params_.max_sequences);
     std::vector<int64_t> next(texts.size(), -1);  // position, or -1 if it can be any
+    bool fits = d.n_tokens <= cells_.FreeCount();
     for (size_t i = 0; i < next.size(); ++i) {
       const llm::KvCells::Sequence& s = cells_.Get(first_seq + i);
       if (s.Size() > 0u) next[i] = s.End();
@@ -1145,12 +1159,13 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
       }
       t.position = static_cast<int32_t>(position);
       expected = position + 1;
+      fits = fits && !IsTooLong(expected);
       TextRange& text = texts[static_cast<size_t>(seq)];
       if (text.first < 0) text.first = static_cast<int32_t>(i);
       text.last = static_cast<int32_t>(i);
       ++text.count;
     }
-    return d.n_tokens > cells_.FreeCount() ? xpcom::Result::ErrOutOfRange : xpcom::Result::Ok;
+    return fits ? xpcom::Result::Ok : xpcom::Result::ErrOutOfRange;
   }
 
   // Evaluates checked tokens, for which there are enough free cells. No sequence changes if this fails.
@@ -2133,6 +2148,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     const llm::KvCells::Sequence& s = cells_.Get(seq);
     const int64_t moved_begin = s.positions[s.CountBefore(begin)] + distance;
     const int64_t moved_end = s.positions[s.CountBefore(end) - 1u] + distance + 1;
+    if (distance > 0 && IsTooLong(moved_end)) return xpcom::Result::ErrOutOfRange;
     if (small_window_) {
       llm::KvCells window_cells = window_cells_;
       const llm::KvCells::Sequence& w = window_cells.Get(seq);
@@ -2211,7 +2227,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
     return (UsesLongRope() ? model_->long_rope_freqs : model_->rope_freqs).Get();
   }
   bool UsesLongRope() const noexcept {
-    return model_->long_rope_freqs && params_.max_seq_len > model_->original_context;
+    return model_->long_rope_freqs && SequenceLimit() > model_->original_context;
   }
 
   xpcom::Result ApplyRoPE(IComputeGraph* graph,
@@ -2335,8 +2351,8 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
   xpcom::Result AskDrafter(Speculation& s, size_t limit) {
     s.draft.clear();
     // The last token of the text needs one itself. A shift may not have freed any, if other sequences share its cells.
-    if (cells_.FreeCount() == 0u) return xpcom::Result::ErrOutOfRange;
-    limit = std::min({limit, size_t{s.length.Get()}, MaxDraft(), cells_.FreeCount() - 1u});
+    if (RoomFor(0) == 0u) return xpcom::Result::ErrOutOfRange;
+    limit = std::min({limit, size_t{s.length.Get()}, MaxDraft(), RoomFor(0) - 1u});
     if (limit == 0u || limit < s.params.draft_min) return xpcom::Result::Ok;
     s.draft.resize(limit);
     DraftRequest request{};
@@ -2449,7 +2465,7 @@ class LlamaContextImpl final : public xpcom::Implements<LlamaContextImpl, IInfer
           }
           XPCOM_TRY(DropDraft(s));
         }
-        if (cells_.FreeCount() == 0u) {
+        if (RoomFor(0) == 0u) {
           const uint32_t pos = Position();
           const uint32_t discard = shift_keep && *shift_keep < pos ? (pos - *shift_keep + 1u) / 2u : 0u;
           if (discard == 0u || IsRecurrent()) break;
@@ -2677,6 +2693,7 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
       return xpcom::Result::ErrInvalidArg;
     }
     if (p.max_sequences == 0u || p.max_sequences > 1024u) return xpcom::Result::ErrInvalidArg;
+    if (p.max_sequence_tokens > p.max_seq_len) return xpcom::Result::ErrInvalidArg;
     auto ctx = xpcom::MakeCom<LlamaContextImpl>(data_, p);
     XPCOM_TRY(ctx->InitKvCache());
     return ctx->QueryInterface(xpcom::InterfaceId<IInferenceContext>(),

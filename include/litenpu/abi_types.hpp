@@ -614,9 +614,13 @@ struct ContextExParams {
   // smaller than max_seq_len, or without a limit for the chunks.
   uint32_t small_window_cache = 0;
   uint32_t reserved = 0;
+  // How long each sequence can get, at most max_seq_len; more is ErrOutOfRange. 0 = only the cells limit it. Set this if
+  // several texts share a context: some models use other RoPE factors for long texts, and go by this length.
+  uint32_t max_sequence_tokens = 0;
 };
 static_assert(std::is_standard_layout_v<ContextExParams> && std::is_trivially_copyable_v<ContextExParams>);
-static_assert(offsetof(ContextExParams, max_sequences) == 24 && sizeof(ContextExParams) == 40);
+static_assert(offsetof(ContextExParams, max_sequences) == 24 && offsetof(ContextExParams, max_sequence_tokens) == 40 &&
+              sizeof(ContextExParams) == 44);
 
 // Tokens for IBatchEvalExt::EvalBatch. Each pointer is to n_tokens values, or null.
 struct BatchDesc {

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "failing_device.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 #include "llm/kv_cells.hpp"
@@ -19,6 +20,7 @@
 #include "test_harness.hpp"
 
 using namespace litenpu;
+using litenpu_test::FailingDevice;
 using xpcom::Result;
 
 namespace {
@@ -49,32 +51,6 @@ struct Model {
     model = sdk::LoadModelFromMemory(rt.Get(), dev.Get(), xpcom::ByteSlice(gguf.data(), gguf.size()));
     EXPECT_TRUE(model != nullptr);
   }
-};
-
-// A CPU device that stops making graphs after a while.
-class FailingDevice : public xpcom::Implements<FailingDevice, INpuDevice> {
- public:
-  explicit FailingDevice(INpuDevice* device) : device_(device) {}
-  int graphs_left = 1000;
-
-  XPCOM_METHOD_IMPL(Result) GetDeviceInfo(DeviceInfo* out_info) const override {
-    return device_->GetDeviceInfo(out_info);
-  }
-  XPCOM_METHOD_IMPL(Result) AllocateBuffer(size_t byte_size, uint32_t flags, IDeviceBuffer** out_buffer) override {
-    return device_->AllocateBuffer(byte_size, flags, out_buffer);
-  }
-  XPCOM_METHOD_IMPL(Result) CreateTensor(TensorDesc desc, IDeviceBuffer* buffer, ITensor** out_tensor) override {
-    return device_->CreateTensor(desc, buffer, out_tensor);
-  }
-  XPCOM_METHOD_IMPL(Result) CreateGraph(IComputeGraph** out_graph) override {
-    if (graphs_left == 0) return Result::ErrFailure;
-    --graphs_left;
-    return device_->CreateGraph(out_graph);
-  }
-  XPCOM_METHOD_IMPL(Result) Synchronize() override { return device_->Synchronize(); }
-
- private:
-  xpcom::ComPtr<INpuDevice> device_;
 };
 
 struct Context {
@@ -1555,6 +1531,101 @@ TEST_CASE(LayerNormAndGeluFollowTheirFormulas) {
     }
   }
   EXPECT_EQ(ShutdownRuntime(), Result::Ok);
+}
+
+TEST_CASE(SequencesHaveALimitOfTheirOwn) {
+  // The factors for long texts go by the limit, and not by the cells that all sequences share.
+  llm::SyntheticLlamaConfig cfg;
+  cfg.architecture = "phi3";
+  const uint32_t n_rot = cfg.n_embd / cfg.n_heads / 2u;
+  cfg.short_rope_factors.assign(n_rot, 1.0f);
+  for (uint32_t i = 0; i < n_rot; ++i) cfg.long_rope_factors.push_back(2.0f + static_cast<float>(i));
+  cfg.original_context_length = 16;
+  Model m(BackendKind::Cpu, cfg);
+  const auto create = [&](uint32_t cells, uint32_t sequences, uint32_t limit, Result expected = Result::Ok) {
+    ContextExParams params{};
+    params.max_seq_len = cells;
+    params.max_sequences = sequences;
+    params.max_sequence_tokens = limit;
+    Result hr = Result::ErrFailure;
+    auto ctx = sdk::CreateContextEx(m.model.Get(), params, &hr);
+    EXPECT_EQ(hr, expected);
+    return ctx;
+  };
+  std::vector<int32_t> text;
+  for (int32_t i = 0; i < 16; ++i) text.push_back(i * 3 + 1);
+  const Int32Slice slice(text.data(), text.size());
+  ModelInfo info{};
+  ASSERT_EQ(m.model->GetModelInfo(&info), Result::Ok);
+  const auto logits_of = [&](IInferenceContext* ctx) {
+    std::vector<float> logits(info.vocab_size);
+    EXPECT_EQ(ctx->ResetKvCache(), Result::Ok);
+    EXPECT_EQ(ctx->EvalTokens(slice), Result::Ok);
+    EXPECT_EQ(ctx->GetLogits(MutableFloatSlice(logits.data(), logits.size())), Result::Ok);
+    return logits;
+  };
+  auto shared = create(64, 4, 16);
+  ASSERT_TRUE(shared != nullptr);
+  const auto expected = logits_of(create(16, 1, 0).Get());
+  EXPECT_TRUE(logits_of(shared.Get()) == expected);
+  EXPECT_TRUE(logits_of(create(64, 4, 0).Get()) != expected);
+  EXPECT_TRUE(logits_of(create(64, 4, 17).Get()) != expected);
+  create(64, 4, 64);
+  create(64, 4, 65, Result::ErrInvalidArg);
+
+  // The text in sequence 0 is as long as it can be, but there are free cells for others.
+  auto batch = xpcom::QueryInterface<IBatchEvalExt>(shared.Get());
+  auto cache = xpcom::QueryInterface<IKvCacheExt>(shared.Get());
+  const int32_t token = 5;
+  EXPECT_EQ(shared->EvalTokens(Int32Slice(&token, 1)), Result::ErrOutOfRange);
+  sdk::Batch more;
+  for (const int32_t id : text) more.Add(id, 1);
+  BatchDesc d = more.Get();
+  EXPECT_EQ(batch->EvalBatch(&d), Result::Ok);
+  for (const int32_t seq : {0, 1}) {
+    more.Clear();
+    more.Add(token, 2);
+    more.Add(token, seq);
+    d = more.Get();
+    EXPECT_EQ(batch->EvalBatch(&d), Result::ErrOutOfRange);
+  }
+  uint32_t length = 9;
+  EXPECT_EQ(batch->GetSeqLength(2, &length), Result::Ok);
+  EXPECT_EQ(length, 0u);
+  more.Clear();
+  more.Add(token, 2, false, 16);  // a text can start anywhere, but not behind the limit
+  d = more.Get();
+  EXPECT_EQ(batch->EvalBatch(&d), Result::ErrOutOfRange);
+  EXPECT_EQ(batch->SeqShift(1, 0, -1, 1), Result::ErrOutOfRange);
+  EXPECT_EQ(batch->SeqRemove(1, 14, -1), Result::Ok);
+  EXPECT_EQ(batch->SeqShift(1, 0, -1, 2), Result::Ok);
+  EXPECT_EQ(batch->SeqShift(1, 0, -1, 1), Result::ErrOutOfRange);
+
+  // A longer state of another context does not fit, and generation ends at the limit or shifts the text.
+  auto big = create(16, 1, 0);
+  ASSERT_EQ(big->EvalTokens(slice), Result::Ok);
+  xpcom::ComPtr<xpcom::IBuffer> state;
+  ASSERT_EQ(xpcom::QueryInterface<IKvCacheExt>(big.Get())->SaveState(state.Put()), Result::Ok);
+  const xpcom::ByteSlice bytes(state->Data(), state->Size());
+  EXPECT_EQ(cache->LoadState(bytes), Result::Ok);
+  EXPECT_EQ(xpcom::QueryInterface<IKvCacheExt>(create(64, 4, 15).Get())->LoadState(bytes), Result::ErrOutOfRange);
+  for (const uint32_t shift : {0u, 1u}) {
+    GenerationExParams params{};
+    params.max_new_tokens = 24;
+    params.stop_token_id = 1000;
+    params.context_shift = shift;
+    std::string out, same;
+    GenerationStats stats{}, same_stats{};
+    const std::vector<int32_t> prompt(text.begin(), text.begin() + 12);
+    EXPECT_EQ(sdk::GenerateExWithCallback(shared.Get(), prompt, params, [](int32_t, xpcom::StringView) {}, out, &stats), Result::Ok);
+    EXPECT_EQ(sdk::GenerateExWithCallback(big.Get(), prompt, params, [](int32_t, xpcom::StringView) {}, same, &same_stats), Result::Ok);
+    EXPECT_EQ(stats.generated_tokens, same_stats.generated_tokens);
+    EXPECT_EQ(out, same);
+  }
+  const std::vector<int32_t> too_long(17, 3);
+  std::string out;
+  EXPECT_EQ(sdk::GenerateExWithCallback(shared.Get(), too_long, {}, [](int32_t, xpcom::StringView) {}, out),
+            Result::ErrOutOfRange);
 }
 
 TEST_CASE(EvalTokensStopsAtTheLastPosition) {

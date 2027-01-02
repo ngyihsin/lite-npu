@@ -59,6 +59,9 @@ ctest --test-dir build --output-on-failure
 ./build/litenpu_cli --model /path/to/model-instruct.gguf --backend cpu --chat \
   --system "Answer briefly." --temp 0.7 --min-p 0.05 --ctx-len 4096
 
+# Serve a model over HTTP, with the API of OpenAI
+./build/litenpu_server -m /path/to/model.gguf --port 8080
+
 # Make a model smaller: convert an F16, BF16 or F32 GGUF file to Q4_K_M (--help lists the types)
 ./build/litenpu_quantize /path/to/model-f16.gguf /path/to/model-q4_k_m.gguf Q4_K_M
 # Small types lose less quality with an importance matrix, which llama-imatrix from llama.cpp makes from a sample text
@@ -401,6 +404,48 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
 - **Callbacks** must not read or change the KV cache: it can have drafted tokens that are not accepted yet.
 - **Not supported:** Mamba and RWKV, which can't take tokens back, and encoders. They fail with `ErrNotImplemented`.
 - **After a context shift**, a draft model reads the text that is left again, which takes a moment.
+
+### HTTP server
+`litenpu_server` answers several requests at once, in the form of OpenAI's API and `llama-server`:
+
+```bash
+# 4 replies at once (-np), each with up to 16384 / 4 tokens for its prompt and reply
+./build/litenpu_server -m model.gguf --port 8080 -np 4 -c 16384
+
+curl http://localhost:8080/v1/completions -H "Content-Type: application/json" \
+  -d '{"prompt": "The capital of France is", "max_tokens": 16, "stream": true}'
+```
+
+| Endpoint | |
+| :--- | :--- |
+| `GET /health` | status 200 when the model is loaded, and 503 before |
+| `GET /v1/models` | the name of the model and its limits |
+| `POST /v1/completions` | continues a text, a list of tokens, or a list of these |
+| `POST /tokenize`, `POST /detokenize` | as in `llama-server` |
+
+Chats (`/v1/chat/completions`), embeddings and metrics are not there yet ([#16](https://github.com/ngyihsin/lite-npu/issues/16)).
+
+- **Sampling:** the names are those of `llama-server`, such as `temperature`, `top_k`, `min_p`, `repeat_penalty`, `seed`,
+  `logit_bias` and `ignore_eos`. Fields that the server does not know are ignored. Those that it knows but can't do, such as
+  `n` above 1, are an error.
+- **Memory** is reserved at the start and divided equally, so a reply never ends early because of others. A prompt that does
+  not fit is an error. The cache is `f16` by default; see `--kv-type`.
+- **Prompt cache:** the text of a finished reply stays until its place is needed. A request that starts in the same way only
+  evaluates the rest. Mamba and RWKV can only go on from the end of such a text.
+- **More requests** than places wait, up to `--max-queue`. After that, they get status 503.
+- **If a client leaves,** its reply ends with the next step.
+
+**Security**
+
+- It only listens on 127.0.0.1 unless `--host` says otherwise. Then use `--api-key-file` or the variable `LITENPU_API_KEY`:
+  without a key, everyone who can reach the server can use it. Clients send `Authorization: Bearer <key>`.
+- **Websites can't use it,** unlike `llama-server`. Otherwise any page in your browser could. Allow those that should with
+  `--cors-origins https://example.com,http://localhost:3000`. The same goes for a proxy that passes on its own name as `Host`.
+- There is no HTTPS. For other networks, put a proxy in front of it that has.
+- `--max-body-mb`, `--max-queue` and `--timeout` limit what a client can take up.
+
+CMake leaves the server and its bundled [cpp-httplib](third_party/cpp-httplib/README.md) out with `-DLITENPU_BUILD_SERVER=OFF`,
+which is the default if lite-npu is part of another project.
 
 ### Measuring speed
 `litenpu_bench` measures how fast a model reads a prompt (`pp`) and writes text (`tg`), like `llama-bench`:
