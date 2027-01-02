@@ -278,6 +278,62 @@ TEST_CASE(FusedOperationsHaveTheShapesOfTheirInputs) {
   }
 }
 
+// The memory of a result has old values of other results, so operations have to write all of it, or refuse.
+TEST_CASE(OperationsWriteTheirWholeResult) {
+  for (const BackendKind kind : kBackends) {
+    for (const uint32_t order : {0u, kRopeFlagNeox}) {
+      for (const uint32_t n_dims : {0u, 3u, 4u}) {
+        Fixture f(kind);
+        ComPtr<ITensor> last;
+        {
+          const auto x = f.Input(Row(5, 1.0f));
+          RoPEParams params{};  // position 0 turns nothing
+          params.n_dims = n_dims | order;
+          ComPtr<ITensor> turned;
+          EXPECT_EQ(f.graph->RoPE(f.Chain(f.Scale(x.Get(), 77.0f), 4).Get(), params, turned.Put()), Result::Ok);
+          turned.Reset();
+          EXPECT_EQ(f.graph->RoPE(x.Get(), params, turned.Put()), Result::Ok);
+          last = f.Scale(turned.Get(), 1.0f);
+        }
+        EXPECT_EQ(f.graph->Compute(), Result::Ok);
+        EXPECT_TRUE(Read(last.Get()) == Row(5, 1.0f));
+      }
+    }
+    const TensorDesc batches = TensorDesc::Make4D(DataType::F32, 4, 1, 1, 2), one = TensorDesc::Make4D(DataType::F32, 4, 1, 1, 1);
+    const auto create = [](Fixture& f, const TensorDesc& desc) {
+      ComPtr<ITensor> out;
+      EXPECT_EQ(f.graph->CreateNodeTensor(desc, out.Put()), Result::Ok);
+      return out;
+    };
+    for (int op = 0; op < 5; ++op) {  // 4 is right
+      Fixture f(kind);
+      ComPtr<ITensor> out;
+      if (op == 0) {
+        EXPECT_EQ(f.graph->RoPE(create(f, batches).Get(), RoPEParams{}, out.Put()), Result::Ok);
+      } else if (op == 1) {
+        EXPECT_EQ(f.graph->SwiGlu(create(f, batches).Get(), create(f, one).Get(), out.Put()), Result::Ok);
+      } else {
+        const auto q = create(f, op == 2 ? batches : one), k = create(f, op == 3 ? batches : one), v = create(f, one);
+        EXPECT_EQ(f.graph->FlashAttention(q.Get(), k.Get(), v.Get(), FlashAttnParams{}, out.Put()), Result::Ok);
+      }
+      EXPECT_TRUE((f.graph->Compute() == Result::Ok) == (op == 4));
+    }
+  }
+}
+
+TEST_CASE(RowsGoIntoAPartOfTheColumns) {
+  for (const BackendKind kind : kBackends) {
+    Fixture f(kind);
+    const auto cache = f.Input(Floats(16), 2), rows = f.Input(Row(8, 1.0f), 2);
+    TensorDesc desc = TensorDesc::Make2D(DataType::F32, 4, 2);
+    desc.nb[1] = desc.nb[2] = desc.nb[3] = 8u * sizeof(float);
+    EXPECT_EQ(f.graph->SetRows(f.View(cache.Get(), desc).Get(), rows.Get(), 0), Result::Ok);
+    EXPECT_EQ(f.graph->Compute(), Result::Ok);
+    const Floats r = Row(8, 1.0f);
+    EXPECT_TRUE(Read(cache.Get()) == (Floats{r[0], r[1], r[2], r[3], 0, 0, 0, 0, r[4], r[5], r[6], r[7], 0, 0, 0, 0}));
+  }
+}
+
 TEST_CASE(TensorsNeedNotKeepTheirBuffer) {
   for (const BackendKind kind : kBackends) {
     Fixture f(kind);

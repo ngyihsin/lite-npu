@@ -290,7 +290,7 @@ HtpStatus ExecSetRows(const KernelTensorView& dst_cache,
   // False for types that can be read but not written, such as Q2_K.
   const auto store_row = [&](const uint8_t* s, uint8_t* d) {
     if (from == to) {
-      std::memcpy(d, s, dst_cache.nb[1]);
+      std::memcpy(d, s, ComputeRowBytes(to, k));
     } else if (from == DataType::F32) {
       return QuantizeRowFromF32(to, reinterpret_cast<const float*>(s), d, k);
     } else {
@@ -514,6 +514,7 @@ HtpStatus ExecSwiGlu(const KernelTensorView& gate,
     return HTP_STATUS_INVAL_PARAMS;
   }
   const size_t n = ElementCount(out);
+  if (ElementCount(gate) < n || ElementCount(up) < n) return HTP_STATUS_INVAL_PARAMS;
   const auto* pg = static_cast<const float*>(gate.data);
   const auto* pu = static_cast<const float*>(up.data);
   auto* po = static_cast<float*>(out.data);
@@ -900,7 +901,7 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
                    uint32_t mode,
                    const KernelTensorView& out) {
   if (x.data == nullptr || out.data == nullptr || x.dtype != DataType::F32 ||
-      out.dtype != DataType::F32) {
+      out.dtype != DataType::F32 || x.ne[3] != 1u || !SameShape(x, out)) {
     return HTP_STATUS_INVAL_PARAMS;
   }
   const uint32_t head_dim = x.ne[0];
@@ -989,9 +990,6 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
           dst[i] = x0 * c - x1 * s;
           dst[i + half] = x0 * s + x1 * c;
         }
-        if ((n_dims & 1u) != 0u) {
-          dst[n_dims - 1u] = src[n_dims - 1u];
-        }
       } else {
         for (uint32_t i = 0; i < half; ++i) {
           const float c = cos_tab[i];
@@ -1002,7 +1000,7 @@ HtpStatus ExecRoPE(const KernelTensorView& x,
           dst[2u * i + 1u] = x0 * s + x1 * c;
         }
       }
-      for (uint32_t i = n_dims; i < head_dim; ++i) {
+      for (uint32_t i = 2u * half; i < head_dim; ++i) {  // also the last one of an odd number of dimensions
         dst[i] = src[i];
       }
     }
@@ -1058,7 +1056,8 @@ bool AttentionFits(const KernelTensorView& q,
   const uint32_t n_kv_heads = k_cache.ne[1];
   return head_dim != 0 && n_heads != 0 && n_kv_heads != 0 && (n_heads % n_kv_heads) == 0 &&
          k_cache.ne[0] == head_dim && v_cache.ne[0] != 0u && v_cache.ne[0] == out.ne[0] && out.ne[1] == n_heads &&
-         out.ne[2] == q.ne[2] && v_cache.ne[1] == n_kv_heads &&
+         out.ne[2] == q.ne[2] && v_cache.ne[1] == n_kv_heads && q.ne[3] == 1u && k_cache.ne[3] == 1u &&
+         v_cache.ne[3] == 1u && out.ne[3] == 1u &&
          DataTypeBlockBytes(k_cache.dtype) != 0u && DataTypeBlockBytes(v_cache.dtype) != 0u &&
          head_dim % DataTypeBlockSize(k_cache.dtype) == 0u && v_cache.ne[0] % DataTypeBlockSize(v_cache.dtype) == 0u &&
          k_cache.dtype != DataType::I32 && v_cache.dtype != DataType::I32;
