@@ -1,5 +1,6 @@
 // /v1/chat/completions and /apply-template.
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -138,7 +139,7 @@ class ChatWriter final : public ReplyWriter {
     for (const char c : text) bytes.array.push_back(Int(static_cast<unsigned char>(c)));
     Json out;
     out.Set("token", Json::String(ToValidUtf8(text)));
-    out.Set("logprob", Number(std::max(logprob, -9999.0f)));  // JSON has no infinity
+    out.Set("logprob", Number(std::isfinite(logprob) ? std::max(logprob, -9999.0f) : -9999.0f));  // JSON has no other
     out.Set("bytes", std::move(bytes));
     return out;
   }
@@ -350,7 +351,7 @@ CompletionRequest Api::ParseChat(const std::string& body) const {
   if (auto grammar = ReadTextGrammar(request)) {
     if (!callable.empty()) Refuse("a grammar or response_format can't be combined with tools, unless tool_choice is none");
     job.grammar = xpcom::MakeCom<ContentGrammar>(model_.Get(), vocabulary_, std::move(grammar), options_.chat_template,
-                                                 job.prompt, ToTokens("x", 0));
+                                                 reply.reasoning_format, job.prompt, ToTokens("x", 0), ToTokens("assistant", 0));
   } else if (!callable.empty()) {
     job.grammar = MakeToolGrammar(chat, reply);
   }

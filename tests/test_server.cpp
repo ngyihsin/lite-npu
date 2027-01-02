@@ -979,6 +979,11 @@ TEST_CASE(RepliesFitASchemaOrGrammar) {
   const Reply yes = PostChat(s, ", \"grammar\": \"root ::= \\\"yes\\\" | \\\"no\\\"\"");
   EXPECT_TRUE(At(Message(yes), {"content"}).string == "yes" || At(Message(yes), {"content"}).string == "no");
 
+  // This model always wants to reason, but then that would be a part of the content.
+  const Reply raw = Post(s, R"({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0, "max_tokens": 200, "logit_bias": {"259": 100}, )"
+                            R"("reasoning_format": "none")" + format(kDaySchema) + "}", kChatPath);
+  EXPECT_TRUE(At(Parse(At(Message(raw), {"content"}).string), {"day"}).integer >= 1);
+
   const Reply strict = Post(s, ChatBody(format(kOddSchema)), kChatPath);
   EXPECT_EQ(strict.status, 400);
   EXPECT_TRUE(strict.Error().find("/properties/day/not") != std::string::npos && strict.Error().find("\"strict\": false") != std::string::npos);
@@ -994,10 +999,11 @@ TEST_CASE(GrammarsBeginWithTheAnswer) {
     for (const char c : text) out.push_back(kFirstByte + static_cast<unsigned char>(c));
     return out;
   };
-  const auto make = [&](std::vector<int32_t> prompt, const char* chat_template = "") {
+  const auto make = [&](std::vector<int32_t> prompt, const char* chat_template = "",
+                        ChatReasoningFormat reasoning = ChatReasoningFormat::Auto) {
     return xpcom::MakeCom<server::ContentGrammar>(s.model.Get(), xpcom::QueryInterface<IVocabularyExt>(s.model.Get()),
-                                                  sdk::CreateGrammar(s.model.Get(), "root ::= \"yes\""), std::string(chat_template),
-                                                  prompt, tokens("x"));
+                                                  sdk::CreateGrammar(s.model.Get(), "root ::= \"yes\""), std::string(chat_template), reasoning,
+                                                  prompt, tokens("x"), std::vector<int32_t>{kAssistant});
   };
   const auto allows = [](ISampler* g, int32_t id) {
     TokenCandidate t{id, 0.0f, 0.0f};
@@ -1024,6 +1030,7 @@ TEST_CASE(GrammarsBeginWithTheAnswer) {
     accept(free.Get(), tokens("no > ]"));
     accept(free.Get(), {kEndThink});
     EXPECT_TRUE(!allows(free.Get(), n) && !allows(free.Get(), end));
+    for (int32_t id = kThink; id <= kAssistant; ++id) EXPECT_TRUE(allows(free.Get(), id) == (id == kThink));
     accept(free.Get(), tokens("yes"));
     EXPECT_TRUE(allows(free.Get(), end) && !allows(free.Get(), kThink) && !allows(free.Get(), y));
     EXPECT_EQ(free->Reset(), xpcom::Result::Ok);
@@ -1040,6 +1047,12 @@ TEST_CASE(GrammarsBeginWithTheAnswer) {
     EXPECT_EQ(open->Reset(), xpcom::Result::Ok);
   }
 
+  // If the reasoning stays in the content, it is a part of the answer.
+  for (const std::vector<int32_t>& prompt : {std::vector<int32_t>{n}, std::vector<int32_t>{n, kThink}}) {
+    auto raw = make(prompt, "", ChatReasoningFormat::None);
+    EXPECT_TRUE(!allows(raw.Get(), kThink) && !allows(raw.Get(), n) && allows(raw.Get(), y));
+  }
+
   // gpt-oss writes a header before each part.
   auto harmony = make({kStart, kAssistant}, "<|start|>assistant<|channel|>analysis<|message|><|end|><|channel|>final<|message|><|channel|>commentary");
   for (int round = 0; round < 2; ++round) {
@@ -1047,7 +1060,11 @@ TEST_CASE(GrammarsBeginWithTheAnswer) {
     accept(harmony.Get(), tokens("analysis"));
     accept(harmony.Get(), {kMessage});
     accept(harmony.Get(), tokens("no"));
-    accept(harmony.Get(), {kEndMessage, kStart, kAssistant, kChannel});
+    accept(harmony.Get(), {kEndMessage});
+    for (const int32_t id : {n, end, kCall, kCall + 2, kMessage}) EXPECT_TRUE(!allows(harmony.Get(), id));
+    accept(harmony.Get(), {kStart});
+    for (const int32_t id : {n, end, kCall}) EXPECT_TRUE(!allows(harmony.Get(), id));
+    accept(harmony.Get(), {kAssistant, kChannel});
     accept(harmony.Get(), tokens("final"));
     accept(harmony.Get(), {kMessage});
     EXPECT_TRUE(!allows(harmony.Get(), n) && !allows(harmony.Get(), end));

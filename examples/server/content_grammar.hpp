@@ -18,14 +18,17 @@ namespace litenpu::server {
 class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> {
  public:
   ContentGrammar(IModel* model, xpcom::ComPtr<IVocabularyExt> vocabulary, xpcom::ComPtr<ISampler> grammar,
-                 std::string template_source, const std::vector<int32_t>& prompt, std::vector<int32_t> probe)
+                 std::string template_source, ChatReasoningFormat reasoning_format, const std::vector<int32_t>& prompt,
+                 std::vector<int32_t> probe, std::vector<int32_t> role)
       : model_(model),
         vocabulary_(std::move(vocabulary)),
         grammar_(std::move(grammar)),
         template_source_(std::move(template_source)),
+        reasoning_format_(reasoning_format),
         prompt_(prompt.end() - static_cast<std::ptrdiff_t>(std::min<size_t>(prompt.size(), 256u)), prompt.end()),
         probe_(std::move(probe)),
-        in_answer_at_start_(IsAnswerAfter(-1)),
+        role_(std::move(role)),
+        in_answer_at_start_(IsAnswerAfter(-1, probe_)),
         in_answer_(in_answer_at_start_) {}
 
   XPCOM_METHOD_IMPL(xpcom::Result) Apply(TokenCandidates* c) override {
@@ -61,7 +64,7 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
       // Looking is slow after much text, and this only changes with a marker such as </think> or [/THINK].
       xpcom::ComPtr<xpcom::IBuffer> piece;
       XPCOM_TRY(model_->TokenToPiece(token_id, piece.Put()));
-      if (piece->ToString().find_first_of(">]") != std::string::npos) in_answer_ = IsAnswerAfter(-1);
+      if (piece->ToString().find_first_of(">]") != std::string::npos) in_answer_ = IsAnswerAfter(-1, probe_);
     } catch (...) {
       return xpcom::Result::ErrOutOfMemory;
     }
@@ -80,21 +83,22 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
   bool Leaves(int32_t token) {
     uint32_t flags = 0;
     if (xpcom::Failed(vocabulary_->GetTokenFlags(token, &flags)) || (flags & kTokenEndsReply) != 0u) return false;
-    // gpt-oss goes from its reasoning to the next header with such a token.
-    if ((flags & kTokenHidden) != 0u && !reply_.empty()) return true;
-    return !IsAnswerAfter(token);
+    if (!IsAnswerAfter(token, probe_)) return true;
+    // gpt-oss begins each header with <|start|>assistant. After <|start|>, only the role is not text.
+    return IsAnswerAfter(-1, role_) && !IsAnswerAfter(token, role_);
   }
 
-  // After the reply so far, and one more token if it is not negative.
-  bool IsAnswerAfter(int32_t token) {
+  // Would text go to the answer after the reply so far, and one more token if it is not negative?
+  bool IsAnswerAfter(int32_t token, const std::vector<int32_t>& text) {
     ChatReplyParams params{};
     params.template_source = template_source_;
+    params.reasoning_format = reasoning_format_;
     params.prompt_tokens = Int32Slice(prompt_.data(), prompt_.size());
     auto parser = sdk::CreateReplyParser(model_.Get(), params);
     if (!parser) return true;
     std::vector<int32_t> tokens = reply_;
     if (token >= 0) tokens.push_back(token);
-    tokens.insert(tokens.end(), probe_.begin(), probe_.end());
+    tokens.insert(tokens.end(), text.begin(), text.end());
     // Not what Finish adds: a header that is not complete would be text then.
     xpcom::ComPtr<xpcom::IBuffer> delta;
     if (xpcom::Failed(parser->AddTokens(Int32Slice(tokens.data(), tokens.size()), delta.Put()))) return true;
@@ -105,8 +109,10 @@ class ContentGrammar final : public xpcom::Implements<ContentGrammar, ISampler> 
   const xpcom::ComPtr<IVocabularyExt> vocabulary_;
   const xpcom::ComPtr<ISampler> grammar_;
   const std::string template_source_;
+  const ChatReasoningFormat reasoning_format_;
   const std::vector<int32_t> prompt_;  // its end
   const std::vector<int32_t> probe_;   // a piece of text
+  const std::vector<int32_t> role_;    // "assistant"
   std::vector<int32_t> reply_;         // before the answer
   const bool in_answer_at_start_;
   bool in_answer_;
