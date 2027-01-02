@@ -456,7 +456,7 @@ void GgufTokenizer::FindSpecialIds(const GgufFile& gguf) {
   // In the formats of gpt-oss and Solar, other tokens than <|end|> end a turn. The last three names end a whole text.
   set(SpecialTokenKind::EndOfTurn,
       find({"eot"}, {"<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<turn|>", "<|return|>", "<|flush|>", "<|end|>",
-                     "<end_of_utterance>", "<EOT>", "_<EOT>", "[EOT]", "<|endoftext|>", "<|end_of_text|>",
+                     "<end_of_utterance>", "<EOT>", "_<EOT>", "[EOT]", "<|eot|>", "<|ifm|im_end|>", "[e~[", "<|endoftext|>", "<|end_of_text|>",
                      "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"}));
   const bool has_end_separator = kind_ == TokenizerKind::WordPiece;
   const int32_t separator = find({"seperator"}, {});
