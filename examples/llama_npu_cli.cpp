@@ -28,6 +28,7 @@
 #include "litenpu/sdk.hpp"
 #include "llm/gguf.hpp"
 #include "llm/synthetic_gguf.hpp"
+#include "sampling_options.hpp"
 
 namespace {
 
@@ -126,88 +127,13 @@ class ReplyPrinter {
   bool open_ = false;
 };
 
-struct SamplingOptions {
-  litenpu::SamplerParams params{};
-  std::vector<std::string> dry_breakers = {"\n", ":", "\"", "*"};
-  std::vector<litenpu::TokenBias> logit_bias;
-  std::string grammar;
-  std::string json_schema;
-  bool ignore_schema_keywords = false;
-  uint32_t mirostat = 0;  // 1 or 2 = instead of the samplers in order
-  std::vector<litenpu::SamplerKind> order = {
-      litenpu::SamplerKind::Penalties, litenpu::SamplerKind::Dry,  litenpu::SamplerKind::TopNSigma,
-      litenpu::SamplerKind::TopK,      litenpu::SamplerKind::TypicalP, litenpu::SamplerKind::TopP,
-      litenpu::SamplerKind::MinP,      litenpu::SamplerKind::Xtc,  litenpu::SamplerKind::Temperature};
-
-  SamplingOptions() {
-    params.temperature = 0.0f;
-    params.min_p = 0.0f;
-  }
-};
-
-// Reads names such as "top_k;temperature".
-bool ParseSamplerOrder(const std::string& text, std::vector<litenpu::SamplerKind>& out) {
-  using litenpu::SamplerKind;
-  out.clear();
-  for (size_t begin = 0; begin <= text.size();) {
-    const size_t end = std::min(text.find(';', begin), text.size());
-    std::string name = text.substr(begin, end - begin);
-    for (char& c : name) c = c == '-' ? '_' : c;
-    begin = end + 1u;
-    bool found = false;
-    for (const auto& [known, kind] :
-         {std::pair{"penalties", SamplerKind::Penalties}, std::pair{"dry", SamplerKind::Dry},
-          std::pair{"top_n_sigma", SamplerKind::TopNSigma}, std::pair{"top_k", SamplerKind::TopK},
-          std::pair{"typ_p", SamplerKind::TypicalP}, std::pair{"typical_p", SamplerKind::TypicalP},
-          std::pair{"top_p", SamplerKind::TopP}, std::pair{"min_p", SamplerKind::MinP},
-          std::pair{"xtc", SamplerKind::Xtc}, std::pair{"temperature", SamplerKind::Temperature}}) {
-      if (name == known) {
-        out.push_back(kind);
-        found = true;
-      }
-    }
-    if (!found) return false;
-  }
-  return true;
-}
-
-// Puts the samplers together in the same way as llama.cpp.
-xpcom::ComPtr<litenpu::ISamplerChain> MakeSampler(litenpu::IModel* model, const SamplingOptions& options) {
-  using litenpu::SamplerKind;
-  const std::vector<xpcom::StringView> breakers(options.dry_breakers.begin(), options.dry_breakers.end());
-  std::vector<litenpu::SamplerParams> samplers;
-  const auto add = [&](SamplerKind kind) {
-    litenpu::SamplerParams p = options.params;
-    p.kind = kind;
-    p.dry_breakers = {breakers.data(), breakers.size()};
-    p.logit_bias = {options.logit_bias.data(), options.logit_bias.size()};
-    if (options.mirostat != 0u) p.dynatemp_range = 0.0f;
-    samplers.push_back(p);
-  };
-  add(SamplerKind::LogitBias);
-  if (options.mirostat != 0u) {
-    add(SamplerKind::Temperature);
-    add(options.mirostat == 1u ? SamplerKind::Mirostat : SamplerKind::MirostatV2);
-  } else {
-    for (const SamplerKind kind : options.order) add(kind);
-    const bool greedy = !options.order.empty() && options.order.back() == SamplerKind::Temperature &&
-                        options.params.temperature <= 0.0f && options.params.dynatemp_range <= 0.0f;
-    add(greedy ? SamplerKind::Greedy : SamplerKind::Distribution);
-  }
-  xpcom::Result hr = xpcom::Result::Ok;
-  std::string error;
-  auto chain = litenpu::sdk::CreateSamplerChain(model, samplers, &hr, &error);
-  if (!chain) std::cerr << "Cannot sample: " << (error.empty() ? xpcom::ResultToString(hr) : error.c_str()) << "\n";
-  return chain;
-}
-
 struct ChatOptions {
   std::string system;
   std::string format;           // a built-in format; empty = the model's own template
   std::string template_source;  // a Jinja template to use instead
   bool thinking = true;
   litenpu::GenerationExParams gen{};
-  SamplingOptions sampling;
+  litenpu::tools::SamplingOptions sampling;
   std::vector<std::string> stops;
   litenpu::SpeculativeParams speculative{};  // without a drafter = not used
 };
@@ -1208,7 +1134,7 @@ int main(int argc, char** argv) {
       target.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
       ok = ok && !target.empty();
     } else if (arg == "--samplers") {
-      ok = ok && ParseSamplerOrder(value, options.sampling.order);
+      ok = ok && litenpu::tools::ParseSamplerOrder(value, options.sampling.order);
     } else if (arg == "--seed") {
       u32(sampling.seed);
     } else if (arg == "--draft-model") {
@@ -1392,8 +1318,12 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    auto sampler = MakeSampler(model.Get(), options.sampling);
-    if (!sampler) return 1;
+    std::string sampler_error;
+    auto sampler = tools::MakeSampler(model.Get(), options.sampling, sampler_error);
+    if (!sampler) {
+      std::cerr << "Cannot sample: " << sampler_error << "\n";
+      return 1;
+    }
     options.gen.sampler = sampler.Get();
     xpcom::ComPtr<ISampler> grammar;
     if (!options.sampling.grammar.empty() || !options.sampling.json_schema.empty()) {

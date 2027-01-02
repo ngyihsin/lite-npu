@@ -145,7 +145,7 @@ jobs:
       - name: Check that the outputs are Android arm64 binaries
         run: |
           set -euo pipefail
-          for f in litenpu_cli litenpu_quantize liblitenpu.so liblitenpu_hexagon_plugin.so liblitenpu_sample_qhpi_pkg.so; do
+          for f in litenpu_cli litenpu_quantize litenpu_server liblitenpu.so liblitenpu_hexagon_plugin.so liblitenpu_sample_qhpi_pkg.so; do
             file "build/$f" | tee /dev/stderr | grep -q "ARM aarch64"
           done
           file build/litenpu_cli | grep -q "/system/bin/linker64"
@@ -907,6 +907,17 @@ jobs:
           EOF
           done
           rm -r "$WORK"
+      - name: Verify the server with OpenAI's client
+        if: matrix.part == 'models'
+        run: |
+          set -euo pipefail
+          VENV="${RUNNER_TEMP:-/tmp}/litenpu-openai"
+          python3 -m venv "$VENV"
+          "$VENV/bin/pip" install --quiet openai==3.77.0
+          for model in stories15M-q4_0 qwen2.5-0.5b-instruct-q4_k_m; do
+            "$VENV/bin/python" scripts/verify_server.py --server ./build/litenpu_server \
+              --litenpu-runner ./build/test_real_gguf --model "$HOME/.cache/litenpu-real-gguf/$model.gguf"
+          done
       - name: Smoke-test litenpu_cli on real GGUF
         if: matrix.part == 'models'
         run: |
