@@ -420,14 +420,25 @@ curl http://localhost:8080/v1/completions -H "Content-Type: application/json" \
 | :--- | :--- |
 | `GET /health` | status 200 when the model is loaded, and 503 before |
 | `GET /v1/models` | the name of the model and its limits |
+| `POST /v1/chat/completions` | answers in a chat, also with [tool calls](#tool-calls-and-reasoning-in-replies) and JSON |
 | `POST /v1/completions` | continues a text, a list of tokens, or a list of these |
+| `POST /apply-template` | shows the prompt that the messages of a chat become |
 | `POST /tokenize`, `POST /detokenize` | as in `llama-server` |
 
-Chats (`/v1/chat/completions`), embeddings and metrics are not there yet ([#16](https://github.com/ngyihsin/lite-npu/issues/16)).
+Embeddings and metrics are not there yet ([#16](https://github.com/ngyihsin/lite-npu/issues/16)).
 
 - **Sampling:** the names are those of `llama-server`, such as `temperature`, `top_k`, `min_p`, `repeat_penalty`, `seed`,
   `logit_bias` and `ignore_eos`. Fields that the server does not know are ignored. Those that it knows but can't do, such as
   `n` above 1, are an error.
+- **Chats** need a template in the model, or one given with `--chat-template-file`. Reasoning is in `reasoning_content`;
+  `"reasoning_effort": "none"` turns it off in models such as Qwen3, and `chat_template_kwargs` sets other variables of a
+  template. Messages can only have text. `logprobs` gives the probabilities before the samplers.
+- **JSON:** `response_format` takes a [schema](#json-schemas), and `grammar` one in GBNF. The model can still reason first.
+  A keyword that can't be enforced is an error, unless the request has `"strict": false`, and then it is ignored.
+- **Tools:** calls always name one of the `tools` and have arguments for its schema. Keywords that can't be enforced are
+  ignored and logged, or an error for a tool with `"strict": true`. `tool_choice` and `parallel_tool_calls` work as in
+  OpenAI's API. With `"tool_choice": "none"`, the model does not see the tools, unlike in `llama-server`. Tools can't be
+  combined with a schema or grammar for the answer.
 - **Memory** is reserved at the start and divided equally, so a reply never ends early because of others. A prompt that does
   not fit is an error. The cache is `f16` by default; see `--kv-type`.
 - **Prompt cache:** the text of a finished reply stays until its place is needed. A request that starts in the same way only

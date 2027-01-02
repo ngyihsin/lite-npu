@@ -914,9 +914,10 @@ jobs:
           VENV="${RUNNER_TEMP:-/tmp}/litenpu-openai"
           python3 -m venv "$VENV"
           "$VENV/bin/pip" install --quiet openai==3.77.0
-          for model in stories15M-q4_0 qwen2.5-0.5b-instruct-q4_k_m; do
+          for model in stories15M-q4_0 "qwen2.5-0.5b-instruct-q4_k_m --chat"; do
+            set -- $model
             "$VENV/bin/python" scripts/verify_server.py --server ./build/litenpu_server \
-              --litenpu-runner ./build/test_real_gguf --model "$HOME/.cache/litenpu-real-gguf/$model.gguf"
+              --litenpu-runner ./build/test_real_gguf --model "$HOME/.cache/litenpu-real-gguf/$1.gguf" ${2:-}
           done
       - name: Smoke-test litenpu_cli on real GGUF
         if: matrix.part == 'models'

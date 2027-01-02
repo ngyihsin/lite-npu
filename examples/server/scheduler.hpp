@@ -29,10 +29,18 @@ struct ReplyStats {
   double generation_ms = 0.0;
 };
 
+// A token of a reply.
+struct TokenInfo {
+  int32_t id = 0;
+  float logprob = 0.0f;                        // before the samplers; only if asked for
+  std::vector<std::pair<int32_t, float>> top;  // the most likely tokens, with theirs
+};
+
 // A part of a reply.
 struct ReplyEvent {
   size_t choice = 0;
   std::string text;
+  std::vector<TokenInfo> tokens;  // only if asked for, and then all of them without delay, while text may be held back
   FinishReason finish = FinishReason::None;  // otherwise this is the last event of the choice, and has the stats
   ReplyStats stats;
   // For FinishReason::Error, which ends all choices.
@@ -76,6 +84,9 @@ struct Job {
   std::vector<std::string> stops;
   bool reuse_cache = true;
   xpcom::ComPtr<ISampler> sampler;  // has accepted the prompt already
+  xpcom::ComPtr<ISampler> grammar;  // limits the reply; can be null
+  bool with_tokens = false;         // events tell the tokens
+  int top_logprobs = -1;            // with their probabilities, and those of as many others; < 0 = without
   size_t choice = 0;
   std::shared_ptr<ReplyChannel> channel;
 };
@@ -104,6 +115,9 @@ class Scheduler {
   enum class SubmitResult { Ok, Full, Stopped };
   // Takes all of the jobs or none.
   SubmitResult Submit(std::vector<Job> jobs);
+
+  // Submit would not take a job now. This is cheap, so ask before the work of reading a request.
+  bool IsFull();
 
   // Ends all jobs with an error. Submit does not take others after that.
   void Stop() noexcept;
@@ -134,12 +148,15 @@ class Scheduler {
   xpcom::Result Init(IModel* model, std::string& error);
 
   void Run() noexcept;
+  void DropUnwanted();  // needs the lock
   void Start(Job job);
   void Step();
   void AddToBatch(size_t seq, int32_t token, bool output);
   void SampleToken(Slot& slot);
-  xpcom::Result PickToken(Slot& slot, int32_t& out_id);
-  void Finish(Slot& slot, std::string text, FinishReason reason);
+  xpcom::Result PickToken(Slot& slot, TokenInfo& out);
+  xpcom::Result ApplySampler(Slot& slot, TokenCandidates& c, int32_t& out_id);
+  void AddLogprobs(TokenInfo& token, int n_top);
+  void Finish(Slot& slot, ReplyEvent event, FinishReason reason);  // event has the last part
   void Release(Slot& slot) noexcept;
   void Fail(const char* error, const char* detail) noexcept;  // ends all running jobs
 

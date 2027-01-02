@@ -58,6 +58,15 @@ inline std::string ToValidUtf8(std::string_view text) {
   return out;
 }
 
+// Only what can't confuse a terminal or a log.
+inline std::string Printable(const std::string& text) {
+  std::string out = text.substr(0, 200);
+  for (char& c : out) {
+    if (c < ' ' || c > '~') c = '?';
+  }
+  return out;
+}
+
 // Holds text back while it could still become a stop string, or is only a part of a character.
 class TextStream {
  public:

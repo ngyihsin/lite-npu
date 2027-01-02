@@ -7,6 +7,7 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <thread>
@@ -32,6 +33,7 @@ void PrintUsage() {
 Model
   -m, --model PATH          GGUF file
   --alias NAME              name of the model for clients (default: that of the file)
+  --chat-template-file PATH  a Jinja template for chats, instead of the one in the model
   --backend cpu|hexagon     (default: cpu)
   -t, --threads N           (default: one for each core)
   --no-mmap                 read the whole file instead of mapping it
@@ -93,6 +95,12 @@ bool ReadKeys(const std::string& path, std::vector<std::string>& keys) {
   return keys.size() > before;  // an empty file must not open the server
 }
 
+bool ReadFile(const std::string& path, std::string& out) {
+  std::ifstream in(path, std::ios::binary);
+  out.assign(std::istreambuf_iterator<char>(in), {});
+  return !in.bad() && !out.empty();
+}
+
 bool AddOrigins(const std::string& list, std::vector<std::string>& origins) {
   for (size_t at = 0; at <= list.size();) {
     const size_t end = std::min(list.find(',', at), list.size());
@@ -148,6 +156,8 @@ int Run(int argc, char** argv) {
       model_path = value;
     } else if (arg == "--alias") {
       api_options.model_name = value;
+    } else if (arg == "--chat-template-file") {
+      ok = ok && ReadFile(value, api_options.chat_template);
     } else if (arg == "--backend") {
       ok = ok && (value == "cpu" || value == "hexagon");
       backend = value == "cpu" ? BackendKind::Cpu : BackendKind::HexagonHtp;
@@ -224,6 +234,7 @@ int Run(int argc, char** argv) {
   if (api_options.model_name.empty()) {
     api_options.model_name = model_path.substr(model_path.find_last_of("/\\") + 1u);
   }
+  api_options.log = http.log;
   http.port = static_cast<int>(port);
   http.timeout_seconds = static_cast<int>(timeout);
   http.max_body_bytes = size_t{max_body_mb} << 20;

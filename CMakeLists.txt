@@ -415,6 +415,7 @@ if(LITENPU_BUILD_SERVER)
   # A library, so that the tests can use it too.
   add_library(litenpu_server_core STATIC
     examples/server/api.cpp
+    examples/server/chat.cpp
     examples/server/http_server.cpp
     examples/server/scheduler.cpp
     src/llm/json.cpp

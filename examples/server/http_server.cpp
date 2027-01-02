@@ -16,6 +16,7 @@ namespace {
 constexpr const char* kJson = "application/json; charset=utf-8";
 // More threads than replies, so that slow clients can't keep others from /health.
 constexpr size_t kSpareThreads = 128;
+constexpr const char* kTooMany = "too many requests are waiting";
 constexpr std::chrono::milliseconds kPoll{100};  // how often to look whether a client is still there
 
 void SetError(httplib::Response& response, int status, const std::string& message) {
@@ -27,15 +28,6 @@ void SetError(httplib::Response& response, int status, const std::string& messag
 
 std::string ErrorText(const ReplyEvent& event) {
   return *event.detail == '\0' ? event.error : std::string(event.error) + ": " + event.detail;
-}
-
-// Only what can't confuse a terminal or a log.
-std::string Printable(const std::string& text) {
-  std::string out = text.substr(0, 200);
-  for (char& c : out) {
-    if (c < ' ' || c > '~') c = '?';
-  }
-  return out;
 }
 
 // Ends a request when its response is done, or nobody waits for it any more.
@@ -104,7 +96,15 @@ class HttpServer::Impl {
       response.set_content(api_.load()->Detokenize(body), kJson);
     });
     Post("/v1/completions", [this](const httplib::Request& request, httplib::Response& response, const std::string& body) {
-      Complete(request, response, body);
+      RefuseIfFull();
+      Complete(request, response, api_.load()->ParseCompletion(body));
+    });
+    Post("/v1/chat/completions", [this](const httplib::Request& request, httplib::Response& response, const std::string& body) {
+      RefuseIfFull();
+      Complete(request, response, api_.load()->ParseChat(body));
+    });
+    Post("/apply-template", [this](const httplib::Request&, httplib::Response& response, const std::string& body) {
+      response.set_content(api_.load()->ApplyTemplate(body), kJson);
     });
   }
 
@@ -207,6 +207,10 @@ class HttpServer::Impl {
     });
   }
 
+  void RefuseIfFull() {
+    if (scheduler_->IsFull()) throw ApiError{503, kTooMany};
+  }
+
   // The next event, or false if the client is gone.
   template <typename IsGone>
   static bool Wait(ReplyChannel& channel, ReplyEvent& event, const IsGone& is_gone) {
@@ -216,15 +220,13 @@ class HttpServer::Impl {
     return true;
   }
 
-  void Complete(const httplib::Request& request, httplib::Response& response, const std::string& body) {
-    const Api& api = *api_.load();
-    CompletionRequest completion = api.ParseCompletion(body);
+  void Complete(const httplib::Request& request, httplib::Response& response, CompletionRequest completion) {
     CancelOnExit guard{completion.channel};
     ReplyChannel& channel = *completion.channel;
-    auto writer = std::make_shared<CompletionWriter>(api.ModelName(), completion.jobs.size());
+    const std::shared_ptr<ReplyWriter> writer = completion.writer;
     switch (scheduler_->Submit(std::move(completion.jobs))) {
       case Scheduler::SubmitResult::Ok: break;
-      case Scheduler::SubmitResult::Full: throw ApiError{503, "too many requests are waiting"};
+      case Scheduler::SubmitResult::Full: throw ApiError{503, kTooMany};
       case Scheduler::SubmitResult::Stopped: throw ApiError{503, "the server is stopping"};
     }
     // Also for a stream, so that an error before the first text has its own status.
@@ -263,18 +265,25 @@ class HttpServer::Impl {
         "text/event-stream",
         [shared, writer, usage = completion.stream_usage, first = std::move(first)](size_t, httplib::DataSink& sink) mutable {
           const auto send = [&](const std::string& text) { return sink.write(text.data(), text.size()); };
+          const auto fail = [&](const std::string& error) {
+            if (!send(ReplyWriter::ErrorChunk(error))) return false;
+            sink.done();
+            return true;
+          };
           if (!first.empty()) {
             if (!send(first)) return false;
             first.clear();
           } else {
             ReplyEvent next;
             if (!Wait(*shared->channel, next, [&] { return !sink.is_writable(); })) return false;
-            if (next.finish == FinishReason::Error) {
-              if (!send(CompletionWriter::ErrorChunk(ErrorText(next)))) return false;
-              sink.done();
-              return true;
+            if (next.finish == FinishReason::Error) return fail(ErrorText(next));
+            std::string chunk;
+            try {
+              chunk = writer->Chunk(next);
+            } catch (const ApiError& e) {
+              return fail(e.message);
             }
-            if (!send(writer->Chunk(next))) return false;
+            if (!chunk.empty() && !send(chunk)) return false;  // it is empty if text is held back
           }
           if (writer->IsDone()) {
             if (!send(writer->End(usage))) return false;
