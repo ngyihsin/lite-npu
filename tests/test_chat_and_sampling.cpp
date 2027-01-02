@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <random>
@@ -430,6 +431,80 @@ TEST_CASE(ChatErrorsAreReported) {
   Session s(SmallModel());
   std::vector<int32_t> tokens;
   EXPECT_EQ(sdk::FormatChatToVector(s.model.Get(), {kTalk[1]}, tokens, "chatml"), Result::ErrNotFound);
+}
+
+TEST_CASE(VocabularyIsDescribed) {
+  auto cfg = ChatModel("");
+  cfg.add_bos_token = 1;
+  Session s(cfg);
+  ASSERT_TRUE(s.model != nullptr);
+  auto vocabulary = xpcom::QueryInterface<IVocabularyExt>(s.model.Get());
+  ASSERT_TRUE(vocabulary != nullptr);
+
+  uint32_t flags = 9;
+  const auto flags_of = [&](int32_t id) {
+    EXPECT_EQ(vocabulary->GetTokenFlags(id, &flags), xpcom::Result::Ok);
+    return flags;
+  };
+  EXPECT_EQ(flags_of(1), kTokenHidden);                    // <s>
+  EXPECT_EQ(flags_of(2), kTokenHidden | kTokenEndsReply);  // </s>
+  EXPECT_EQ(flags_of(4), kTokenHidden | kTokenEndsReply);  // <|im_end|>
+  EXPECT_EQ(flags_of(8), 0u);
+  EXPECT_EQ(flags_of(10), 0u);  // <think>
+  for (const int32_t id : {-1, static_cast<int32_t>(cfg.custom_vocab.size()), 2147483647}) {
+    EXPECT_EQ(vocabulary->GetTokenFlags(id, &flags), xpcom::Result::ErrOutOfRange);
+  }
+  EXPECT_EQ(vocabulary->GetTokenFlags(1, nullptr), xpcom::Result::ErrInvalidPointer);
+
+  ModelInfo info{};
+  ASSERT_EQ(s.model->GetModelInfo(&info), xpcom::Result::Ok);
+  int32_t id = 0;
+  EXPECT_EQ(vocabulary->GetSpecialToken(SpecialTokenKind::Bos, &id), xpcom::Result::Ok);
+  EXPECT_EQ(id, info.bos_token_id);
+  EXPECT_EQ(vocabulary->GetSpecialToken(SpecialTokenKind::Eos, &id), xpcom::Result::Ok);
+  EXPECT_EQ(id, info.eos_token_id);
+  EXPECT_EQ(vocabulary->GetSpecialToken(SpecialTokenKind::EndOfTurn, &id), xpcom::Result::Ok);
+  EXPECT_EQ(id, 7);
+  EXPECT_EQ(vocabulary->GetSpecialToken(SpecialTokenKind::InfillFile, &id), xpcom::Result::ErrNotFound);
+  for (const uint32_t kind : {10u, 0xFFFFFFFFu}) {
+    EXPECT_EQ(vocabulary->GetSpecialToken(static_cast<SpecialTokenKind>(kind), &id), xpcom::Result::ErrInvalidArg);
+  }
+  EXPECT_EQ(vocabulary->GetSpecialToken(SpecialTokenKind::Bos, nullptr), xpcom::Result::ErrInvalidPointer);
+
+  const auto tokenize = [&](const std::string& text, TokenizeParams* params) {
+    xpcom::ComPtr<xpcom::IBuffer> buffer;
+    EXPECT_EQ(vocabulary->TokenizeEx(text, params, buffer.Put()), xpcom::Result::Ok);
+    std::vector<int32_t> tokens(buffer ? buffer->Size() / sizeof(int32_t) : 0u);
+    if (!tokens.empty()) std::memcpy(tokens.data(), buffer->Data(), tokens.size() * sizeof(int32_t));
+    return Render(cfg, s.model.Get(), tokens);
+  };
+  const std::string text = "a<|im_end|></s>b";
+  TokenizeParams params{};
+  EXPECT_EQ(tokenize(text, nullptr), text);
+  EXPECT_EQ(tokenize(text, &params), text);
+  EXPECT_EQ(tokenize("", nullptr), "");
+  params.flags = kTokenizeControlTokens;
+  EXPECT_EQ(tokenize(text, &params), "a{<|im_end|>}{</s>}b");
+  params.flags = kTokenizeAddStart | kTokenizeAddEnd;
+  EXPECT_EQ(tokenize(text, &params), "{<s>}" + text + (info.add_eos_token ? "{</s>}" : ""));
+  EXPECT_EQ(tokenize("", &params), info.add_eos_token ? "{<s>}{</s>}" : "{<s>}");
+  params.flags = kTokenizeAddStart | kTokenizeControlTokens;
+  std::vector<int32_t> expected(64);
+  size_t count = 0;
+  EXPECT_EQ(s.model->Tokenize(text, true, MutableInt32Slice(expected.data(), expected.size()), &count), xpcom::Result::Ok);
+  expected.resize(count);
+  EXPECT_EQ(tokenize(text, &params), Render(cfg, s.model.Get(), expected));
+
+  xpcom::ComPtr<xpcom::IBuffer> buffer;
+  params.struct_size = 4;  // an application without the flags
+  EXPECT_EQ(tokenize(text, &params), text);
+  params.struct_size = 3;
+  EXPECT_EQ(vocabulary->TokenizeEx(text, &params, buffer.Put()), xpcom::Result::ErrInvalidArg);
+  params = TokenizeParams{};
+  params.flags = 8;
+  EXPECT_EQ(vocabulary->TokenizeEx(text, &params, buffer.Put()), xpcom::Result::ErrInvalidArg);
+  EXPECT_TRUE(!buffer);
+  EXPECT_EQ(vocabulary->TokenizeEx(text, nullptr, nullptr), xpcom::Result::ErrInvalidPointer);
 }
 
 TEST_CASE(SamplerFiltersAndPenalties) {

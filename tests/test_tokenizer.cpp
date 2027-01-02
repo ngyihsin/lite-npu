@@ -359,6 +359,69 @@ TEST_CASE(EndOfReplyTokens) {
   EXPECT_FALSE(ends({"<|end|>", "<|flush|>", "<|calls|>"}, "<|end|>"));
   EXPECT_TRUE(ends({"</s>"}, "</s>"));
   EXPECT_FALSE(ends({"</s>", "<|tool_response>"}, "</s>"));
+  EXPECT_FALSE(ends({"</s>", "<rfl:parameter name=\""}, "</s>"));
+  for (const char* name : {"<|fim_pad|>", "<|repo_name|>", "<reponame>", "<|file_sep|>", "[PAD]"}) EXPECT_TRUE(ends({name}, name));
+  for (const char* name : {"<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|user|>"}) EXPECT_FALSE(ends({name}, name));
+
+  // Only the key says what this token is for.
+  Vocabulary v("gpt-4o");
+  v.Set("tokenizer.ggml.eom_token_id", static_cast<uint32_t>(v.Add("<|more|>", kControl)));
+  GgufTokenizer t;
+  ASSERT_TRUE(v.Load(t));
+  EXPECT_TRUE(t.IsEndOfGeneration(t.FindToken("<|more|>")));
+  Vocabulary flint("flint");
+  flint.Add("<|user|>", kControl);
+  ASSERT_TRUE(flint.Load(t));
+  EXPECT_TRUE(t.IsEndOfGeneration(t.FindToken("<|user|>")));
+}
+
+TEST_CASE(SpecialTokens) {
+  using Kind = SpecialTokenKind;
+  const auto find = [](std::initializer_list<const char*> names, Kind kind, const char* key = nullptr, uint32_t value = 0) {
+    Vocabulary v("gpt-4o");
+    for (const char* n : names) v.Add(n, kUserDefined);
+    if (key != nullptr) v.Set(std::string("tokenizer.ggml.") + key, value);
+    GgufTokenizer t;
+    EXPECT_TRUE(v.Load(t));
+    const int32_t id = t.SpecialId(kind);
+    if (kind == Kind::EndOfTurn && id >= 0) EXPECT_TRUE(t.IsEndOfGeneration(id));
+    return id < 0 ? std::string() : t.TokenToPiece(id);
+  };
+  // The first one in a fixed order, wherever it is in the vocabulary.
+  EXPECT_EQ(find({"<|endoftext|>", "<|im_end|>"}, Kind::EndOfTurn), "<|im_end|>");
+  EXPECT_EQ(find({"<|im_end|>", "<|endoftext|>"}, Kind::EndOfTurn), "<|im_end|>");
+  EXPECT_EQ(find({"<|end_of_text|>", "<|eot_id|>"}, Kind::EndOfTurn), "<|eot_id|>");
+  EXPECT_EQ(find({"<|end|>", "<|endoftext|>"}, Kind::EndOfTurn), "<|end|>");
+  EXPECT_EQ(find({"<|end|>", "<|return|>", "<|call|>"}, Kind::EndOfTurn), "<|return|>");
+  EXPECT_EQ(find({"</s>"}, Kind::EndOfTurn), "");
+  // A key goes first, if there is such a token.
+  EXPECT_EQ(find({"<|im_end|>"}, Kind::EndOfTurn, "eot_token_id", 3), "$");
+  EXPECT_EQ(find({"<|im_end|>"}, Kind::EndOfTurn, "eot_token_id", 1000000), "<|im_end|>");
+  EXPECT_EQ(find({"<|im_end|>"}, Kind::EndOfTurn, "eot_token_id", 0xFFFFFFFFu), "<|im_end|>");
+
+  EXPECT_EQ(find({"<fim_prefix>"}, Kind::InfillPrefix), "<fim_prefix>");
+  EXPECT_EQ(find({"<\xEF\xBD\x9C" "fim\xE2\x96\x81hole\xEF\xBD\x9C>"}, Kind::InfillSuffix),
+            "<\xEF\xBD\x9C" "fim\xE2\x96\x81hole\xEF\xBD\x9C>");
+  EXPECT_EQ(find({"<\xEF\xBD\x9C" "fim\xE2\x96\x81" "end\xEF\xBD\x9C>"}, Kind::InfillMiddle),
+            "<\xEF\xBD\x9C" "fim\xE2\x96\x81" "end\xEF\xBD\x9C>");
+  EXPECT_EQ(find({}, Kind::InfillPrefix, "prefix_token_id", 4), "%");
+  EXPECT_EQ(find({}, Kind::InfillSuffix, "fim_suf_token_id", 5), "&");
+  EXPECT_EQ(find({"<|repo_name|>"}, Kind::InfillRepository), "<|repo_name|>");
+  EXPECT_EQ(find({"<|file_sep|>"}, Kind::InfillFile), "<|file_sep|>");
+  EXPECT_EQ(find({}, Kind::InfillFile), "");
+  EXPECT_EQ(find({}, Kind::Padding, "padding_token_id", 6), "\'");
+  EXPECT_EQ(find({}, Kind::Padding), "");
+  EXPECT_EQ(find({}, Kind::Separator, "seperator_token_id", 7), "(");
+
+  // Names of control tokens have that type, whatever the file says.
+  Vocabulary v("gpt-4o");
+  v.Add("<|fim_middle|>", kUserDefined);
+  v.Add("<think>", kUserDefined);
+  GgufTokenizer t;
+  ASSERT_TRUE(v.Load(t));
+  EXPECT_TRUE(t.IsHidden(t.FindToken("<|fim_middle|>")));
+  EXPECT_FALSE(t.IsHidden(t.FindToken("<think>")));
+  EXPECT_FALSE(t.IsHidden(-1));
 }
 
 namespace {
@@ -658,15 +721,17 @@ std::string ReadFile(const char* path) {
   return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
-int CompareVocabulary(const char* gguf_path, const char* texts_path, const char* tokens_path, bool control) {
+bool LoadVocabulary(const char* gguf_path, GgufTokenizer& tokenizer) {
   MappedFile file;
   GgufFile gguf;
+  if (xpcom::Succeeded(file.Open(gguf_path)) && ParseGguf(file.Bytes(), gguf) && tokenizer.InitFromGguf(gguf)) return true;
+  std::cerr << gguf_path << ": cannot load the tokenizer\n";
+  return false;
+}
+
+int CompareVocabulary(const char* gguf_path, const char* texts_path, const char* tokens_path, bool control) {
   GgufTokenizer tokenizer;
-  if (xpcom::Failed(file.Open(gguf_path)) || !ParseGguf(file.Bytes(), gguf) ||
-      !tokenizer.InitFromGguf(gguf)) {
-    std::cerr << gguf_path << ": cannot load the tokenizer\n";
-    return 1;
-  }
+  if (!LoadVocabulary(gguf_path, tokenizer)) return 1;
   const std::string texts = ReadFile(texts_path);
   std::istringstream lines(ReadFile(tokens_path));
   const std::string separator = "\n__ggml_vocab_test__\n";
@@ -708,12 +773,28 @@ int CompareVocabulary(const char* gguf_path, const char* texts_path, const char*
 
 }  // namespace
 
+// The special tokens of a vocabulary, for scripts/verify_tokenizers.py.
+int PrintSpecialTokens(const char* gguf_path) {
+  GgufTokenizer t;
+  if (!LoadVocabulary(gguf_path, t)) return 1;
+  const char* names[] = {"BOS", "EOS", "EOT", "SEP", "PAD", "FIM PRE", "FIM SUF", "FIM MID", "FIM REP", "FIM SEP"};
+  for (uint32_t i = 0; i < 10u; ++i) {
+    const int32_t id = t.SpecialId(static_cast<SpecialTokenKind>(i));
+    if (id >= 0) std::cout << names[i] << ' ' << id << '\n';
+  }
+  for (size_t i = 0; i < t.VocabSize(); ++i) {
+    if (t.IsEndOfGeneration(static_cast<int32_t>(i))) std::cout << "EOG " << i << '\n';
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--special") return PrintSpecialTokens(argv[2]);
   if (argc == 4 || (argc == 5 && std::string(argv[4]) == "--control")) {
     return CompareVocabulary(argv[1], argv[2], argv[3], argc == 5);
   }
   if (argc != 1) {
-    std::cerr << "usage: test_tokenizer [<vocabulary.gguf> <texts> <tokens> [--control]]\n";
+    std::cerr << "usage: test_tokenizer [<vocabulary.gguf> <texts> <tokens> [--control]]\n       test_tokenizer --special <vocabulary.gguf>\n";
     return 2;
   }
   return litenpu_test::RunAll("test_tokenizer");

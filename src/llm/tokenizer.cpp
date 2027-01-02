@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <queue>
 
@@ -344,13 +345,8 @@ bool GgufTokenizer::InitFromGguf(const GgufFile& gguf) {
     }
   }
 
-  if (const auto* v = gguf.FindMeta("tokenizer.ggml.eot_token_id")) {
-    const int32_t eot = v->AsI32(-1);
-    if (eot >= 0 && static_cast<size_t>(eot) < vocab_.size()) {
-      eog_ids_.insert(eot);
-    }
-  }
-  FixTokenTypes();
+  FindSpecialIds(gguf);
+  FixTokenTypes(gguf);
 
   // Longest first, so that the longest of several tokens that match at one place is used.
   for (size_t i = 0; i < vocab_.size(); ++i) {
@@ -437,9 +433,65 @@ bool GgufTokenizer::InitRwkv() {
   return IndexPieces(pieces_);
 }
 
+// Takes the tokens that the file names, and otherwise looks for the usual names. Those are from llama.cpp, except that the
+// first one in this order counts if a vocabulary has several.
+void GgufTokenizer::FindSpecialIds(const GgufFile& gguf) {
+  const auto valid = [&](int32_t id) { return id >= 0 && static_cast<size_t>(id) < vocab_.size() ? id : -1; };
+  const auto find = [&](std::initializer_list<const char*> keys, std::initializer_list<const char*> names) {
+    for (const char* key : keys) {
+      const auto* v = gguf.FindMeta(std::string("tokenizer.ggml.") + key + "_token_id");
+      if (v != nullptr && valid(v->AsI32(-1)) >= 0) return v->AsI32(-1);
+    }
+    for (const char* name : names) {
+      const int32_t id = FindToken(name);
+      if (id < 0) continue;
+      if (static_cast<size_t>(id) < token_types_.size()) token_types_[static_cast<size_t>(id)] = kTokenTypeControl;
+      return id;
+    }
+    return -1;
+  };
+  const auto set = [&](SpecialTokenKind kind, int32_t id) { special_ids_[static_cast<size_t>(kind)] = id; };
+  set(SpecialTokenKind::Bos, valid(bos_id_));
+  set(SpecialTokenKind::Eos, valid(eos_id_));
+  // In the formats of gpt-oss and Solar, other tokens than <|end|> end a turn. The last three names end a whole text.
+  set(SpecialTokenKind::EndOfTurn,
+      find({"eot"}, {"<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<turn|>", "<|return|>", "<|flush|>", "<|end|>",
+                     "<end_of_utterance>", "<EOT>", "_<EOT>", "[EOT]", "<|endoftext|>", "<|end_of_text|>",
+                     "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"}));
+  const bool has_end_separator = kind_ == TokenizerKind::WordPiece;
+  const int32_t separator = find({"seperator"}, {});
+  set(SpecialTokenKind::Separator, separator < 0 && has_end_separator ? valid(eos_id_) : separator);
+  const int32_t padding = find({"padding"}, {});
+  const bool pads_with_first = kind_ == TokenizerKind::WordPiece || kind_ == TokenizerKind::Unigram;
+  set(SpecialTokenKind::Padding, padding < 0 && pads_with_first ? valid(0) : padding);
+  set(SpecialTokenKind::InfillPrefix,
+      find({"fim_pre", "prefix"}, {"<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>",
+                                   "<\xEF\xBD\x9C" "fim\xE2\x96\x81" "begin\xEF\xBD\x9C>", "<PRE>",
+                                   "\xE2\x96\x81<PRE>", "<|code_prefix|>", "<|prefix|>", "<|plamo:fim_prefix|>"}));
+  set(SpecialTokenKind::InfillSuffix,
+      find({"fim_suf", "suffix"}, {"<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>",
+                                   "<\xEF\xBD\x9C" "fim\xE2\x96\x81hole\xEF\xBD\x9C>", "<SUF>",
+                                   "\xE2\x96\x81<SUF>", "<|code_suffix|>", "<|suffix|>", "<|plamo:fim_suffix|>"}));
+  set(SpecialTokenKind::InfillMiddle,
+      find({"fim_mid", "middle"}, {"<|fim_middle|>", "<fim-middle>", "<fim_middle>",
+                                   "<\xEF\xBD\x9C" "fim\xE2\x96\x81" "end\xEF\xBD\x9C>", "<MID>",
+                                   "\xE2\x96\x81<MID>", "<|code_middle|>", "<|middle|>", "<|plamo:fim_middle|>"}));
+  set(SpecialTokenKind::InfillRepository,
+      find({"fim_rep"}, {"<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"}));
+  set(SpecialTokenKind::InfillFile, find({"fim_sep"}, {"<|file_sep|>", "<|plamo:file_separator|>"}));
+  infill_padding_id_ = find({"fim_pad"}, {"<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"});
+  end_of_message_id_ = find({"eom"}, {"<|eom_id|>"});
+}
+
 // Finds the tokens that end a reply by their names, and corrects the types of some tokens that files often get wrong.
 // The names are those of llama.cpp.
-void GgufTokenizer::FixTokenTypes() {
+void GgufTokenizer::FixTokenTypes(const GgufFile& gguf) {
+  // The text for the middle is over when the next file or repository begins.
+  for (const int32_t id : {special_ids_[static_cast<size_t>(SpecialTokenKind::EndOfTurn)], end_of_message_id_,
+                           special_ids_[static_cast<size_t>(SpecialTokenKind::InfillRepository)],
+                           special_ids_[static_cast<size_t>(SpecialTokenKind::InfillFile)], infill_padding_id_}) {
+    if (id >= 0) eog_ids_.insert(id);
+  }
   const auto set_type = [&](int32_t id, int32_t type) {
     if (static_cast<size_t>(id) < token_types_.size()) token_types_[static_cast<size_t>(id)] = type;
   };
@@ -457,12 +509,24 @@ void GgufTokenizer::FixTokenTypes() {
   const bool harmony = FindToken("<|return|>") >= 0 && FindToken("<|call|>") >= 0;
   const bool solar = FindToken("<|flush|>") >= 0 && (FindToken("<|calls|>") >= 0 || FindToken("<|call|>") >= 0);
   if (harmony || solar) eog_ids_.erase(FindToken("<|end|>"));
-  // Gemma 4 has an ordinary token "</s>", for HTML.
-  if (FindToken("<|tool_response>") >= 0 && FindToken("</s>") >= 0) {
+  // Flint ends its turn with the name of the next role.
+  const auto* pre = gguf.FindMeta("tokenizer.ggml.pre");
+  if (pre != nullptr && pre->AsString() != nullptr && *pre->AsString() == "flint") {
+    for (const char* name : {"<|user|>", "<|observation|>"}) {
+      if (FindToken(name) >= 0) eog_ids_.insert(FindToken(name));
+      set_type(FindToken(name), kTokenTypeControl);
+    }
+  }
+  // Gemma 4 and others have an ordinary token "</s>", for HTML.
+  const bool has_html = FindToken("<|tool_response>") >= 0 || FindToken("<|plamo:eos|>") >= 0 ||
+                        FindToken("<rfl:parameter name=\"") >= 0;
+  if (has_html && FindToken("</s>") >= 0) {
     eog_ids_.erase(FindToken("</s>"));
     set_type(FindToken("</s>"), kTokenTypeNormal);
   }
   if (eos_id_ >= 0 && static_cast<size_t>(eos_id_) < vocab_.size()) eog_ids_.insert(eos_id_);
+  int32_t& end_of_turn = special_ids_[static_cast<size_t>(SpecialTokenKind::EndOfTurn)];
+  if (end_of_turn >= 0 && !IsEndOfGeneration(end_of_turn)) end_of_turn = SpecialId(SpecialTokenKind::Eos);
 }
 
 // Special tokens can remove the spaces next to them. GGUF files do not say which do, so like llama.cpp, go by the name
@@ -493,6 +557,17 @@ bool GgufTokenizer::IsSpecialToken(int32_t token_id) const noexcept {
     return t == kTokenTypeControl || t == kTokenTypeUserDefined || t == kTokenTypeUnused;
   }
   return token_id == bos_id_ || token_id == eos_id_;
+}
+
+bool GgufTokenizer::IsHidden(int32_t token_id) const noexcept {
+  if (token_id < 0 || static_cast<size_t>(token_id) >= token_types_.size()) return false;
+  const int32_t type = token_types_[static_cast<size_t>(token_id)];
+  return type == kTokenTypeControl || (type == kTokenTypeUnused && kind_ != TokenizerKind::Rwkv);
+}
+
+int32_t GgufTokenizer::SpecialId(SpecialTokenKind kind) const noexcept {
+  const auto index = static_cast<size_t>(kind);
+  return index < std::size(special_ids_) ? special_ids_[index] : -1;
 }
 
 bool GgufTokenizer::IsEndOfGeneration(int32_t token_id) const noexcept {
@@ -1083,7 +1158,7 @@ std::string GgufTokenizer::TokenToPiece(int32_t token_id, bool render_special) c
                             ? token_types_[static_cast<size_t>(token_id)]
                             : kTokenTypeNormal;
 
-  if (ttype == kTokenTypeControl || (ttype == kTokenTypeUnused && kind_ != TokenizerKind::Rwkv)) {
+  if (IsHidden(token_id)) {
     return render_special ? raw : std::string{};
   }
   if (ttype == kTokenTypeUserDefined) {
