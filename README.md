@@ -429,6 +429,22 @@ xpcom::QueryInterface<ISpeculativeExt>(ctx.Get())->GenerateSpeculative(
   Here `-c` is the real size of a chunk, and each starts with the start token if the model wants one; `llama-perplexity` makes
   chunks longer than asked for and only starts the first one with it.
 
+It also has two multiple-choice tests, which ask what fits best into a text:
+
+```bash
+# https://raw.githubusercontent.com/klosax/hellaswag_text_data/main/hellaswag_val_full.txt
+./build/litenpu_perplexity -m model.gguf -f hellaswag_val_full.txt --hellaswag --tasks 400
+# https://huggingface.co/datasets/ikawrakow/winogrande-eval-for-llama.cpp
+./build/litenpu_perplexity -m model.gguf -f winogrande-debiased-eval.csv --winogrande
+```
+
+- **Data:** the texts are from [HellaSwag](https://github.com/rowanz/hellaswag) (MIT licence) and Winogrande (the file above is
+  under Apache 2.0). They are not part of this repository.
+- **The tasks** and their scores are those of `llama-perplexity`, which only uses 400 tasks of HellaSwag by default. With few
+  tasks, the accuracy is uncertain: see the confidence interval.
+- **A difference in Winogrande:** if little text follows the missing word, `llama-perplexity` scores the second answer with the
+  wrong logits. Its source code says so too. This is right here, so the scores of a few tasks differ.
+
 ### Embeddings
 `--embedding` turns each `--prompt` into a vector and shows how similar the texts are:
 

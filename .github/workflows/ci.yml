@@ -868,6 +868,25 @@ jobs:
           assert ours["f32"]["kld"] < ours["int8"]["kld"] <= llama("llama")
           EOF
 
+          # Winogrande (Apache 2.0). llama.cpp scores the second answer of a few tasks wrongly, as its source says.
+          DATA="https://huggingface.co/datasets/ikawrakow/winogrande-eval-for-llama.cpp/resolve/93f7fb0697ca6cd2c7e5727dcba3b7200fa4014c"
+          curl -sSfL --retry 5 --retry-all-errors -o "$WORK/tasks.csv" "$DATA/winogrande-debiased-eval.csv"
+          echo "6726173ef65ffdc4abb0d28b755375d288ffb3eb41633bd833288c411c8ebf7c  $WORK/tasks.csv" | sha256sum -c -
+          llama llama-perplexity -m "$WORK/f32.gguf" -f "$WORK/tasks.csv" --winogrande --winogrande-tasks 150 \
+            -ctk f32 -ctv f32 > "$WORK/llama_tasks.txt"
+          ./build/litenpu_perplexity -m "$WORK/f32.gguf" -f "$WORK/tasks.csv" --winogrande --tasks 150 --act f32 \
+            -o json > "$WORK/tasks.json"
+          python3 - "$WORK" <<'EOF'
+          import json, re, sys
+          ours = json.load(open(f"{sys.argv[1]}/tasks.json"))["scores"]
+          rows = re.findall(r"^\d+\t\S+\t *(\S+) +(\S+) +[12]  [12]$", open(f"{sys.argv[1]}/llama_tasks.txt").read(), re.M)
+          assert len(rows) == 150 and len(ours) == 300, (len(rows), len(ours))
+          first = max(abs(float(row[0]) - ours[2 * i]) for i, row in enumerate(rows))
+          others = [i for i, row in enumerate(rows) if abs(float(row[1]) - ours[2 * i + 1]) > 0.01]
+          print("largest difference of a first answer:", first, "- second answers that differ:", others)
+          assert first < 0.01 and len(others) == 3
+          EOF
+
           # The perplexity itself. Only Stories starts each chunk with a start token.
           for name in SmolLM2-135M-Q4_K_M stories15M-q4_0; do
             llama llama-quantize --allow-requantize "$HOME/.cache/litenpu-real-gguf/$name.gguf" "$WORK/f32.gguf" F32 > /dev/null

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include "litenpu.hpp"
 #include "litenpu/sdk.hpp"
 #include "llm/json.hpp"
+#include "multiple_choice.hpp"
 #include "perplexity_report.hpp"
 #include "program_test.hpp"
 #include "test_harness.hpp"
@@ -310,6 +312,152 @@ TEST_CASE(StridesCountTheEndOfEachChunk) {
   EXPECT_EQ(Field(Run(arguments + "--chunks 3 --ppl-stride 8"), "n_tokens"), 24.0);
 }
 
+TEST_CASE(TaskFilesAreRead) {
+  std::vector<choice::Task> tasks;
+  EXPECT_EQ(choice::ParseHellaSwag("A cat\r\n2\na\nb\nc\nd\nA dog\n0\ne\nf\ng\nh", tasks), "");
+  EXPECT_EQ(tasks.size(), 2u);
+  EXPECT_EQ(tasks[0].texts[3], "A cat d");
+  EXPECT_EQ(tasks[0].right, 2u);
+  EXPECT_EQ(tasks[1].number, 1u);
+  for (const char* wrong : {"", "a\n1\na\nb\nc", "a\n4\na\nb\nc\nd", "a\nx\na\nb\nc\nd", "a\n11\na\nb\nc\nd"}) {
+    EXPECT_TRUE(choice::ParseHellaSwag(wrong, tasks) != "");
+  }
+
+  tasks.clear();
+  EXPECT_EQ(choice::ParseWinogrande("0,\"Hi, \"\"_\"\" is here.\",Al,\"B,o\",2\n1,_ x,a,b,1", tasks), "");
+  EXPECT_EQ(tasks.size(), 2u);
+  EXPECT_EQ(tasks[0].texts[1], "Hi, \"B,o\" is here.");
+  EXPECT_EQ(tasks[0].openings[0], "Hi, \"Al");
+  EXPECT_EQ(tasks[0].right, 1u);
+  for (const char* wrong : {"", "0,a _ b,c,d", "0,a b,c,d,1", "0,a _ b,c,d,3", "0,a _ b,c,d,1,2", "0,\"a _ b,c,d,1"}) {
+    EXPECT_TRUE(choice::ParseWinogrande(wrong, tasks) != "");
+  }
+}
+
+// The numbers of the tasks that llama-perplexity picks from its usual files with 10042 and 1267 tasks.
+TEST_CASE(TasksArePickedAsInLlamaCpp) {
+  const auto pick = [](size_t n_tasks, size_t n, bool hellaswag) {
+    std::vector<choice::Task> tasks(n_tasks);
+    for (size_t i = 0; i < n_tasks; ++i) tasks[i].number = i;
+    choice::Select(tasks, n, hellaswag);
+    std::vector<size_t> numbers;
+    for (const choice::Task& t : tasks) numbers.push_back(t.number + 1u);
+    return numbers;
+  };
+  using Numbers = std::vector<size_t>;
+  EXPECT_TRUE(pick(10042, 4, true) == (Numbers{4188, 10014, 7234, 9364}));
+  EXPECT_TRUE(pick(1267, 4, false) == (Numbers{529, 1263, 912, 1179}));
+  for (bool hellaswag : {false, true}) {
+    Numbers all = pick(100, 0, hellaswag);
+    std::sort(all.begin(), all.end());
+    for (size_t i = 0; i < 100u; ++i) EXPECT_EQ(all[i], i + 1u);
+  }
+}
+
+TEST_CASE(PlansScoreTheRightTokens) {
+  using Range = std::pair<size_t, size_t>;
+  choice::Plan plan;
+  EXPECT_TRUE(choice::MakePlan({{1, 2, 3, 4}, {1, 2, 5}}, {}, plan));
+  EXPECT_EQ(plan.n_common, 2u);
+  EXPECT_EQ(plan.Cells(), 5u);
+  EXPECT_TRUE(plan.scored[0] == Range(2, 4) && plan.scored[1] == Range(2, 3));
+  // Winogrande: with enough text behind the word, that is scored, without the last token.
+  EXPECT_TRUE(choice::MakePlan({{1, 2, 3, 4, 5, 6}, {1, 7, 8, 3, 4, 5, 6}}, {2, 3}, plan));
+  EXPECT_TRUE(plan.scored[0] == Range(2, 5) && plan.scored[1] == Range(3, 6));
+  // Otherwise the word counts too.
+  EXPECT_TRUE(choice::MakePlan({{1, 2, 3, 4}, {1, 7, 8, 3, 4}}, {2, 3}, plan));
+  EXPECT_TRUE(plan.scored[0] == Range(1, 3) && plan.scored[1] == Range(1, 4));
+  // Nothing predicts the first token.
+  EXPECT_TRUE(choice::MakePlan({{1, 2}, {3, 4}}, {}, plan));
+  EXPECT_TRUE(plan.scored[0] == Range(1, 2));
+  EXPECT_FALSE(choice::MakePlan({{1, 2}, {1, 2}}, {}, plan));
+  EXPECT_FALSE(choice::MakePlan({{1, 2}, {1, 2, 3}}, {}, plan));
+}
+
+TEST_CASE(AccuracyHasTheIntervalOfWilson) {
+  const choice::Accuracy a = choice::FindAccuracy(35, 100);
+  EXPECT_NEAR(a.part, 0.35, 1e-12);
+  EXPECT_NEAR(a.low, 0.263642, 1e-6);  // as llama-perplexity shows
+  EXPECT_NEAR(a.high, 0.447456, 1e-6);
+  EXPECT_NEAR(choice::FindAccuracy(0, 1).high, 0.793451, 1e-6);
+}
+
+// Many tasks at once give the scores of each answer evaluated alone.
+TEST_CASE(ProgramScoresEachAnswerAsIfAlone) {
+  const ModelFile model;
+  const Folder folder;
+  const std::string path = folder / "tasks.txt";
+  std::string hellaswag, winogrande;
+  for (size_t i = 0; i < 30u; ++i) {
+    const std::string text = SomeText(200 + i).substr(i, 170);
+    hellaswag += text.substr(0, 10 + i % 7u) + "\n" + std::to_string(i % 4u) + "\n";
+    for (size_t k = 0; k < 4u; ++k) hellaswag += static_cast<char>('a' + k) + text.substr(30 * k + 20, 1 + (i + 5u * k) % 23u) + "\n";
+    winogrande += std::to_string(i) + "," + text.substr(0, i % 9u) + "_" + text.substr(20, 1 + i % 11u) + ",ab" +
+                  text.substr(40, i % 3u) + ",cd" + text.substr(50, i % 5u) + "," + std::to_string(1u + i % 2u) + "\n";
+  }
+
+  auto rt = sdk::AcquireRuntime();
+  auto device = sdk::CreateDevice(rt.Get(), BackendKind::Cpu);
+  llm::SyntheticLlamaConfig config = ModelFile::Config();
+  const std::vector<uint8_t> bytes = llm::BuildSyntheticLlamaGguf(config);
+  auto loaded = sdk::LoadModelFromMemory(rt.Get(), device.Get(), xpcom::ByteSlice(bytes.data(), bytes.size()));
+  auto ctx = sdk::CreateContextEx(loaded.Get(), {});
+  auto batches = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
+  ModelInfo info{};
+  EXPECT_EQ(loaded->GetModelInfo(&info), xpcom::Result::Ok);
+  for (bool is_hellaswag : {true, false}) {
+    WriteFile(path, is_hellaswag ? hellaswag : winogrande);
+    const Output out = Run(model.Argument() + (is_hellaswag ? "--hellaswag" : "--winogrande") + " -o json -t 2 -f " + Quoted(path));
+    EXPECT_EQ(out.status, 0);
+    llm::Json json;
+    std::string error;
+    EXPECT_TRUE(llm::ParseJson(out.text, json, error));
+    std::vector<choice::Task> tasks;
+    EXPECT_EQ(is_hellaswag ? choice::ParseHellaSwag(hellaswag, tasks) : choice::ParseWinogrande(winogrande, tasks), "");
+    const size_t n_answers = tasks[0].texts.size();
+    if (json.Find("scores") == nullptr || json.Find("scores")->array.size() != tasks.size() * n_answers) {
+      EXPECT_TRUE(false);
+      continue;
+    }
+    size_t n_right = 0;
+    for (size_t t = 0; t < tasks.size(); ++t) {
+      const auto number = static_cast<size_t>(Float(json.Find("tasks")->array[t])) - 1u;
+      std::vector<std::vector<int32_t>> tokens(n_answers);
+      std::vector<size_t> n_opening;
+      for (size_t k = 0; k < n_answers; ++k) {
+        EXPECT_EQ(sdk::TokenizeToVector(loaded.Get(), tasks[number].texts[k], info.add_bos_token, tokens[k]), xpcom::Result::Ok);
+        if (is_hellaswag) continue;
+        std::vector<int32_t> opening;
+        EXPECT_EQ(sdk::TokenizeToVector(loaded.Get(), tasks[number].openings[k], info.add_bos_token, opening), xpcom::Result::Ok);
+        n_opening.push_back(opening.size());
+      }
+      choice::Plan plan;
+      EXPECT_TRUE(choice::MakePlan(std::move(tokens), n_opening, plan));
+      size_t best = 0;
+      std::vector<double> expected(n_answers);
+      for (size_t k = 0; k < n_answers; ++k) {
+        sdk::Batch batch;
+        for (int32_t token : plan.tokens[k]) batch.Add(token, 0, true);
+        BatchDesc desc = batch.Get();
+        EXPECT_EQ(ctx->ResetKvCache(), xpcom::Result::Ok);
+        EXPECT_EQ(batches->EvalBatch(&desc), xpcom::Result::Ok);
+        const auto [first, last] = plan.scored[k];
+        std::vector<float> logits(info.vocab_size);
+        for (size_t i = first; i < last; ++i) {
+          EXPECT_EQ(batches->GetBatchLogits(static_cast<uint32_t>(i - 1u), MutableFloatSlice(logits.data(), logits.size())),
+                    xpcom::Result::Ok);
+          expected[k] -= ppl::ScoreToken(logits.data(), ppl::FindSoftmax(logits.data(), logits.size()),
+                                         static_cast<size_t>(plan.tokens[k][i])).nll / static_cast<double>(last - first);
+        }
+        EXPECT_NEAR(Float(json.Find("scores")->array[t * n_answers + k]), expected[k], 1e-4);
+        if (expected[k] > expected[best]) best = k;
+      }
+      n_right += best == tasks[number].right ? 1u : 0u;
+    }
+    EXPECT_NEAR(Field(out, "accuracy"), static_cast<double>(n_right) / static_cast<double>(tasks.size()), 1e-6);
+  }
+}
+
 TEST_CASE(WrongOptionsAreErrors) {
   const ModelFile model;
   const Folder folder;
@@ -320,7 +468,8 @@ TEST_CASE(WrongOptionsAreErrors) {
        {std::string(), file + "-c 3", file + "-c 100000", file + "--chunks 0", file + "--ppl-stride 512", file + "--act x",
         file + "-ctk q5_0", file + "--nonsense", file + "-t 65", std::string("-f no_such_file"), std::string("--kl-divergence"),
         std::string("--kl-divergence --kl-divergence-base no_such_file"), file + "-c 32 --kl-divergence --kl-divergence-base x",
-        file + "-c 32 --ppl-stride 8 --kl-divergence-base x"}) {
+        file + "-c 32 --ppl-stride 8 --kl-divergence-base x", file + "--hellaswag", file + "--winogrande", file + "--tasks 3",
+        file + "--hellaswag --winogrande", file + "--hellaswag --chunks 3"}) {
     const Output out = Run(model.Argument() + wrong);
     if (out.status == 0) std::fprintf(stderr, "  accepted '%s'\n", wrong.c_str());
     EXPECT_TRUE(out.status != 0);
