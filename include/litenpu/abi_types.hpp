@@ -906,6 +906,43 @@ static_assert(std::is_standard_layout_v<LookupDrafterParams> && std::is_triviall
 static_assert(std::is_standard_layout_v<SpeculativeParams> && std::is_trivially_copyable_v<SpeculativeParams>);
 static_assert(std::is_standard_layout_v<SpeculativeStats> && std::is_trivially_copyable_v<SpeculativeStats>);
 
+// ---------------------------------------------------------------------------
+// Vocabulary, for IVocabularyExt.
+// ---------------------------------------------------------------------------
+
+// What GetTokenFlags says about a token. Ignore bits that you do not know: later versions can have more.
+inline constexpr uint32_t kTokenEndsReply = 1u << 0;  // the model ends its text or its turn with it
+inline constexpr uint32_t kTokenHidden = 1u << 1;     // GenerateEx does not write it into the text
+
+enum class SpecialTokenKind : uint32_t {
+  Bos = 0,        // this and the next one are those of ModelInfo
+  Eos = 1,
+  EndOfTurn = 2,  // can be the same as Eos
+  Separator = 3,  // between two texts; can be the same as Eos
+  Padding = 4,
+  // To fill in the middle of a text, usually code.
+  InfillPrefix = 5,
+  InfillSuffix = 6,
+  InfillMiddle = 7,
+  InfillRepository = 8,  // before the name of a repository
+  InfillFile = 9,        // before the name of a file
+};
+
+// Flags of TokenizeParams.
+inline constexpr uint32_t kTokenizeAddStart = 1u << 0;       // begin with Bos, if ModelInfo::add_bos_token
+inline constexpr uint32_t kTokenizeControlTokens = 1u << 1;  // text that is the name of a control token becomes that
+                                                             // token, as in IModel::Tokenize; never do this with text
+                                                             // that is not trusted
+inline constexpr uint32_t kTokenizeAddEnd = 1u << 2;         // end with Eos, if ModelInfo::add_eos_token
+
+// Parameters of IVocabularyExt::TokenizeEx. May get more fields at the end.
+struct TokenizeParams {
+  uint32_t struct_size = sizeof(TokenizeParams);
+  uint32_t flags = 0;
+};
+static_assert(std::is_standard_layout_v<TokenizeParams> && std::is_trivially_copyable_v<TokenizeParams>);
+static_assert(offsetof(TokenizeParams, flags) == 4 && sizeof(TokenizeParams) == 8);
+
 // Filled in by IKvCacheExt::GetKvCacheStats. Passed by pointer; the caller sets struct_size.
 struct KvCacheStats {
   uint32_t struct_size = sizeof(KvCacheStats);

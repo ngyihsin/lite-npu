@@ -2595,7 +2595,7 @@ class ChatReplyParserImpl final : public xpcom::Implements<ChatReplyParserImpl, 
 
 class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IChatTemplateExt, IChatTemplateExExt,
                                                          IChatReplyExt, IModelContextExt, ISamplerFactoryExt,
-                                                         IRerankExt, IDrafterFactoryExt> {
+                                                         IRerankExt, IDrafterFactoryExt, IVocabularyExt> {
  public:
   explicit LlamaModelImpl(std::shared_ptr<LoadedModelData> data) : data_(std::move(data)) {}
 
@@ -2773,6 +2773,57 @@ class LlamaModelImpl final : public xpcom::Implements<LlamaModelImpl, IModel, IC
         }
       }
       return xpcom::Result::Ok;
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    } catch (...) {
+      return xpcom::Result::ErrFailure;
+    }
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetTokenFlags(int32_t token_id, uint32_t* out_flags) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_flags);
+    *out_flags = 0;
+    const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+    if (token_id < 0 || static_cast<size_t>(token_id) >= tokenizer.VocabSize()) return xpcom::Result::ErrOutOfRange;
+    *out_flags = (tokenizer.IsEndOfGeneration(token_id) ? kTokenEndsReply : 0u) |
+                 (tokenizer.IsHidden(token_id) ? kTokenHidden : 0u);
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetSpecialToken(SpecialTokenKind kind, int32_t* out_token_id) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_token_id);
+    *out_token_id = -1;
+    if (static_cast<uint32_t>(kind) > static_cast<uint32_t>(SpecialTokenKind::InfillFile)) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    *out_token_id = data_->tokenizer.SpecialId(kind);
+    return *out_token_id >= 0 ? xpcom::Result::Ok : xpcom::Result::ErrNotFound;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) TokenizeEx(xpcom::StringView text,
+                                              TokenizeParams* params,
+                                              xpcom::IBuffer** out_tokens) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_tokens);
+    *out_tokens = nullptr;
+    TokenizeParams p{};
+    if (params != nullptr) {
+      if (params->struct_size < sizeof(uint32_t)) return xpcom::Result::ErrInvalidArg;
+      std::memcpy(&p, params, std::min<size_t>(params->struct_size, sizeof(p)));
+    }
+    if ((p.flags & ~(kTokenizeAddStart | kTokenizeControlTokens | kTokenizeAddEnd)) != 0u) {
+      return xpcom::Result::ErrInvalidArg;
+    }
+    if (text.data == nullptr && text.length > 0) return xpcom::Result::ErrInvalidArg;
+    const llm::GgufTokenizer& tokenizer = data_->tokenizer;
+    try {
+      std::vector<int32_t> tokens;
+      const int32_t bos = tokenizer.SpecialId(SpecialTokenKind::Bos), eos = tokenizer.SpecialId(SpecialTokenKind::Eos);
+      if ((p.flags & kTokenizeAddStart) != 0u && data_->info.add_bos_token && bos >= 0) tokens.push_back(bos);
+      const bool may_be_control = (p.flags & kTokenizeControlTokens) != 0u;
+      tokenizer.EncodeMarkedText({text.data, text.length}, {{text.length, may_be_control}}, tokens);
+      if ((p.flags & kTokenizeAddEnd) != 0u && data_->info.add_eos_token && eos >= 0) tokens.push_back(eos);
+      return xpcom::CreateStringBuffer(
+          xpcom::StringView(reinterpret_cast<const char*>(tokens.data()), tokens.size() * sizeof(int32_t)), out_tokens);
     } catch (const std::bad_alloc&) {
       return xpcom::Result::ErrOutOfMemory;
     } catch (...) {

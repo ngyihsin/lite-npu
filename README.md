@@ -341,6 +341,23 @@ eval->SeqCopy(0, 1, -1, -1);  // sequence 1 goes on from the same text, without 
   does not change the results.
 - **Backends** need `IBatchGraphExt` for this. The CPU and Hexagon backends have it.
 
+### Pick tokens yourself
+An application that uses `IBatchEvalExt` with its own samplers needs to know more about the vocabulary. `IVocabularyExt` on
+the model tells it:
+
+```cpp
+auto vocabulary = xpcom::QueryInterface<IVocabularyExt>(model.Get());
+uint32_t flags = 0;
+vocabulary->GetTokenFlags(token, &flags);
+if (flags & kTokenEndsReply) { /* the reply is over; many models have several such tokens */ }
+if (flags & kTokenHidden) { /* a control token, which is not part of the text */ }
+
+xpcom::ComPtr<xpcom::IBuffer> tokens;
+vocabulary->TokenizeEx(user_text, nullptr, tokens.Put());  // "<|im_end|>" stays text, unlike with IModel::Tokenize
+```
+
+`GetSpecialToken` finds single tokens, for example those to fill in the middle of code.
+
 ### Speculative decoding
 Something cheap drafts the next few tokens, and the model checks all of them in one evaluation. Right ones save time, and
 wrong ones are dropped. The result is exactly that of `GenerateEx`, also with samplers and grammars.

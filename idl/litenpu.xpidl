@@ -49,6 +49,7 @@ interface IBiasedAttentionExt;
 interface IDrafter;
 interface IDrafterFactoryExt;
 interface ISpeculativeExt;
+interface IVocabularyExt;
 
 /// Device-allocated or rpcmem zero-copy DMA buffer.
 [uuid("8f10a100-1111-4000-8000-000000000001")]
@@ -139,6 +140,7 @@ interface IInferenceContext : ISupports {
 };
 
 /// Loaded GGUF model holding quantized weights on the target INpuDevice.
+/// The const methods of IModel and of its extension interfaces can be called by several threads at once.
 [uuid("8f10a100-1111-4000-8000-000000000009")]
 interface IModel : ISupports {
   Result GetModelInfo(out ModelInfo out_info) const;
@@ -715,4 +717,21 @@ interface ISpeculativeExt : ISupports {
                              out IBuffer* out_text,
                              out GenerationStats out_stats,
                              in SpeculativeStats* out_speculative_stats);
+};
+
+/// Extension interface queried via QueryInterface on IModel. What an application needs to pick tokens itself.
+[uuid("8f10a100-1111-4000-8000-00000000002f")]
+interface IVocabularyExt : ISupports {
+  /// out_flags gets kTokenEndsReply, kTokenHidden, both or 0. A model can have several tokens that end a reply. Fails
+  /// with ErrOutOfRange if there is no such token.
+  Result GetTokenFlags(in int32 token_id, out uint32 out_flags) const;
+
+  /// Uses what the model file says, and otherwise the usual names of such tokens. Fails with ErrNotFound if the model has
+  /// none, and with ErrInvalidArg for a kind that this version of the library does not know.
+  Result GetSpecialToken(in SpecialTokenKind kind, out int32 out_token_id) const;
+
+  /// Turns text into tokens, stored as int32 in out_tokens. By default, no text becomes a control token. params may be
+  /// null for the defaults. Empty text is Ok, with the tokens that the flags add or none. Fails with ErrInvalidArg for
+  /// flags that do not exist.
+  Result TokenizeEx(in StringView text, in TokenizeParams* params, out IBuffer* out_tokens) const;
 };

@@ -2,13 +2,15 @@
 """Compares lite-npu's tokens with those of llama.cpp for a directory of vocabularies.
 
 The directory holds the vocabularies in llama.cpp's models directory, most with an .inp and an .out file. Every vocabulary
-is compared on those texts, and on a long text that llama-tokenize encodes here, with and without control tokens.
+is compared on those texts, and on a long text that llama-tokenize encodes here, with and without control tokens. The
+special tokens and those that end a reply have to be the same too.
 """
 
 import argparse
 import json
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,25 @@ def long_text(control: bool) -> str:
     return "".join(parts)
 
 
+def special_tokens_match(args: argparse.Namespace, vocabulary: pathlib.Path) -> bool:
+    log = subprocess.run([args.llama_tokenize, "-m", vocabulary, "-p", "x", "--log-verbosity", "4"], check=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode(errors="replace")
+    expected = set(re.findall(r": (BOS|EOS|SEP|PAD|FIM PRE|FIM SUF|FIM MID|FIM REP|FIM SEP|EOG) token += (\d+) ", log))
+    out = subprocess.run([args.test_tokenizer, "--special", vocabulary], check=True, stdout=subprocess.PIPE, text=True)
+    found = {tuple(line.rsplit(" ", 1)) for line in out.stdout.splitlines()}
+    # If there are several that end a turn, llama.cpp takes any of them.
+    found = {pair for pair in found if pair[0] != "EOT"}
+    # BERT ends texts with its separator. If the file does not say so, only lite-npu also calls that the end token.
+    if not any(name == "EOS" for name, _ in expected):
+        separators = {token for name, token in expected if name == "SEP"}
+        found = {pair for pair in found if pair[0] not in ("EOS", "EOG") or pair[1] not in separators}
+    if not expected or found != expected:
+        print(f"{vocabulary}: only in lite-npu: {sorted(found - expected)}, only in llama.cpp: {sorted(expected - found)}")
+        return False
+    print(f"{vocabulary}: {len(found)} special tokens are the same", flush=True)
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vocabularies", type=pathlib.Path, required=True)
@@ -52,6 +73,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         text_file, ids_file = pathlib.Path(tmp, "text"), pathlib.Path(tmp, "ids")
         for vocabulary in vocabularies:
+            failed += not special_tokens_match(args, vocabulary)
             if pathlib.Path(f"{vocabulary}.inp").exists():
                 failed += subprocess.run([args.test_tokenizer, vocabulary, f"{vocabulary}.inp", f"{vocabulary}.out"]).returncode
             for control in (False, True):

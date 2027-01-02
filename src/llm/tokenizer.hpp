@@ -55,6 +55,10 @@ class GgufTokenizer {
   // Ordinary text never becomes one of these.
   bool IsControlToken(int32_t id) const noexcept;
   bool IsEndOfGeneration(int32_t token_id) const noexcept;
+  // TokenToPiece leaves it out without render_special.
+  bool IsHidden(int32_t token_id) const noexcept;
+  // -1 if the vocabulary has no such token.
+  int32_t SpecialId(SpecialTokenKind kind) const noexcept;
 
   TokenizerKind Kind() const noexcept { return kind_; }
   int32_t BosId() const noexcept { return bos_id_; }
@@ -74,7 +78,8 @@ class GgufTokenizer {
     bool strip_right = false;  // removes spaces after it
   };
 
-  void FixTokenTypes();
+  void FindSpecialIds(const GgufFile& gguf);
+  void FixTokenTypes(const GgufFile& gguf);
   void SetStripping(const GgufFile& gguf);
   void EncodeText(std::string_view text,
                   const std::vector<std::pair<size_t, bool>>& parts,
@@ -117,6 +122,9 @@ class GgufTokenizer {
   std::vector<SpecialToken> special_tokens_;           // longest first
   std::vector<uint32_t> special_by_first_byte_[256];  // indices in special_tokens_
   std::unordered_set<int32_t> eog_ids_;
+  int32_t special_ids_[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // by SpecialTokenKind
+  int32_t infill_padding_id_ = -1;
+  int32_t end_of_message_id_ = -1;
   int32_t byte_token_ids_[256] = {};
 
   int32_t bos_id_ = 1;
