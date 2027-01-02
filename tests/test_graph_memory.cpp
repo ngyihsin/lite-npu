@@ -12,6 +12,7 @@
 #include "litenpu.hpp"
 #include "litenpu/sdk.hpp"
 #include "test_harness.hpp"
+#include "xpcom/implements.hpp"
 
 using namespace litenpu;
 using xpcom::ComPtr;
@@ -19,8 +20,13 @@ using xpcom::Result;
 
 // Counts the bytes of large allocations, and lets those of at least g_fail_from bytes fail while it is not 0.
 static std::atomic<size_t> g_fail_from{0}, g_large_bytes{0};
+static std::atomic<int> g_fail_at{0};  // lets one allocation fail: 1 is the next one
 constexpr size_t kLarge = 100000;
 void* operator new(size_t size) {
+  if (g_fail_at.load() > 0 && g_fail_at.fetch_sub(1) == 1) {
+    g_fail_at = -1;
+    throw std::bad_alloc();
+  }
   const size_t limit = g_fail_from.load();
   if (limit != 0u && size >= limit) throw std::bad_alloc();
   if (size >= kLarge) g_large_bytes += size;
@@ -96,6 +102,26 @@ struct Fixture {
     EXPECT_EQ(device->CreateTensor(desc, buffer.Get(), out.Put()), Result::Ok);
     return out;
   }
+};
+
+// A tensor of the application, which makes a new buffer each time.
+class NewBuffers final : public xpcom::Implements<NewBuffers, ITensor> {
+ public:
+  NewBuffers(ComPtr<INpuDevice> device, Floats values) : device_(std::move(device)), values_(std::move(values)) {}
+  XPCOM_METHOD_IMPL(Result) GetDesc(TensorDesc* out) const override {
+    *out = TensorDesc::Make2D(DataType::F32, values_.size(), 1);
+    return Result::Ok;
+  }
+  XPCOM_METHOD_IMPL(Result) GetBuffer(IDeviceBuffer** out) const override {
+    XPCOM_TRY(device_->AllocateBuffer(values_.size() * sizeof(float), kBufferNone, out));
+    return (*out)->Write(0, Bytes(values_));
+  }
+  XPCOM_METHOD_IMPL(Result) WriteData(xpcom::ByteSlice) override { return Result::ErrNotImplemented; }
+  XPCOM_METHOD_IMPL(Result) ReadData(xpcom::MutableByteSlice) const override { return Result::ErrNotImplemented; }
+
+ private:
+  ComPtr<INpuDevice> device_;
+  Floats values_;
 };
 
 constexpr BackendKind kBackends[] = {BackendKind::Cpu, BackendKind::HexagonHtp};
@@ -214,7 +240,111 @@ TEST_CASE(FusedOperationsKeepWhatOthersRead) {
   }
 }
 
+// Mul repeats its second input and takes the shape of the first one, which the fused operations can not do.
+TEST_CASE(FusedOperationsHaveTheShapesOfTheirInputs) {
+  const size_t n = 8, n_rows = 4;
+  for (const bool is_norm : {true, false}) {
+    for (const size_t other_rows : {size_t{1}, n_rows}) {
+      for (const bool is_first : {true, false}) {
+        Floats wanted;
+        for (const BackendKind kind : kBackends) {
+          Fixture f(kind);
+          ComPtr<ITensor> y, late;
+          {
+            const auto x = f.Input(Row(n * n_rows, 1.0f), n_rows), g = f.Input(Row(n * other_rows, 2.0f), other_rows);
+            const auto first = f.Scale(g.Get(), 1.0f), unrelated = f.Scale(x.Get(), 31.0f), held = f.Scale(first.Get(), 1.0f);
+            ComPtr<ITensor> mid, product;
+            EXPECT_EQ(is_norm ? f.graph->RmsNorm(x.Get(), 1e-5f, mid.Put()) : f.graph->SiLU(x.Get(), mid.Put()), Result::Ok);
+            EXPECT_EQ(is_first ? f.graph->Mul(mid.Get(), g.Get(), product.Put()) : f.graph->Mul(g.Get(), mid.Get(), product.Put()),
+                      Result::Ok);
+            EXPECT_EQ(f.graph->Add(product.Get(), held.Get(), y.Put()), Result::Ok);
+            late = f.Scale(unrelated.Get(), 1.0f);
+          }
+          for (int round = 0; round < 2; ++round) {
+            EXPECT_EQ(f.graph->Compute(), Result::Ok);
+            EXPECT_TRUE(Read(late.Get()) == Times(Row(n * n_rows, 1.0f), 31.0f));
+            const Floats got = Read(y.Get());
+            if (wanted.empty()) wanted = got;
+            EXPECT_EQ(got.size(), wanted.size());
+            for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], wanted[i], 1e-3);
+          }
+          GraphProfileStats stats{};
+          EXPECT_EQ(f.graph->GetProfileStats(&stats), Result::Ok);
+          const bool fits = is_norm ? other_rows == 1u && is_first : other_rows == n_rows;
+          EXPECT_EQ(stats.fused_node_count, kind == BackendKind::HexagonHtp && fits ? 1u : 0u);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE(TensorsNeedNotKeepTheirBuffer) {
+  for (const BackendKind kind : kBackends) {
+    Fixture f(kind);
+    ComPtr<ITensor> sum;
+    {
+      const auto a = xpcom::MakeComAs<ITensor, NewBuffers>(f.device, Row(64, 1.0f));
+      const auto b = xpcom::MakeComAs<ITensor, NewBuffers>(f.device, Times(Row(64, 1.0f), 10.0f));
+      EXPECT_EQ(f.graph->Add(a.Get(), b.Get(), sum.Put()), Result::Ok);
+    }
+    for (int round = 0; round < 2; ++round) {
+      EXPECT_EQ(f.graph->Compute(), Result::Ok);
+      EXPECT_TRUE(Read(sum.Get()) == Times(Row(64, 1.0f), 11.0f));
+    }
+  }
+}
+
+// An operation has its state as an output, and reads it too.
+TEST_CASE(FusedOperationsKeepAState) {
+  Floats wanted;
+  for (const BackendKind kind : kBackends) {
+    Fixture f(kind);
+    ComPtr<ITensor> last;
+    {
+      const auto x = f.Input(Row(4, 1.0f)), y = f.Input(Row(4, 2.0f));
+      const auto kernel = f.Input(Floats{1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f}, 4);
+      const auto runs = f.Input(std::vector<int32_t>{1, 0, 0}, 1, DataType::I32);
+      ComPtr<ITensor> state, product, out;
+      EXPECT_EQ(f.graph->SiLU(x.Get(), state.Put()), Result::Ok);
+      EXPECT_EQ(f.graph->Mul(state.Get(), y.Get(), product.Put()), Result::Ok);
+      SequenceStateParams params{};
+      params.states = state.Get();
+      params.runs = runs.Get();
+      auto recurrent = xpcom::QueryInterface<IRecurrentGraphExt>(f.graph.Get());
+      EXPECT_EQ(recurrent->CausalConv(product.Get(), kernel.Get(), &params, out.Put()), Result::Ok);
+      last = f.Chain(out, 2);
+    }
+    EXPECT_EQ(f.graph->Compute(), Result::Ok);
+    const Floats got = Read(last.Get());
+    if (wanted.empty()) wanted = got;
+    EXPECT_TRUE(wanted[0] > 0.5f);  // the state, not zeros
+    for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], wanted[i], 1e-4);
+  }
+}
+
 #if !defined(_WIN32)
+// Each allocation fails in turn. The application only sees an error, and the next run is right.
+TEST_CASE(AnyAllocationCanFail) {
+  for (const BackendKind kind : kBackends) {
+    int n_failed = 0;
+    for (Result hr = Result::ErrOutOfMemory; hr != Result::Ok; ++n_failed) {
+      Fixture f(kind);
+      const auto cache = f.Input(Floats(64)), x = f.Input(Row(64, 1.0f));
+      EXPECT_EQ(f.graph->SetRows(cache.Get(), x.Get(), 0), Result::Ok);
+      const auto last = f.Chain(x, 20);
+      g_fail_at = n_failed + 1;
+      hr = f.graph->Compute();
+      const bool has_failed = g_fail_at.exchange(0) < 0;
+      EXPECT_EQ(hr, has_failed ? Result::ErrOutOfMemory : Result::Ok);
+      if (has_failed) EXPECT_TRUE(Read(cache.Get()) == Floats(64));
+      if (n_failed > 10000 || (has_failed && hr == Result::Ok)) break;
+      EXPECT_EQ(f.graph->Compute(), Result::Ok);
+      EXPECT_TRUE(Read(cache.Get()) == Row(64, 1.0f) && Read(last.Get()) == Row(64, 1.0f));
+    }
+    EXPECT_TRUE(n_failed > 20);
+  }
+}
+
 // A result of another graph, which was never computed, gets its memory before the first operation too.
 TEST_CASE(LackOfMemoryForAnotherGraphChangesNothing) {
   Fixture f;

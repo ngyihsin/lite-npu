@@ -507,6 +507,58 @@ TEST_CASE(HybridGraphAndContextBinaryRoundtripWithoutRePrecompute) {
   for (const BackendKind kind : {BackendKind::Cpu, BackendKind::HexagonHtp}) HybridGraphAndContextBinaryRoundtripWithoutRePrecomputeOn(kind);
 }
 
+// Mul repeats its second input and takes the shape of the first one. The fused operations have to give the same.
+TEST_CASE(FusedOperationsHaveTheShapesOfTheirInputs) {
+  for (const BackendKind kind : {BackendKind::Cpu, BackendKind::HexagonHtp}) {
+    auto rt = sdk::AcquireRuntime();
+    ASSERT_TRUE(rt != nullptr);
+    ASSERT_EQ(rt->LoadBackendPlugin(LITENPU_HEXAGON_PLUGIN_PATH), xpcom::Result::Ok);
+    auto qnn = sdk::AcquireQnnBackend(rt.Get(), kind);
+    DeviceConfig dcfg{};
+    dcfg.transport = HexagonTransportMode::Simulator;
+    auto dev = sdk::CreateDevice(rt.Get(), kind, dcfg);
+    for (const char* op : {"RmsNorm", "SiLU"}) {
+      for (const bool is_first : {true, false}) {
+        for (const uint64_t other_rows : {uint64_t{1}, uint64_t{4}}) {
+          constexpr uint64_t K = 8, R = 4;
+          const uint64_t out_rows = is_first ? R : other_rows;
+          std::vector<float> x(K * R), g(K * other_rows), results[2];
+          for (size_t i = 0; i < x.size(); ++i) x[i] = 0.25f * static_cast<float>(i) - 3.0f;
+          for (size_t i = 0; i < g.size(); ++i) g[i] = 1.0f + static_cast<float>(i);
+          for (const bool is_fused : {false, true}) {
+            QnnContextConfig ccfg{};
+            ccfg.enable_fusion = is_fused;
+            xpcom::ComPtr<IQnnContext> ctx;
+            xpcom::ComPtr<IQnnGraph> graph;
+            xpcom::ComPtr<ITensor> tx, tg, tmid, ty;
+            ASSERT_EQ(qnn->CreateContext(dev.Get(), ccfg, ctx.Put()), xpcom::Result::Ok);
+            ASSERT_EQ(ctx->CreateGraph("shapes", graph.Put()), xpcom::Result::Ok);
+            const auto x_desc = TensorDesc::Make2D(DataType::F32, K, R);
+            ASSERT_EQ(graph->CreateTensor("x", QnnTensorRole::AppWrite, x_desc, nullptr, {}, tx.Put()), xpcom::Result::Ok);
+            ASSERT_EQ(graph->CreateTensor("g", QnnTensorRole::Static, TensorDesc::Make2D(DataType::F32, K, other_rows), nullptr,
+                                          AsBytes(g), tg.Put()), xpcom::Result::Ok);
+            ASSERT_EQ(graph->CreateTensor("mid", QnnTensorRole::Native, x_desc, nullptr, {}, tmid.Put()), xpcom::Result::Ok);
+            ASSERT_EQ(graph->CreateTensor("y", QnnTensorRole::AppRead, TensorDesc::Make2D(DataType::F32, K, out_rows), nullptr, {},
+                                          ty.Put()), xpcom::Result::Ok);
+            ASSERT_EQ(sdk::AddNode(graph.Get(), "n0", kBuiltinPackageName, op, {}, {tx.Get()}, {tmid.Get()}), xpcom::Result::Ok);
+            ASSERT_EQ(sdk::AddNode(graph.Get(), "n1", kBuiltinPackageName, "Mul", {},
+                                   {is_first ? tmid.Get() : tg.Get(), is_first ? tg.Get() : tmid.Get()}, {ty.Get()}),
+                      xpcom::Result::Ok);
+            ASSERT_EQ(graph->Finalize(nullptr), xpcom::Result::Ok);
+            ASSERT_EQ(tx->WriteData(AsBytes(x)), xpcom::Result::Ok);
+            ASSERT_EQ(sdk::ExecuteGraph(graph.Get()), xpcom::Result::Ok);
+            auto& out = results[is_fused ? 1 : 0];
+            out.resize(K * out_rows);
+            ASSERT_EQ(ty->ReadData(AsMutBytes(out)), xpcom::Result::Ok);
+          }
+          for (size_t i = 0; i < results[0].size(); ++i) EXPECT_NEAR(results[1][i], results[0][i], 1e-4);
+        }
+      }
+    }
+  }
+  EXPECT_EQ(ShutdownRuntime(), xpcom::Result::Ok);
+}
+
 TEST_CASE(RegisterMemoryDmaFdZeroCopy) {
   {
     auto rt = sdk::AcquireRuntime();

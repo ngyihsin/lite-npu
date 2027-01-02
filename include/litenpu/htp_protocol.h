@@ -172,6 +172,8 @@ typedef struct HtpProfDesc {
   uint8_t used_hvx;
 } HtpProfDesc;
 
+// The operations of a batch have to run in order, each after the one before is done. Different tensors can use the same
+// bytes at different times, so the tensor indices do not show all dependencies between operations.
 typedef struct HtpOpBatchReq {
   uint64_t seq;
   uint32_t n_bufs;

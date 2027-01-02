@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
@@ -99,8 +100,15 @@ void* HtpSimulator::AllocRpcMem(size_t size, int32_t* out_fd) {
   }
   std::lock_guard<std::mutex> lock(mutex_);
   const int32_t fd = next_fd_++;
-  allocs_[ptr] = AllocRecord{fd, aligned};
-  mapped_[fd] = MappedRegion{ptr, aligned};
+  try {
+    allocs_[ptr] = AllocRecord{fd, aligned};
+    mapped_[fd] = MappedRegion{ptr, aligned};
+  } catch (const std::bad_alloc&) {
+    allocs_.erase(ptr);
+    FreeAligned(ptr);
+    if (out_fd != nullptr) *out_fd = -1;
+    return nullptr;
+  }
   if (out_fd != nullptr) *out_fd = fd;
   return ptr;
 }

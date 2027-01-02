@@ -157,13 +157,8 @@ struct HexagonSession {
 
 class HexagonBuffer final : public xpcom::Implements<HexagonBuffer, IDeviceBuffer> {
  public:
-  struct Later {};  // allocates the memory when it is needed
-
+  // Allocates nothing yet: that is done by the first call of Memory, or when someone writes or maps the buffer.
   HexagonBuffer(std::shared_ptr<HexagonSession> session, size_t byte_size, uint32_t flags)
-      : HexagonBuffer(std::move(session), byte_size, flags, Later{}) {
-    (void)Memory();
-  }
-  HexagonBuffer(std::shared_ptr<HexagonSession> session, size_t byte_size, uint32_t flags, Later)
       : session_(std::move(session)),
         byte_size_(byte_size),
         flags_(flags | kBufferZeroCopyRpcMem | kBufferHostVisible) {}
@@ -333,8 +328,7 @@ class HexagonComputeGraph final
     const uint64_t byte_size = desc.ByteSize();
     if (byte_size > static_cast<uint64_t>(PTRDIFF_MAX)) return xpcom::Result::ErrOutOfMemory;
     try {
-      auto buffer = xpcom::MakeCom<HexagonBuffer>(session_, static_cast<size_t>(byte_size), kBufferNone,
-                                                  HexagonBuffer::Later{});
+      auto buffer = xpcom::MakeCom<HexagonBuffer>(session_, static_cast<size_t>(byte_size), kBufferNone);
       XPCOM_TRY(device_->CreateTensor(desc, buffer.Get(), out_tensor));
       results_.push_back(std::move(buffer));
     } catch (const std::bad_alloc&) {
@@ -883,12 +877,12 @@ class HexagonComputeGraph final
 
     HtpOpBatchRsp rsp{};
     const auto t0 = std::chrono::steady_clock::now();
-    const HtpStatus st = session_->SubmitBatch(req,
-                                               cmd_buf_fd_,
-                                               cmd_buf_ptr_,
-                                               cmd_buf_size_,
-                                               stats_.fused_node_count,
-                                               rsp);
+    HtpStatus st = HTP_STATUS_INTERNAL_ERR;
+    try {
+      st = session_->SubmitBatch(req, cmd_buf_fd_, cmd_buf_ptr_, cmd_buf_size_, stats_.fused_node_count, rsp);
+    } catch (const std::bad_alloc&) {  // from the simulator, before the first operation
+      return xpcom::Result::ErrOutOfMemory;
+    }
     const auto t1 = std::chrono::steady_clock::now();
 
     if (st != HTP_STATUS_OK) {
@@ -914,24 +908,53 @@ class HexagonComputeGraph final
     std::vector<xpcom::ComPtr<ITensor>> dsts;
   };
 
+  static ITensor* OtherInput(const Node& node, const ITensor* input) {
+    return node.srcs[node.srcs[0].Get() == input ? 1u : 0u].Get();
+  }
+
+  // True if all values of a tensor follow each other, as F32.
+  static bool IsPlainF32(const TensorDesc& d) {
+    const TensorDesc plain = TensorDesc::Make(DataType::F32, d.rank, d.ne[0], d.ne[1], d.ne[2], d.ne[3]);
+    return d.dtype == DataType::F32 && std::equal(plain.nb, plain.nb + 4, d.nb);
+  }
+  static bool HasSameShape(const TensorDesc& a, const TensorDesc& b) { return std::equal(a.ne, a.ne + 4, b.ne); }
+
+  // Mul takes its shape from the first input and repeats the second one, but the fused operations do not. They write as
+  // much as x has, read one row of gamma, and read as much of up as they write.
+  static bool CanFuseNorm(ITensor* x, ITensor* gamma, ITensor* out) {
+    TensorDesc xd{}, gd{}, od{};
+    return xpcom::Succeeded(x->GetDesc(&xd)) && xpcom::Succeeded(gamma->GetDesc(&gd)) &&
+           xpcom::Succeeded(out->GetDesc(&od)) && IsPlainF32(gd) && gd.ne[0] == xd.ne[0] &&
+           gd.ElementCount() == gd.ne[0] && HasSameShape(xd, od);
+  }
+  static bool CanFuseSwiGlu(ITensor* gate, ITensor* up, ITensor* out) {
+    TensorDesc gd{}, ud{}, od{};
+    return xpcom::Succeeded(gate->GetDesc(&gd)) && xpcom::Succeeded(up->GetDesc(&ud)) &&
+           xpcom::Succeeded(out->GetDesc(&od)) && IsPlainF32(gd) && IsPlainF32(ud) && HasSameShape(gd, ud) &&
+           HasSameShape(gd, od);
+  }
+
   // Sets lowered_.
   xpcom::Result FuseNodes() {
     const bool do_fuse = session_->enable_fusion.load(std::memory_order_relaxed);
     do_tile_ = session_->enable_weight_tiling.load(std::memory_order_relaxed);
     const bool do_hmx = session_->enable_hmx.load(std::memory_order_relaxed);
 
-    // Count source references for single-use fusion safety. Other tensors can read the same buffer.
+    // A result between two operations can only go if nothing else uses it: also not through another tensor on the same
+    // buffer, or as the state of a recurrent operation, which is an output.
     std::unordered_map<IDeviceBuffer*, uint32_t> use_count;
     for (const auto& node : nodes_) {
-      for (const auto& s : node.srcs) {
-        xpcom::ComPtr<IDeviceBuffer> buffer;
-        XPCOM_TRY(s->GetBuffer(buffer.Put()));
-        ++use_count[buffer.Get()];
+      for (const auto* operands : {&node.srcs, &node.dsts}) {
+        for (const auto& t : *operands) {
+          xpcom::ComPtr<IDeviceBuffer> buffer;
+          XPCOM_TRY(t->GetBuffer(buffer.Put()));
+          ++use_count[buffer.Get()];
+        }
       }
     }
-    auto count_uses = [&](ITensor* t) -> uint32_t {
+    auto only_between = [&](ITensor* t) {
       xpcom::ComPtr<IDeviceBuffer> buffer;
-      return xpcom::Succeeded(t->GetBuffer(buffer.Put())) ? use_count[buffer.Get()] : 0u;
+      return xpcom::Succeeded(t->GetBuffer(buffer.Put())) && use_count[buffer.Get()] == 2u;
     };
 
     // Fusion lowering pass (mirrors ggml-hexagon htp-fusion.cpp).
@@ -948,8 +971,9 @@ class HexagonComputeGraph final
         if (cur.desc.opcode == HTP_OP_RMS_NORM && nxt.desc.opcode == HTP_OP_MUL &&
             cur.dsts.size() == 1 && nxt.srcs.size() == 2 && nxt.dsts.size() == 1) {
           ITensor* mid = cur.dsts[0].Get();
-          if (count_uses(mid) == 1 && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid)) {
-            ITensor* gamma = (nxt.srcs[0].Get() == mid) ? nxt.srcs[1].Get() : nxt.srcs[0].Get();
+          if (only_between(mid) && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid) &&
+              CanFuseNorm(cur.srcs[0].Get(), OtherInput(nxt, mid), nxt.dsts[0].Get())) {
+            ITensor* gamma = OtherInput(nxt, mid);
             Node fused;
             fused.desc = cur.desc;
             fused.desc.opcode = HTP_OP_RMS_NORM_MUL;
@@ -968,8 +992,9 @@ class HexagonComputeGraph final
         if (cur.desc.opcode == HTP_OP_UNARY_SILU && nxt.desc.opcode == HTP_OP_MUL &&
             cur.dsts.size() == 1 && nxt.srcs.size() == 2 && nxt.dsts.size() == 1) {
           ITensor* mid = cur.dsts[0].Get();
-          if (count_uses(mid) == 1 && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid)) {
-            ITensor* up = (nxt.srcs[0].Get() == mid) ? nxt.srcs[1].Get() : nxt.srcs[0].Get();
+          if (only_between(mid) && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid) &&
+              CanFuseSwiGlu(cur.srcs[0].Get(), OtherInput(nxt, mid), nxt.dsts[0].Get())) {
+            ITensor* up = OtherInput(nxt, mid);
             Node fused;
             fused.desc.opcode = HTP_OP_GLU_SWIGLU;
             fused.desc.flags |= HTP_OPFLAG_FUSED | HTP_OPFLAG_USE_HVX;
@@ -1023,6 +1048,7 @@ class HexagonComputeGraph final
     compiled_bufs_.clear();
     compiled_tensors_.clear();
     compiled_ops_.clear();
+    other_buffers_.clear();
 
     core::ResultPlan plan;
     XPCOM_TRY(core::PlanResults(lowered_, nodes_, results_, plan));
@@ -1035,7 +1061,7 @@ class HexagonComputeGraph final
       shared_size_ = plan.shared_size;
     }
 
-    // Deduplicated HtpBufDesc[] and HtpTensorDesc[] tables. nodes_ keeps the tensors and their buffers.
+    // Deduplicated HtpBufDesc[] and HtpTensorDesc[] tables.
     std::unordered_map<IDeviceBuffer*, uint16_t> buf_map;
     std::unordered_map<ITensor*, uint16_t> tensor_map;
 
@@ -1070,6 +1096,7 @@ class HexagonComputeGraph final
       uint64_t offset = td.byte_offset;
       if (result == core::ResultPlan::kNone) {
         XPCOM_TRY(t->GetBuffer(buf.Put()));
+        other_buffers_.push_back(buf);
       } else if (plan.results[result].shared) {
         own = shared_memory_.Get();
         offset += plan.results[result].use.offset;
@@ -1225,6 +1252,7 @@ class HexagonComputeGraph final
   std::vector<xpcom::ComPtr<HexagonBuffer>> results_;  // the buffers from CreateResult
   xpcom::ComPtr<HexagonBuffer> shared_memory_;
   size_t shared_size_ = 0;
+  std::vector<xpcom::ComPtr<IDeviceBuffer>> other_buffers_;  // tensors of an application may not keep their buffer
   bool do_tile_ = false;
 
   void* cmd_buf_ptr_ = nullptr;

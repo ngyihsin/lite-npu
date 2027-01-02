@@ -870,9 +870,10 @@ class CpuComputeGraph final
     return xpcom::Result::Ok;
   }
 
-  static xpcom::Result MapTensor(ITensor* t, bool writable, uint8_t** out) {
+  xpcom::Result MapTensor(ITensor* t, bool writable, uint8_t** out) {
     xpcom::ComPtr<IDeviceBuffer> buffer;
     XPCOM_TRY(t->GetBuffer(buffer.Put()));
+    other_buffers_.push_back(buffer);
     void* memory = nullptr;
     XPCOM_TRY(writable ? buffer->MapMutable(&memory) : buffer->MapReadOnly(&memory));
     *out = static_cast<uint8_t*>(memory);
@@ -906,6 +907,7 @@ class CpuComputeGraph final
       if (result.shared) shared_.push_back(result.use);
     }
     operand_memory_.assign(plan.operands.size(), nullptr);
+    other_buffers_.clear();
     size_t operand = 0;
     for (const Node& node : nodes_) {
       for (size_t i = 0; i < node.srcs.size() + node.dsts.size(); ++i, ++operand) {
@@ -937,6 +939,7 @@ class CpuComputeGraph final
   // From AssignMemory:
   std::vector<MemoryUse> shared_;         // the places in the arena
   std::vector<uint8_t*> operand_memory_;  // for each input and output of each operation
+  std::vector<xpcom::ComPtr<IDeviceBuffer>> other_buffers_;  // tensors of an application may not keep their buffer
   std::unique_ptr<uint8_t[]> arena_;
   size_t arena_size_ = 0;
   bool compiled_ = false;

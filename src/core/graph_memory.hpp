@@ -19,7 +19,8 @@ struct MemoryUse {
 };
 
 // Gives each use a place in one block, so that no two of them overlap while both are needed, and returns the size of the
-// block. The places are aligned for the vectors of HVX. An operation never gets the memory of its own inputs for its result, because last_use is included.
+// block. The places are aligned for the vectors of HVX. An operation never gets the memory of its own inputs for its
+// result, because last_use is included.
 // Throws std::bad_alloc if the block would be too large.
 inline size_t PlaceMemory(std::vector<MemoryUse>& uses) {
   static constexpr size_t kAlignment = 128, kLimit = static_cast<size_t>(PTRDIFF_MAX) - kAlignment;
