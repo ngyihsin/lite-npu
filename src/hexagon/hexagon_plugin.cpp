@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -11,6 +12,7 @@
 #include "core/cpu_kernels.hpp"
 #include "core/biased_attention_graph.hpp"
 #include "core/recurrent_graph.hpp"
+#include "core/result_memory.hpp"
 #include "hexagon/fastrpc_driver.hpp"
 #include "hexagon/htp_simulator.hpp"
 #include "litenpu.hpp"
@@ -155,21 +157,32 @@ struct HexagonSession {
 
 class HexagonBuffer final : public xpcom::Implements<HexagonBuffer, IDeviceBuffer> {
  public:
+  // Allocates nothing yet: that is done by the first call of Memory, or when someone writes or maps the buffer.
   HexagonBuffer(std::shared_ptr<HexagonSession> session, size_t byte_size, uint32_t flags)
       : session_(std::move(session)),
         byte_size_(byte_size),
-        flags_(flags | kBufferZeroCopyRpcMem | kBufferHostVisible) {
-    ptr_ = session_->AllocRpcMem(byte_size_, &fd_);
-  }
+        flags_(flags | kBufferZeroCopyRpcMem | kBufferHostVisible) {}
 
   ~HexagonBuffer() override {
-    if (ptr_ != nullptr && session_) {
-      session_->FreeRpcMem(ptr_, byte_size_, fd_);
-      ptr_ = nullptr;
-    }
+    if (void* memory = memory_.load(std::memory_order_acquire)) session_->FreeRpcMem(memory, byte_size_, fd_);
   }
 
-  bool Valid() const noexcept { return ptr_ != nullptr; }
+  // For the graph. The memory of this buffer, or null if there is not enough.
+  void* Memory() const {
+    void* memory = memory_.load(std::memory_order_acquire);
+    if (memory != nullptr) return memory;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    memory = memory_.load(std::memory_order_relaxed);
+    if (memory == nullptr) {
+      memory = session_->AllocRpcMem(byte_size_, &fd_);
+      memory_.store(memory, std::memory_order_release);
+    }
+    return memory;
+  }
+  // For the graph, after Memory.
+  int32_t Fd() const noexcept { return fd_; }
+  // For the graph. True if someone may have a pointer or a descriptor of the memory, or has written to it.
+  bool IsExposed() const noexcept { return exposed_.load(std::memory_order_acquire); }
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetByteSize(size_t* out_value) const override {
     XPCOM_ENSURE_ARG_POINTER(out_value);
@@ -185,6 +198,9 @@ class HexagonBuffer final : public xpcom::Implements<HexagonBuffer, IDeviceBuffe
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetDmaFd(int32_t* out_value) const override {
     XPCOM_ENSURE_ARG_POINTER(out_value);
+    *out_value = -1;
+    void* memory = nullptr;
+    XPCOM_TRY(Map(&memory));
     *out_value = fd_;
     return xpcom::Result::Ok;
   }
@@ -196,8 +212,10 @@ class HexagonBuffer final : public xpcom::Implements<HexagonBuffer, IDeviceBuffe
     if (data.length > 0 && data.data == nullptr) {
       return xpcom::Result::ErrInvalidArg;
     }
+    void* memory = nullptr;
+    XPCOM_TRY(Map(&memory));
     if (data.length > 0) {
-      std::memcpy(static_cast<uint8_t*>(ptr_) + offset, data.data, data.length);
+      std::memcpy(static_cast<uint8_t*>(memory) + offset, data.data, data.length);
     }
     return xpcom::Result::Ok;
   }
@@ -211,32 +229,35 @@ class HexagonBuffer final : public xpcom::Implements<HexagonBuffer, IDeviceBuffe
       return xpcom::Result::ErrInvalidArg;
     }
     if (out_data.length > 0) {
-      std::memcpy(out_data.data, static_cast<const uint8_t*>(ptr_) + offset, out_data.length);
+      const void* memory = memory_.load(std::memory_order_acquire);
+      if (memory != nullptr) {
+        std::memcpy(out_data.data, static_cast<const uint8_t*>(memory) + offset, out_data.length);
+      } else {
+        std::memset(out_data.data, 0, out_data.length);
+      }
     }
     return xpcom::Result::Ok;
   }
 
-  XPCOM_METHOD_IMPL(xpcom::Result) MapReadOnly(void** out_ptr) const override {
-    XPCOM_ENSURE_ARG_POINTER(out_ptr);
-    *out_ptr = ptr_;
-    return xpcom::Result::Ok;
-  }
-
-  XPCOM_METHOD_IMPL(xpcom::Result) MapMutable(void** out_ptr) override {
-    XPCOM_ENSURE_ARG_POINTER(out_ptr);
-    *out_ptr = ptr_;
-    return xpcom::Result::Ok;
-  }
-
-  void* RawPtr() const noexcept { return ptr_; }
-  int32_t Fd() const noexcept { return fd_; }
+  XPCOM_METHOD_IMPL(xpcom::Result) MapReadOnly(void** out_ptr) const override { return Map(out_ptr); }
+  XPCOM_METHOD_IMPL(xpcom::Result) MapMutable(void** out_ptr) override { return Map(out_ptr); }
 
  private:
+  xpcom::Result Map(void** out_ptr) const {
+    XPCOM_ENSURE_ARG_POINTER(out_ptr);
+    *out_ptr = Memory();
+    if (*out_ptr == nullptr) return xpcom::Result::ErrOutOfMemory;
+    exposed_.store(true, std::memory_order_release);
+    return xpcom::Result::Ok;
+  }
+
   std::shared_ptr<HexagonSession> session_;
   size_t byte_size_ = 0;
   uint32_t flags_ = 0;
-  void* ptr_ = nullptr;
-  int32_t fd_ = -1;
+  mutable std::mutex mutex_;  // for the allocation
+  mutable std::atomic<void*> memory_{nullptr};
+  mutable int32_t fd_ = -1;
+  mutable std::atomic<bool> exposed_{false};
 };
 
 class HexagonTensor final : public xpcom::Implements<HexagonTensor, ITensor> {
@@ -299,8 +320,24 @@ class HexagonComputeGraph final
     return device_->CreateTensor(desc, buf.Get(), out_tensor);
   }
 
-  // For recurrent_graph.hpp and biased_attention_graph.hpp. A tensor that the next operation computes.
-  xpcom::Result CreateResult(TensorDesc desc, ITensor** out_tensor) { return CreateNodeTensor(desc, out_tensor); }
+  // Also for recurrent_graph.hpp and biased_attention_graph.hpp. A tensor that the next operation computes. It gets its
+  // memory in Compute, which can use the same memory for several results.
+  xpcom::Result CreateResult(TensorDesc desc, ITensor** out_tensor) {
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    *out_tensor = nullptr;
+    const uint64_t byte_size = desc.ByteSize();
+    if (byte_size > static_cast<uint64_t>(PTRDIFF_MAX)) return xpcom::Result::ErrOutOfMemory;
+    try {
+      auto buffer = xpcom::MakeCom<HexagonBuffer>(session_, static_cast<size_t>(byte_size), kBufferNone);
+      XPCOM_TRY(device_->CreateTensor(desc, buffer.Get(), out_tensor));
+      results_.push_back(std::move(buffer));
+    } catch (const std::bad_alloc&) {
+      if (*out_tensor != nullptr) (*out_tensor)->Release();
+      *out_tensor = nullptr;
+      return xpcom::Result::ErrOutOfMemory;
+    }
+    return xpcom::Result::Ok;
+  }
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetRows(ITensor* weights,
                                            ITensor* indices,
@@ -312,7 +349,7 @@ class HexagonComputeGraph final
     XPCOM_TRY(weights->GetDesc(&wd));
     XPCOM_TRY(indices->GetDesc(&id));
     TensorDesc od = TensorDesc::Make2D(DataType::F32, wd.ne[0], id.ne[0]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_GET_ROWS, {weights, indices}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -336,7 +373,7 @@ class HexagonComputeGraph final
     TensorDesc ad{};
     XPCOM_TRY(a->GetDesc(&ad));
     TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_ADD, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -348,7 +385,7 @@ class HexagonComputeGraph final
     TensorDesc ad{};
     XPCOM_TRY(a->GetDesc(&ad));
     TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_MUL, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -359,7 +396,7 @@ class HexagonComputeGraph final
     TensorDesc ad{};
     XPCOM_TRY(a->GetDesc(&ad));
     TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SCALE;
     desc.params[0] = core::PackFloatParam(factor);
@@ -373,7 +410,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_RMS_NORM;
     desc.params[0] = core::PackFloatParam(eps);
@@ -387,7 +424,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_LAYER_NORM;
     desc.params[0] = core::PackFloatParam(eps);
@@ -401,7 +438,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_UNARY_GELU;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
@@ -426,7 +463,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }
@@ -458,8 +495,8 @@ class HexagonComputeGraph final
     }
     xpcom::ComPtr<ITensor> ids;
     xpcom::ComPtr<ITensor> weights;
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::I32, p.n_selected, sd.ne[1]), ids.Put()));
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, p.n_selected, sd.ne[1]), weights.Put()));
+    XPCOM_TRY(CreateResult(TensorDesc::Make2D(DataType::I32, p.n_selected, sd.ne[1]), ids.Put()));
+    XPCOM_TRY(CreateResult(TensorDesc::Make2D(DataType::F32, p.n_selected, sd.ne[1]), weights.Put()));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SELECT_EXPERTS;
     desc.params[0] = static_cast<int32_t>(p.gating);
@@ -490,7 +527,7 @@ class HexagonComputeGraph final
     if (wd.ne[0] != xd.ne[0] || (xd.ne[1] != 1u && xd.ne[1] != id.ne[0]) || xd.ne[2] != id.ne[1]) {
       return xpcom::Result::ErrInvalidArg;
     }
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, 3, wd.ne[1], id.ne[0], id.ne[1], 1), out_tensor));
+    XPCOM_TRY(CreateResult(TensorDesc::Make(DataType::F32, 3, wd.ne[1], id.ne[0], id.ne[1], 1), out_tensor));
     RecordOp(HTP_OP_MUL_MAT_ID, {weights, x, ids}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -503,7 +540,7 @@ class HexagonComputeGraph final
     XPCOM_TRY(x->GetDesc(&xd));
     XPCOM_TRY(weights->GetDesc(&wd));
     if (wd.ne[0] != xd.ne[1] || wd.ne[1] != xd.ne[2]) return xpcom::Result::ErrInvalidArg;
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[2]), out_tensor));
+    XPCOM_TRY(CreateResult(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[2]), out_tensor));
     RecordOp(HTP_OP_SUM_EXPERTS, {x, weights}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -517,7 +554,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     if (xd.dtype != DataType::F32 || count == 0u || uint64_t{first} + count > xd.ne[0]) return xpcom::Result::ErrInvalidArg;
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, xd.rank, count, xd.ne[1], xd.ne[2], xd.ne[3]), out_tensor));
+    XPCOM_TRY(CreateResult(TensorDesc::Make(DataType::F32, xd.rank, count, xd.ne[1], xd.ne[2], xd.ne[3]), out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SLICE_ROWS;
     desc.params[0] = static_cast<int32_t>(first);
@@ -536,7 +573,7 @@ class HexagonComputeGraph final
     for (int i = 1; i < 4; ++i) {
       if (ad.ne[i] != bd.ne[i]) return xpcom::Result::ErrInvalidArg;
     }
-    XPCOM_TRY(CreateNodeTensor(
+    XPCOM_TRY(CreateResult(
         TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0] + bd.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]), out_tensor));
     RecordOp(HTP_OP_JOIN_ROWS, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
@@ -581,7 +618,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_CLAMP;
     desc.params[0] = core::PackFloatParam(lowest);
@@ -596,7 +633,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_UNARY_TANH;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
@@ -609,7 +646,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_UNARY_SILU, {x}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -623,7 +660,7 @@ class HexagonComputeGraph final
     TensorDesc gd{};
     XPCOM_TRY(gate->GetDesc(&gd));
     TensorDesc od = TensorDesc::Make(DataType::F32, gd.rank, gd.ne[0], gd.ne[1], gd.ne[2], gd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_GLU_SWIGLU, {gate, up}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -641,7 +678,7 @@ class HexagonComputeGraph final
       return xpcom::Result::ErrInvalidArg;
     }
     TensorDesc od = TensorDesc::Make2D(DataType::F32, wd.ne[1], ad.ne[1] * ad.ne[2] * ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_MUL_MAT, {weights, activations}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -661,7 +698,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_ROPE;
     desc.params[0] = params.start_pos;
@@ -688,7 +725,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_ROPE_POS;
     desc.params[1] = core::PackFloatParam(params.freq_base);
@@ -709,7 +746,7 @@ class HexagonComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_SOFTMAX, {x}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -744,7 +781,7 @@ class HexagonComputeGraph final
     XPCOM_TRY(q->GetDesc(&qd));
     XPCOM_TRY(v_cache->GetDesc(&vd));
     TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, vd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN;
     desc.params[0] = p.start_pos;
@@ -790,7 +827,7 @@ class HexagonComputeGraph final
     XPCOM_TRY(q->GetDesc(&qd));
     XPCOM_TRY(v_cache->GetDesc(&vd));
     TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, vd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN_RUNS;
     desc.params[0] = core::PackFloatParam(p.scale);
@@ -815,24 +852,110 @@ class HexagonComputeGraph final
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Compile() override {
-    ReleaseCmdBuffer();
-    compiled_bufs_.clear();
-    compiled_tensors_.clear();
-    compiled_ops_.clear();
-    pinned_buffers_.clear();
-    pinned_tensors_.clear();
+    try {
+      return FuseNodes();
+    } catch (const std::exception&) {
+      return xpcom::Result::ErrOutOfMemory;
+    }
+  }
 
+  XPCOM_METHOD_IMPL(xpcom::Result) Compute() override {
+    if (!compiled_) {
+      XPCOM_TRY(Compile());
+    }
+    if (!placed_) {
+      XPCOM_TRY(PlaceTensors());
+    }
+    if (shared_memory_ && core::FillsUnusedMemory()) std::memset(shared_memory_->Memory(), 0xff, shared_size_);
+
+    HtpOpBatchReq req{};
+    req.seq = session_->next_seq.fetch_add(1, std::memory_order_relaxed);
+    req.n_bufs = static_cast<uint32_t>(compiled_bufs_.size());
+    req.n_tensors = static_cast<uint32_t>(compiled_tensors_.size());
+    req.n_ops = static_cast<uint32_t>(compiled_ops_.size());
+    req.profiler_mode = HTP_PROF_BASIC;
+
+    HtpOpBatchRsp rsp{};
+    const auto t0 = std::chrono::steady_clock::now();
+    HtpStatus st = HTP_STATUS_INTERNAL_ERR;
+    try {
+      st = session_->SubmitBatch(req, cmd_buf_fd_, cmd_buf_ptr_, cmd_buf_size_, stats_.fused_node_count, rsp);
+    } catch (const std::bad_alloc&) {  // from the simulator, before the first operation
+      return xpcom::Result::ErrOutOfMemory;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    if (st != HTP_STATUS_OK) {
+      return xpcom::Result::ErrFailure;
+    }
+
+    stats_.last_dsp_cycles = rsp.total_cycles;
+    stats_.last_exec_usec = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    return xpcom::Result::Ok;
+  }
+
+  XPCOM_METHOD_IMPL(xpcom::Result) GetProfileStats(GraphProfileStats* out_stats) const override {
+    XPCOM_ENSURE_ARG_POINTER(out_stats);
+    *out_stats = stats_;
+    return xpcom::Result::Ok;
+  }
+
+ private:
+  struct Node {
+    HtpOpDesc desc{};
+    std::vector<xpcom::ComPtr<ITensor>> srcs;
+    std::vector<xpcom::ComPtr<ITensor>> dsts;
+  };
+
+  static ITensor* OtherInput(const Node& node, const ITensor* input) {
+    return node.srcs[node.srcs[0].Get() == input ? 1u : 0u].Get();
+  }
+
+  // True if all values of a tensor follow each other, as F32.
+  static bool IsPlainF32(const TensorDesc& d) {
+    const TensorDesc plain = TensorDesc::Make(DataType::F32, d.rank, d.ne[0], d.ne[1], d.ne[2], d.ne[3]);
+    return d.dtype == DataType::F32 && std::equal(plain.nb, plain.nb + 4, d.nb);
+  }
+  static bool HasSameShape(const TensorDesc& a, const TensorDesc& b) { return std::equal(a.ne, a.ne + 4, b.ne); }
+
+  // Mul takes its shape from the first input and repeats the second one, but the fused operations do not. They write as
+  // much as x has, read one row of gamma, and read as much of up as they write.
+  static bool CanFuseNorm(ITensor* x, ITensor* gamma, ITensor* out) {
+    TensorDesc xd{}, gd{}, od{};
+    return xpcom::Succeeded(x->GetDesc(&xd)) && xpcom::Succeeded(gamma->GetDesc(&gd)) &&
+           xpcom::Succeeded(out->GetDesc(&od)) && IsPlainF32(gd) && gd.ne[0] == xd.ne[0] &&
+           gd.ElementCount() == gd.ne[0] && HasSameShape(xd, od);
+  }
+  static bool CanFuseSwiGlu(ITensor* gate, ITensor* up, ITensor* out) {
+    TensorDesc gd{}, ud{}, od{};
+    return xpcom::Succeeded(gate->GetDesc(&gd)) && xpcom::Succeeded(up->GetDesc(&ud)) &&
+           xpcom::Succeeded(out->GetDesc(&od)) && IsPlainF32(gd) && IsPlainF32(ud) && HasSameShape(gd, ud) &&
+           HasSameShape(gd, od);
+  }
+
+  // Sets lowered_.
+  xpcom::Result FuseNodes() {
     const bool do_fuse = session_->enable_fusion.load(std::memory_order_relaxed);
-    const bool do_tile = session_->enable_weight_tiling.load(std::memory_order_relaxed);
+    do_tile_ = session_->enable_weight_tiling.load(std::memory_order_relaxed);
     const bool do_hmx = session_->enable_hmx.load(std::memory_order_relaxed);
 
-    // Count source references for single-use fusion safety.
-    std::unordered_map<ITensor*, uint32_t> use_count;
+    // A result between two operations can only go if nothing else uses it: also not through another tensor on the same
+    // buffer, or as the state of a recurrent operation, which is an output.
+    std::unordered_map<IDeviceBuffer*, uint32_t> use_count;
     for (const auto& node : nodes_) {
-      for (const auto& s : node.srcs) {
-        ++use_count[s.Get()];
+      for (const auto* operands : {&node.srcs, &node.dsts}) {
+        for (const auto& t : *operands) {
+          xpcom::ComPtr<IDeviceBuffer> buffer;
+          XPCOM_TRY(t->GetBuffer(buffer.Put()));
+          ++use_count[buffer.Get()];
+        }
       }
     }
+    auto only_between = [&](ITensor* t) {
+      xpcom::ComPtr<IDeviceBuffer> buffer;
+      return xpcom::Succeeded(t->GetBuffer(buffer.Put())) && use_count[buffer.Get()] == 2u;
+    };
 
     // Fusion lowering pass (mirrors ggml-hexagon htp-fusion.cpp).
     std::vector<Node> lowered;
@@ -848,8 +971,9 @@ class HexagonComputeGraph final
         if (cur.desc.opcode == HTP_OP_RMS_NORM && nxt.desc.opcode == HTP_OP_MUL &&
             cur.dsts.size() == 1 && nxt.srcs.size() == 2 && nxt.dsts.size() == 1) {
           ITensor* mid = cur.dsts[0].Get();
-          if (use_count[mid] == 1 && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid)) {
-            ITensor* gamma = (nxt.srcs[0].Get() == mid) ? nxt.srcs[1].Get() : nxt.srcs[0].Get();
+          if (only_between(mid) && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid) &&
+              CanFuseNorm(cur.srcs[0].Get(), OtherInput(nxt, mid), nxt.dsts[0].Get())) {
+            ITensor* gamma = OtherInput(nxt, mid);
             Node fused;
             fused.desc = cur.desc;
             fused.desc.opcode = HTP_OP_RMS_NORM_MUL;
@@ -868,8 +992,9 @@ class HexagonComputeGraph final
         if (cur.desc.opcode == HTP_OP_UNARY_SILU && nxt.desc.opcode == HTP_OP_MUL &&
             cur.dsts.size() == 1 && nxt.srcs.size() == 2 && nxt.dsts.size() == 1) {
           ITensor* mid = cur.dsts[0].Get();
-          if (use_count[mid] == 1 && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid)) {
-            ITensor* up = (nxt.srcs[0].Get() == mid) ? nxt.srcs[1].Get() : nxt.srcs[0].Get();
+          if (only_between(mid) && (nxt.srcs[0].Get() == mid || nxt.srcs[1].Get() == mid) &&
+              CanFuseSwiGlu(cur.srcs[0].Get(), OtherInput(nxt, mid), nxt.dsts[0].Get())) {
+            ITensor* up = OtherInput(nxt, mid);
             Node fused;
             fused.desc.opcode = HTP_OP_GLU_SWIGLU;
             fused.desc.flags |= HTP_OPFLAG_FUSED | HTP_OPFLAG_USE_HVX;
@@ -896,11 +1021,65 @@ class HexagonComputeGraph final
       lowered.push_back(std::move(copy));
     }
 
-    // Build deduplicated HtpBufDesc[] and HtpTensorDesc[] tables.
+    stats_.raw_node_count = static_cast<uint32_t>(nodes_.size());
+    stats_.compiled_op_count = static_cast<uint32_t>(lowered.size());
+    stats_.fused_node_count = fused_count;
+    lowered_ = std::move(lowered);
+    placed_ = false;
+    compiled_ = true;
+    return xpcom::Result::Ok;
+  }
+
+  // Gives the results their memory, and writes the command buffer. Results that only this graph can read share memory.
+  // Not in Compile, because the application often still has the tensors then. Once is enough: nobody can get a tensor
+  // from a graph, so nobody can gain a reference later.
+  xpcom::Result PlaceTensors() noexcept {
+    try {
+      XPCOM_TRY(BuildTables());
+      XPCOM_TRY(WriteCmdBuffer());
+    } catch (const std::exception&) {
+      return xpcom::Result::ErrOutOfMemory;
+    }
+    placed_ = true;
+    return xpcom::Result::Ok;
+  }
+
+  xpcom::Result BuildTables() {
+    compiled_bufs_.clear();
+    compiled_tensors_.clear();
+    compiled_ops_.clear();
+    other_buffers_.clear();
+
+    core::ResultPlan plan;
+    XPCOM_TRY(core::PlanResults(lowered_, nodes_, results_, plan));
+    if (plan.shared_size > shared_size_) {
+      shared_memory_ = nullptr;
+      shared_size_ = 0;
+      auto memory = xpcom::MakeCom<HexagonBuffer>(session_, plan.shared_size, kBufferNone);
+      if (memory->Memory() == nullptr) return xpcom::Result::ErrOutOfMemory;
+      shared_memory_ = std::move(memory);
+      shared_size_ = plan.shared_size;
+    }
+
+    // Deduplicated HtpBufDesc[] and HtpTensorDesc[] tables.
     std::unordered_map<IDeviceBuffer*, uint16_t> buf_map;
     std::unordered_map<ITensor*, uint16_t> tensor_map;
 
-    auto register_tensor = [&](ITensor* t, uint16_t& out_ti) -> xpcom::Result {
+    auto add_buffer = [&](IDeviceBuffer* key, void* memory, size_t size, uint32_t flags, int32_t fd, uint16_t& out) {
+      if (compiled_bufs_.size() > UINT16_MAX) return xpcom::Result::ErrOutOfRange;
+      HtpBufDesc bd{};
+      bd.base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memory));
+      bd.size = static_cast<uint64_t>(size);
+      bd.flags = (flags & kBufferWeights) ? HTP_BUF_WEIGHTS : HTP_BUF_NONE;
+      bd.fd = fd;
+      out = static_cast<uint16_t>(compiled_bufs_.size());
+      compiled_bufs_.push_back(bd);
+      buf_map[key] = out;
+      return xpcom::Result::Ok;
+    };
+
+    // result is the index in results_, or kNone.
+    auto register_tensor = [&](ITensor* t, size_t result, uint16_t& out_ti) -> xpcom::Result {
       auto it = tensor_map.find(t);
       if (it != tensor_map.end()) {
         out_ti = it->second;
@@ -913,10 +1092,21 @@ class HexagonComputeGraph final
       TensorDesc td{};
       XPCOM_TRY(t->GetDesc(&td));
       xpcom::ComPtr<IDeviceBuffer> buf;
-      XPCOM_TRY(t->GetBuffer(buf.Put()));
+      HexagonBuffer* own = nullptr;  // without MapMutable, which would mark it as used by someone else
+      uint64_t offset = td.byte_offset;
+      if (result == core::ResultPlan::kNone) {
+        XPCOM_TRY(t->GetBuffer(buf.Put()));
+        other_buffers_.push_back(buf);
+      } else if (plan.results[result].shared) {
+        own = shared_memory_.Get();
+        offset += plan.results[result].use.offset;
+      } else {
+        own = results_[result].Get();
+      }
 
       uint16_t bi = 0;
-      auto bit = buf_map.find(buf.Get());
+      IDeviceBuffer* key = own != nullptr ? own : buf.Get();
+      auto bit = buf_map.find(key);
       if (bit != buf_map.end()) {
         bi = bit->second;
       } else {
@@ -924,28 +1114,24 @@ class HexagonComputeGraph final
         uint32_t bflags = 0;
         int32_t fd = -1;
         void* ptr = nullptr;
-        XPCOM_TRY(buf->GetByteSize(&bsize));
-        XPCOM_TRY(buf->GetFlags(&bflags));
-        XPCOM_TRY(buf->GetDmaFd(&fd));
-        XPCOM_TRY(buf->MapMutable(&ptr));
-
-        HtpBufDesc bd{};
-        bd.base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
-        bd.size = static_cast<uint64_t>(bsize);
-        bd.flags = (bflags & kBufferWeights) ? HTP_BUF_WEIGHTS : HTP_BUF_NONE;
-        bd.fd = fd;
-
-        bi = static_cast<uint16_t>(compiled_bufs_.size());
-        compiled_bufs_.push_back(bd);
-        buf_map[buf.Get()] = bi;
-        pinned_buffers_.push_back(buf);
+        XPCOM_TRY(key->GetByteSize(&bsize));
+        XPCOM_TRY(key->GetFlags(&bflags));
+        if (own != nullptr) {
+          ptr = own->Memory();
+          if (ptr == nullptr) return xpcom::Result::ErrOutOfMemory;
+          fd = own->Fd();
+        } else {
+          XPCOM_TRY(key->GetDmaFd(&fd));
+          XPCOM_TRY(key->MapMutable(&ptr));
+        }
+        XPCOM_TRY(add_buffer(key, ptr, bsize, bflags, fd, bi));
       }
 
       HtpTensorDesc htd{};
-      htd.data_offset = td.byte_offset;
+      htd.data_offset = offset;
       htd.size_bytes = static_cast<uint32_t>(td.ByteSize());
       htd.flags = td.flags;
-      if (do_tile && (td.flags & HTP_TENSOR_WEIGHT) != 0) {
+      if (do_tile_ && (td.flags & HTP_TENSOR_WEIGHT) != 0) {
         htd.flags |= HTP_TENSOR_TILED;
       }
       htd.type = static_cast<uint32_t>(td.dtype);
@@ -959,25 +1145,31 @@ class HexagonComputeGraph final
       out_ti = htd.tensor_index;
       compiled_tensors_.push_back(htd);
       tensor_map[t] = out_ti;
-      pinned_tensors_.emplace_back(t);
       return xpcom::Result::Ok;
     };
 
-    for (const auto& node : lowered) {
+    size_t operand = 0;
+    for (const auto& node : lowered_) {
       HtpOpDesc op = node.desc;
       for (size_t s = 0; s < HTP_MAX_OP_INPUTS; ++s) op.src[s] = HTP_INVALID_TENSOR_INDEX;
       for (size_t d = 0; d < HTP_MAX_OP_OUTPUTS; ++d) op.dst[d] = HTP_INVALID_TENSOR_INDEX;
 
       for (size_t s = 0; s < node.srcs.size() && s < HTP_MAX_OP_INPUTS; ++s) {
-        XPCOM_TRY(register_tensor(node.srcs[s].Get(), op.src[s]));
+        XPCOM_TRY(register_tensor(node.srcs[s].Get(), plan.operands[operand + s], op.src[s]));
       }
+      operand += node.srcs.size();
       for (size_t d = 0; d < node.dsts.size() && d < HTP_MAX_OP_OUTPUTS; ++d) {
-        XPCOM_TRY(register_tensor(node.dsts[d].Get(), op.dst[d]));
+        XPCOM_TRY(register_tensor(node.dsts[d].Get(), plan.operands[operand + d], op.dst[d]));
         compiled_tensors_[op.dst[d]].flags |= HTP_TENSOR_OUTPUT;
       }
+      operand += node.dsts.size();
       compiled_ops_.push_back(op);
     }
+    return xpcom::Result::Ok;
+  }
 
+  xpcom::Result WriteCmdBuffer() {
+    ReleaseCmdBuffer();
     // Serialize into a single rpcmem command buffer for zero-copy dspqueue submission.
     const size_t b_bytes = compiled_bufs_.size() * sizeof(HtpBufDesc);
     const size_t t_bytes = compiled_tensors_.size() * sizeof(HtpTensorDesc);
@@ -1010,58 +1202,8 @@ class HexagonComputeGraph final
     if (p_bytes > 0) {
       std::memset(dst, 0, p_bytes);
     }
-
-    stats_.raw_node_count = static_cast<uint32_t>(nodes_.size());
-    stats_.compiled_op_count = static_cast<uint32_t>(compiled_ops_.size());
-    stats_.fused_node_count = fused_count;
-    compiled_ = true;
     return xpcom::Result::Ok;
   }
-
-  XPCOM_METHOD_IMPL(xpcom::Result) Compute() override {
-    if (!compiled_) {
-      XPCOM_TRY(Compile());
-    }
-
-    HtpOpBatchReq req{};
-    req.seq = session_->next_seq.fetch_add(1, std::memory_order_relaxed);
-    req.n_bufs = static_cast<uint32_t>(compiled_bufs_.size());
-    req.n_tensors = static_cast<uint32_t>(compiled_tensors_.size());
-    req.n_ops = static_cast<uint32_t>(compiled_ops_.size());
-    req.profiler_mode = HTP_PROF_BASIC;
-
-    HtpOpBatchRsp rsp{};
-    const auto t0 = std::chrono::steady_clock::now();
-    const HtpStatus st = session_->SubmitBatch(req,
-                                               cmd_buf_fd_,
-                                               cmd_buf_ptr_,
-                                               cmd_buf_size_,
-                                               stats_.fused_node_count,
-                                               rsp);
-    const auto t1 = std::chrono::steady_clock::now();
-
-    if (st != HTP_STATUS_OK) {
-      return xpcom::Result::ErrFailure;
-    }
-
-    stats_.last_dsp_cycles = rsp.total_cycles;
-    stats_.last_exec_usec = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-    return xpcom::Result::Ok;
-  }
-
-  XPCOM_METHOD_IMPL(xpcom::Result) GetProfileStats(GraphProfileStats* out_stats) const override {
-    XPCOM_ENSURE_ARG_POINTER(out_stats);
-    *out_stats = stats_;
-    return xpcom::Result::Ok;
-  }
-
- private:
-  struct Node {
-    HtpOpDesc desc{};
-    std::vector<xpcom::ComPtr<ITensor>> srcs;
-    std::vector<xpcom::ComPtr<ITensor>> dsts;
-  };
 
   void ReleaseCmdBuffer() {
     if (cmd_buf_ptr_ != nullptr && session_) {
@@ -1106,14 +1248,19 @@ class HexagonComputeGraph final
   std::vector<HtpBufDesc> compiled_bufs_;
   std::vector<HtpTensorDesc> compiled_tensors_;
   std::vector<HtpOpDesc> compiled_ops_;
-  std::vector<xpcom::ComPtr<IDeviceBuffer>> pinned_buffers_;
-  std::vector<xpcom::ComPtr<ITensor>> pinned_tensors_;
+  std::vector<Node> lowered_;  // from Compile: the operations that run
+  std::vector<xpcom::ComPtr<HexagonBuffer>> results_;  // the buffers from CreateResult
+  xpcom::ComPtr<HexagonBuffer> shared_memory_;
+  size_t shared_size_ = 0;
+  std::vector<xpcom::ComPtr<IDeviceBuffer>> other_buffers_;  // tensors of an application may not keep their buffer
+  bool do_tile_ = false;
 
   void* cmd_buf_ptr_ = nullptr;
   size_t cmd_buf_size_ = 0;
   int32_t cmd_buf_fd_ = -1;
 
   bool compiled_ = false;
+  bool placed_ = false;  // after Compile
   GraphProfileStats stats_{};
 };
 
@@ -1154,7 +1301,7 @@ class HexagonDeviceImpl final
     *out_buffer = nullptr;
     try {
       auto buf = xpcom::MakeCom<HexagonBuffer>(session_, byte_size, flags);
-      if (!buf->Valid()) {
+      if (buf->Memory() == nullptr) {
         return xpcom::Result::ErrOutOfMemory;
       }
       return buf->QueryInterface(xpcom::InterfaceId<IDeviceBuffer>(),

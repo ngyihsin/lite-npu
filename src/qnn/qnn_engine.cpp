@@ -1075,7 +1075,9 @@ class QnnGraphImpl final : public xpcom::Implements<QnnGraphImpl, IQnnGraph> {
 
           if (single_use_native && consumed_by_nxt && nxt.op_type == "Mul") {
             const uint32_t other = (nxt.inputs[0] == mid) ? nxt.inputs[1] : nxt.inputs[0];
-            if (cur.op_type == "RmsNorm" && cur.inputs.size() == 1) {
+            // Mul takes its shape from the first input and repeats the second one. SwiGlu does not repeat.
+            const bool same_shape = std::equal(tensors_[mid].desc.ne, tensors_[mid].desc.ne + 4, tensors_[other].desc.ne);
+            if (cur.op_type == "RmsNorm" && cur.inputs.size() == 1 && (nxt.inputs[0] == mid || same_shape)) {
               NodeRecord fused;
               fused.name = cur.name + "+" + nxt.name;
               fused.package_name = kBuiltinPackageName;
@@ -1088,7 +1090,8 @@ class QnnGraphImpl final : public xpcom::Implements<QnnGraphImpl, IQnnGraph> {
               ++i;
               continue;
             }
-            if (cur.op_type == "SiLU" && cur.inputs.size() == 1) {
+            if (cur.op_type == "SiLU" && cur.inputs.size() == 1 && same_shape &&
+                tensors_[other].desc.dtype == DataType::F32) {
               NodeRecord fused;
               fused.name = cur.name + "+" + nxt.name;
               fused.package_name = kBuiltinPackageName;

@@ -195,6 +195,7 @@ void* FastRpcDriver::RpcMemAlloc(size_t size, int32_t* out_fd) {
   if (!open_ || rpcmem_alloc_ == nullptr || rpcmem_to_fd_ == nullptr) {
     return nullptr;
   }
+  if (size > static_cast<size_t>(INT32_MAX)) return nullptr;  // rpcmem_alloc takes an int
   const int alloc_size = static_cast<int>(size > 0 ? size : 1);
   void* ptr = rpcmem_alloc_(kRpcMemHeapIdSystem, kRpcMemDefaultFlags, alloc_size);
   if (ptr == nullptr) {
