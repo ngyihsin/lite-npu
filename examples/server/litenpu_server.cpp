@@ -172,7 +172,8 @@ int Run(int argc, char** argv) {
     } else if (arg == "--port") {
       number(0, 65535, port);
     } else if (arg == "--api-key") {
-      ok = ok && !value.empty() && AddKey(value, http.api_keys) && !http.api_keys.empty();
+      const size_t before = http.api_keys.size();
+      ok = ok && AddKey(value, http.api_keys) && http.api_keys.size() > before;  // not only spaces
     } else if (arg == "--api-key-file") {
       ok = ok && ReadKeys(value, http.api_keys);
     } else if (arg == "--cors-origins") {

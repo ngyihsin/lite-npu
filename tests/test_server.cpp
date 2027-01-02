@@ -312,6 +312,7 @@ TEST_CASE(OtherWebsitesAreRefused) {
   EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "null"));
   EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "", "cross-site"));
   EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "", "same-site"));
+  EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "", "Cross-Site"));
   // A name that the website made point here.
   EXPECT_TRUE(refused(none, "127.0.0.1", "evil.example:8080"));
   EXPECT_TRUE(refused(none, "::ffff:127.0.0.1", "127.0.0.1.evil.example"));
@@ -730,7 +731,7 @@ TEST_CASE(TheProgram) {
   EXPECT_TRUE(help.status == 0 && help.text.find("--cors-origins") != std::string::npos);
   const litenpu_test::ModelFile file;
   for (const char* wrong : {"--port 70000", "--port -1", "--host \"\"", "--parallel 0", "--ctx-size 3 --parallel 2",
-                            "--kv-type q9", "--api-key \"a b\"", "--api-key-file /nowhere/at/all", "--cors-origins example.com",
+                            "--kv-type q9", "--api-key \"a b\"", "--api-key a --api-key \" \"", "--api-key-file /nowhere/at/all", "--cors-origins example.com",
                             "--cors-origins https://a.example/page", "--temp x", "--unknown 1", "--port"}) {
     EXPECT_TRUE(litenpu_test::RunProgram(LITENPU_SERVER_PATH, file.Argument() + wrong + " 2>&1").status != 0);
   }

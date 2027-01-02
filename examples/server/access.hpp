@@ -95,7 +95,8 @@ class OriginPolicy {
       if (Allows(r.origin) || (same && (is_address || is_local || is_listed))) return {};
       return "the website \"" + r.origin + "\" may not use this server; --cors-origins can allow it";
     }
-    if (r.fetch_site == "cross-site" || r.fetch_site == "same-site") {
+    const std::string site = AsciiLower(r.fetch_site);
+    if (site == "cross-site" || site == "same-site") {
       return "other websites may not use this server; --cors-origins can allow them";
     }
     return {};
