@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,10 +28,45 @@ struct ApiOptions {
   std::string model_name;             // for clients
   tools::SamplingOptions sampling;    // for what a request does not say
   uint32_t max_tokens = 0xFFFFFFFFu;  // the same
+  std::string chat_template;          // in Jinja; empty = the model's own
+  std::function<void(const std::string&)> log;  // for what a client should know, but gets no error for; can be null
+};
+
+// Writes the responses of one request.
+class ReplyWriter {
+ public:
+  virtual ~ReplyWriter() = default;
+  ReplyWriter(const ReplyWriter&) = delete;
+  ReplyWriter& operator=(const ReplyWriter&) = delete;
+
+  // Adds an event, which is no error. Returns what a stream sends for it, which can be nothing. Throws ApiError.
+  virtual std::string Chunk(const ReplyEvent& event) = 0;
+  // The response without a stream.
+  virtual std::string Whole() const = 0;
+  // What a stream sends at the end.
+  std::string End(bool usage) const;
+  static std::string ErrorChunk(const std::string& message);
+
+  // All choices have ended.
+  bool IsDone() const noexcept { return open_ == 0u; }
+
+ protected:
+  ReplyWriter(const std::string& model_name, size_t n_choices, const char* id_prefix, const char* object);
+  void Close(const ReplyEvent& last);
+  // The response around a list of choices.
+  llm::Json Around(llm::Json choices, bool usage) const;
+
+ private:
+  llm::Json Usage() const;
+
+  llm::Json head_;
+  std::vector<ReplyStats> stats_;
+  size_t open_;
 };
 
 struct CompletionRequest {
-  std::vector<Job> jobs;  // one for each prompt, all with the same channel
+  std::vector<Job> jobs;  // all with the same channel
+  std::shared_ptr<ReplyWriter> writer;
   std::shared_ptr<ReplyChannel> channel;
   bool stream = false;
   bool stream_usage = false;
@@ -45,6 +81,8 @@ class Api {
 
   // These throw ApiError.
   CompletionRequest ParseCompletion(const std::string& body) const;
+  CompletionRequest ParseChat(const std::string& body) const;
+  std::string ApplyTemplate(const std::string& body) const;
   std::string Tokenize(const std::string& body) const;
   std::string Detokenize(const std::string& body) const;
 
@@ -57,6 +95,18 @@ class Api {
   int32_t ReadToken(const llm::Json& value, const char* name) const;
   std::string PieceOf(int32_t token) const;
   tools::SamplingOptions ReadSampling(const llm::Json& request) const;
+  // What all kinds of replies have in common. Returns a job without a prompt.
+  Job ReadJob(const llm::Json& request, CompletionRequest& out) const;
+  void SetPrompt(Job& job, std::vector<int32_t> prompt, const tools::SamplingOptions& sampling) const;
+  // For grammar, json_schema and response_format. Null if there is none.
+  xpcom::ComPtr<ISampler> ReadTextGrammar(const llm::Json& request) const;
+  struct Chat;
+  Chat ReadChat(const llm::Json& request) const;
+  std::vector<int32_t> Format(const Chat& chat, std::string* text) const;
+  xpcom::ComPtr<ISampler> MakeToolGrammar(const Chat& chat, const ChatReplyParams& reply) const;
+  void Log(const std::string& line) const {
+    if (options_.log) options_.log(Printable(line));
+  }
 
   xpcom::ComPtr<IModel> model_;
   xpcom::ComPtr<IVocabularyExt> vocabulary_;
@@ -68,36 +118,6 @@ class Api {
   std::vector<int32_t> end_tokens_;
   int64_t created_ = 0;
   mutable std::mutex parsing_;  // parsed JSON takes much more memory than its text, so one at a time
-};
-
-// Writes the responses of one completion request.
-class CompletionWriter {
- public:
-  CompletionWriter(const std::string& model_name, size_t n_choices);
-
-  // Adds an event, which is no error. Returns what a stream sends for it, or nothing.
-  std::string Chunk(const ReplyEvent& event);
-  // What a stream sends at the end.
-  std::string End(bool usage) const;
-  static std::string ErrorChunk(const std::string& message);
-  // The response without a stream.
-  std::string Whole() const;
-
-  // All choices have ended.
-  bool IsDone() const noexcept { return open_ == 0u; }
-
- private:
-  struct Choice {
-    std::string text;
-    FinishReason finish = FinishReason::None;
-    ReplyStats stats;
-  };
-  llm::Json Usage() const;
-  void AddTimings(llm::Json& out) const;
-
-  llm::Json head_;
-  std::vector<Choice> choices_;
-  size_t open_;
 };
 
 }  // namespace litenpu::server

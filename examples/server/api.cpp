@@ -1,117 +1,59 @@
 #include "server/api.hpp"
 
 #include <algorithm>
-#include <chrono>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <utility>
 
-namespace litenpu::server {
+#include "server/json_fields.hpp"
 
-using llm::Json;
+namespace litenpu::server {
 
 namespace {
 
-Json Int(int64_t value) {
-  Json j;
-  j.type = Json::Type::Int;
-  j.integer = value;
-  return j;
-}
+class CompletionWriter final : public ReplyWriter {
+ public:
+  CompletionWriter(const std::string& model_name, size_t n_choices)
+      : ReplyWriter(model_name, n_choices, "cmpl-", "text_completion"), choices_(n_choices) {}
 
-Json Number(double value) {
-  Json j;
-  j.type = Json::Type::Float;
-  j.number = value;
-  return j;
-}
-
-Json Array() {
-  Json j;
-  j.type = Json::Type::Array;
-  return j;
-}
-
-int64_t Now() {
-  return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-}
-
-[[noreturn]] void Refuse(const std::string& message) { throw ApiError{400, message}; }
-
-Json Parse(const std::string& body) {
-  Json j;
-  std::string error;
-  if (!IsValidUtf8(body)) Refuse("the body is not valid UTF-8");
-  if (!llm::ParseJson(body, j, error)) Refuse(error);
-  if (!j.IsObject()) Refuse("the body has to be a JSON object");
-  return j;
-}
-
-// A field that is not null, or null.
-const Json* Field(const Json& j, const char* name) {
-  const Json* value = j.Find(name);
-  return value == nullptr || value->type == Json::Type::Null ? nullptr : value;
-}
-
-void Read(const Json& j, const char* name, bool& out) {
-  const Json* v = Field(j, name);
-  if (v == nullptr) return;
-  if (v->type != Json::Type::Bool) Refuse(std::string(name) + " has to be true or false");
-  out = v->boolean;
-}
-
-void Read(const Json& j, const char* name, float& out) {
-  const Json* v = Field(j, name);
-  if (v == nullptr) return;
-  const double number = v->type == Json::Type::Int ? static_cast<double>(v->integer) : v->number;
-  if ((v->type != Json::Type::Int && v->type != Json::Type::Float) ||
-      !(std::fabs(number) <= double{std::numeric_limits<float>::max()})) {
-    Refuse(std::string(name) + " has to be a number");
+  std::string Chunk(const ReplyEvent& event) override {
+    Choice& c = choices_[event.choice];
+    c.text += event.text;
+    if (event.finish != FinishReason::None) {
+      c.finish = event.finish;
+      Close(event);
+    }
+    Json list = Array();
+    list.array.push_back(ChoiceJson(event.choice, event.text, event.finish));
+    return Event(Around(std::move(list), false));
   }
-  out = static_cast<float>(number);
-}
 
-int64_t ReadInt(const Json& v, const char* name) {
-  // Some clients write all numbers with a decimal point.
-  if (v.type == Json::Type::Float && v.number == std::floor(v.number) && std::fabs(v.number) < 9e15) {
-    return static_cast<int64_t>(v.number);
+  std::string Whole() const override {
+    Json list = Array();
+    for (size_t i = 0; i < choices_.size(); ++i) {
+      list.array.push_back(ChoiceJson(i, choices_[i].text, choices_[i].finish));
+    }
+    return llm::JsonToString(Around(std::move(list), true));
   }
-  if (v.type != Json::Type::Int) Refuse(std::string(name) + " has to be a whole number");
-  return v.integer;
-}
 
-void Read(const Json& j, const char* name, uint32_t& out) {
-  const Json* v = Field(j, name);
-  if (v == nullptr) return;
-  const int64_t value = ReadInt(*v, name);
-  if (value < 0 || value > std::numeric_limits<int32_t>::max()) Refuse(std::string(name) + " is out of range");
-  out = static_cast<uint32_t>(value);
-}
+ private:
+  struct Choice {
+    std::string text;
+    FinishReason finish = FinishReason::None;
+  };
 
-std::vector<std::string> ReadStrings(const Json& v, const char* name) {
-  std::vector<std::string> out;
-  if (v.IsString()) return {v.string};
-  const std::string message = std::string(name) + " has to be a string or a list of strings";
-  if (!v.IsArray()) Refuse(message);
-  for (const Json& item : v.array) {
-    if (!item.IsString()) Refuse(message);
-    out.push_back(item.string);
+  static Json ChoiceJson(size_t index, const std::string& text, FinishReason finish) {
+    Json choice;
+    choice.Set("text", Json::String(text));
+    choice.Set("index", Int(static_cast<int64_t>(index)));
+    choice.Set("logprobs", Json{});
+    choice.Set("finish_reason", finish == FinishReason::None ? Json{} : Json::String(FinishName(finish)));
+    return choice;
   }
-  return out;
-}
 
-std::string RandomId() {
-  std::random_device random;
-  std::string id = "cmpl-";
-  for (int i = 0; i < 24; ++i) id += "0123456789abcdef"[random() % 16u];
-  return id;
-}
-
-const char* FinishName(FinishReason reason) { return reason == FinishReason::Stop ? "stop" : "length"; }
-
-std::string Event(const Json& j) { return "data: " + llm::JsonToString(j) + "\n\n"; }
+  std::vector<Choice> choices_;
+};
 
 }  // namespace
 
@@ -252,26 +194,14 @@ tools::SamplingOptions Api::ReadSampling(const Json& request) const {
   return s;
 }
 
-CompletionRequest Api::ParseCompletion(const std::string& body) const {
-  const std::lock_guard<std::mutex> lock(parsing_);
-  const Json request = Parse(body);
-
-  // Saying nothing about these would be worse than an error. Values that change nothing are fine.
-  for (const char* name : {"n", "best_of"}) {
+Job Api::ReadJob(const Json& request, CompletionRequest& out) const {
+  // Saying nothing about fields that are not supported would be worse than an error. Values that change nothing are fine.
+  for (const char* name : {"n", "best_of", "n_cmpl"}) {
     const Json* v = Field(request, name);
     if (v != nullptr && ReadInt(*v, name) != 1) Refuse(std::string(name) + " can only be 1");
   }
-  for (const char* name : {"suffix", "logprobs", "n_probs", "echo", "grammar", "json_schema", "response_format", "samplers",
-                           "images", "image_data"}) {
-    const Json* v = Field(request, name);
-    if (v == nullptr || (v->type == Json::Type::Bool && !v->boolean) || (v->type == Json::Type::Int && v->integer == 0) ||
-        (v->IsString() && v->string.empty()) || (v->IsArray() && v->array.empty())) {
-      continue;
-    }
-    Refuse(std::string(name) + " is not supported here");
-  }
+  RefuseFields(request, {"n_probs", "samplers", "images", "image_data", "echo", "suffix"});
 
-  CompletionRequest out;
   out.channel = std::make_shared<ReplyChannel>();
   Read(request, "stream", out.stream);
   if (const Json* options = Field(request, "stream_options")) {
@@ -279,29 +209,103 @@ CompletionRequest Api::ParseCompletion(const std::string& body) const {
     Read(*options, "include_usage", out.stream_usage);
   }
 
-  Job common;
-  common.channel = out.channel;
-  common.max_tokens = options_.max_tokens;
+  Job job;
+  job.channel = out.channel;
+  job.max_tokens = options_.max_tokens;
   for (const char* name : {"n_predict", "max_tokens", "max_completion_tokens"}) {
     const Json* v = Field(request, name);
     if (v == nullptr) continue;
     const int64_t n = ReadInt(*v, name);
     if (n < -1) Refuse(std::string(name) + " is out of range");
-    common.max_tokens = n < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(std::min<int64_t>(n, 0xFFFFFFFFll));
+    job.max_tokens = n < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(std::min<int64_t>(n, 0xFFFFFFFFll));
   }
   if (const Json* v = Field(request, "stop")) {
-    common.stops = ReadStrings(*v, "stop");
-    if (common.stops.size() > 64u) Refuse("there can be at most 64 stop strings");
-    for (const std::string& stop : common.stops) {
+    job.stops = ReadStrings(*v, "stop");
+    if (job.stops.size() > 64u) Refuse("there can be at most 64 stop strings");
+    for (const std::string& stop : job.stops) {
       if (stop.empty()) Refuse("a stop string can't be empty");
     }
   }
-  Read(request, "cache_prompt", common.reuse_cache);
+  Read(request, "cache_prompt", job.reuse_cache);
+  return job;
+}
+
+void Api::SetPrompt(Job& job, std::vector<int32_t> prompt, const tools::SamplingOptions& sampling) const {
+  if (prompt.empty()) Refuse("prompt is empty");
+  if (prompt.size() > slot_tokens_) {
+    Refuse("the prompt has " + std::to_string(prompt.size()) + " tokens, but there is only room for " +
+           std::to_string(slot_tokens_));
+  }
+  std::string error;
+  job.sampler = tools::MakeSampler(model_.Get(), sampling, error);
+  if (!job.sampler) Refuse(error);
+  for (const int32_t id : prompt) {
+    if (xpcom::Failed(job.sampler->Accept(id))) throw ApiError{500, "cannot prepare the sampler"};
+  }
+  job.prompt = std::move(prompt);
+}
+
+xpcom::ComPtr<ISampler> Api::ReadTextGrammar(const Json& request) const {
+  const Json* grammar = Field(request, "grammar");
+  if (grammar != nullptr && !grammar->IsString()) Refuse("grammar has to be a string");
+  if (grammar != nullptr && grammar->string.empty()) grammar = nullptr;
+  const Json* schema = Field(request, "json_schema");
+  Json object;
+  bool strict = true;
+  if (const Json* format = Field(request, "response_format")) {
+    const Json* type = format->Find("type");
+    const std::string kind = type != nullptr ? type->string : std::string();
+    const Json* given = nullptr;
+    if (kind == "json_schema") {
+      const Json* around = Field(*format, "json_schema");
+      given = around != nullptr ? Field(*around, "schema") : nullptr;
+      if (given == nullptr) Refuse("response_format.json_schema.schema is missing");
+      Read(*around, "strict", strict);
+    } else if (kind == "json_object") {
+      given = Field(*format, "schema");
+      if (given == nullptr) {
+        object.Set("type", Json::String("object"));
+        given = &object;
+      }
+    } else if (kind != "text") {
+      Refuse("the type of response_format has to be text, json_object or json_schema");
+    }
+    if (given != nullptr && schema != nullptr) Refuse("json_schema and response_format can't be combined");
+    if (given != nullptr) schema = given;
+  }
+  if (grammar == nullptr && schema == nullptr) return nullptr;
+  if (grammar != nullptr && schema != nullptr) Refuse("a grammar and a JSON schema can't be combined");
+
+  xpcom::Result hr = xpcom::Result::Ok;
+  std::string error;
+  if (grammar != nullptr) {
+    auto sampler = sdk::CreateGrammar(model_.Get(), grammar->string, &hr, &error);
+    if (!sampler) RefuseGrammar(hr, error);
+    return sampler;
+  }
+  const std::string text = llm::JsonToString(*schema);
+  auto sampler = sdk::CreateJsonGrammar(model_.Get(), text, &hr, &error);
+  if (sampler) return sampler;
+  auto lenient = sdk::CreateJsonGrammar(model_.Get(), text, nullptr, nullptr, true);
+  if (!lenient) RefuseGrammar(hr, error);
+  if (strict) {
+    Refuse(error + ". To ignore such keywords, use response_format with a json_schema that has \"strict\": false. The reply "
+                   "may then break them.");
+  }
+  Log("Ignored in response_format: " + error);
+  return lenient;
+}
+
+CompletionRequest Api::ParseCompletion(const std::string& body) const {
+  const std::lock_guard<std::mutex> lock(parsing_);
+  const Json request = Parse(body);
+  RefuseFields(request, {"logprobs"});
+  CompletionRequest out;
+  const Job common = ReadJob(request, out);
   const tools::SamplingOptions sampling = ReadSampling(request);
 
   const Json* prompt = Field(request, "prompt");
   if (prompt == nullptr) Refuse("prompt is missing");
-  const char* form = "prompt has to be a string, a list of tokens, or a list of these";
   const auto is_tokens = [](const Json& v) {
     return v.IsArray() && !v.array.empty() && !v.array[0].IsString() && !v.array[0].IsArray();
   };
@@ -317,26 +321,19 @@ CompletionRequest Api::ParseCompletion(const std::string& body) const {
   for (const Json* p : prompts) {
     Job job = common;
     job.choice = out.jobs.size();
+    std::vector<int32_t> tokens;
     if (p->IsString()) {
-      job.prompt = ToTokens(p->string, kTokenizeAddStart | kTokenizeControlTokens);
+      tokens = ToTokens(p->string, kTokenizeAddStart | kTokenizeControlTokens);
     } else if (is_tokens(*p)) {
-      for (const Json& id : p->array) job.prompt.push_back(ReadToken(id, "prompt"));
+      for (const Json& id : p->array) tokens.push_back(ReadToken(id, "prompt"));
     } else {
-      Refuse(form);
+      Refuse("prompt has to be a string, a list of tokens, or a list of these");
     }
-    if (job.prompt.empty()) Refuse("prompt is empty");
-    if (job.prompt.size() > slot_tokens_) {
-      Refuse("the prompt has " + std::to_string(job.prompt.size()) + " tokens, but there is only room for " +
-             std::to_string(slot_tokens_));
-    }
-    std::string error;
-    job.sampler = tools::MakeSampler(model_.Get(), sampling, error);
-    if (!job.sampler) Refuse(error);
-    for (const int32_t id : job.prompt) {
-      if (xpcom::Failed(job.sampler->Accept(id))) throw ApiError{500, "cannot prepare the sampler"};
-    }
+    SetPrompt(job, std::move(tokens), sampling);
+    job.grammar = ReadTextGrammar(request);  // one for each, as it keeps its place in the text
     out.jobs.push_back(std::move(job));
   }
+  out.writer = std::make_shared<CompletionWriter>(options_.model_name, out.jobs.size());
   return out;
 }
 
@@ -408,90 +405,36 @@ std::string Api::Models() const {
   return llm::JsonToString(out);
 }
 
-CompletionWriter::CompletionWriter(const std::string& model_name, size_t n_choices) : choices_(n_choices), open_(n_choices) {
-  head_.Set("id", Json::String(RandomId()));
-  head_.Set("object", Json::String("text_completion"));
+ReplyWriter::ReplyWriter(const std::string& model_name, size_t n_choices, const char* id_prefix, const char* object)
+    : stats_(n_choices), open_(n_choices) {
+  head_.Set("id", Json::String(RandomId(id_prefix)));
+  head_.Set("object", Json::String(object));
   head_.Set("created", Int(Now()));
   head_.Set("model", Json::String(ToValidUtf8(model_name)));
 }
 
-namespace {
-
-Json ChoiceJson(size_t index, const std::string& text, FinishReason finish) {
-  Json choice;
-  choice.Set("text", Json::String(text));
-  choice.Set("index", Int(static_cast<int64_t>(index)));
-  choice.Set("logprobs", Json{});
-  choice.Set("finish_reason", finish == FinishReason::None ? Json{} : Json::String(FinishName(finish)));
-  return choice;
+void ReplyWriter::Close(const ReplyEvent& last) {
+  stats_[last.choice] = last.stats;
+  --open_;
 }
 
-}  // namespace
-
-std::string CompletionWriter::Chunk(const ReplyEvent& event) {
-  Choice& c = choices_[event.choice];
-  c.text += event.text;
-  if (event.finish != FinishReason::None) {
-    c.finish = event.finish;
-    c.stats = event.stats;
-    --open_;
-  }
-  Json list = Array();
-  list.array.push_back(ChoiceJson(event.choice, event.text, event.finish));
-  Json out = head_;
-  out.Set("choices", std::move(list));
-  if (IsDone()) AddTimings(out);
-  return Event(out);
-}
-
-std::string CompletionWriter::End(bool usage) const {
+std::string ReplyWriter::End(bool usage) const {
   std::string text;
-  if (usage) {
-    Json out = head_;
-    out.Set("choices", Array());
-    out.Set("usage", Usage());
-    text = Event(out);
-  }
+  if (usage) text = Event(Around(Array(), true));
   return text + "data: [DONE]\n\n";
 }
 
-std::string CompletionWriter::ErrorChunk(const std::string& message) {
-  return "data: " + ErrorJson(500, message) + "\n\n";
-}
+std::string ReplyWriter::ErrorChunk(const std::string& message) { return "data: " + ErrorJson(500, message) + "\n\n"; }
 
-std::string CompletionWriter::Whole() const {
-  Json list = Array();
-  for (size_t i = 0; i < choices_.size(); ++i) {
-    list.array.push_back(ChoiceJson(i, choices_[i].text, choices_[i].finish));
-  }
+Json ReplyWriter::Around(Json choices, bool usage) const {
+  const bool has_choices = !choices.array.empty();
   Json out = head_;
-  out.Set("choices", std::move(list));
-  out.Set("usage", Usage());
-  AddTimings(out);
-  return llm::JsonToString(out);
-}
+  out.Set("choices", std::move(choices));
+  if (usage) out.Set("usage", Usage());
+  if (!IsDone() || !has_choices || stats_.size() != 1u) return out;
 
-Json CompletionWriter::Usage() const {
-  int64_t prompt = 0, cached = 0, generated = 0;
-  for (const Choice& c : choices_) {
-    prompt += c.stats.prompt_tokens;
-    cached += c.stats.cached_tokens;
-    generated += c.stats.generated_tokens;
-  }
-  Json details;
-  details.Set("cached_tokens", Int(cached));
-  Json out;
-  out.Set("prompt_tokens", Int(prompt));
-  out.Set("completion_tokens", Int(generated));
-  out.Set("total_tokens", Int(prompt + generated));
-  out.Set("prompt_tokens_details", std::move(details));
-  return out;
-}
-
-// As in llama-server. Several prompts overlap in time, so there it would be misleading.
-void CompletionWriter::AddTimings(Json& out) const {
-  if (choices_.size() != 1u) return;
-  const ReplyStats& s = choices_[0].stats;
+  // As in llama-server. Several prompts overlap in time, so there it would be misleading.
+  const ReplyStats& s = stats_[0];
   const auto per_second = [](uint32_t n, double ms) { return Number(ms > 0.0 ? n * 1000.0 / ms : 0.0); };
   const uint32_t evaluated = s.prompt_tokens - s.cached_tokens;
   const uint32_t after_first = s.generated_tokens > 0u ? s.generated_tokens - 1u : 0u;
@@ -504,6 +447,24 @@ void CompletionWriter::AddTimings(Json& out) const {
   t.Set("predicted_ms", Number(s.generation_ms));
   t.Set("predicted_per_second", per_second(after_first, s.generation_ms));
   out.Set("timings", std::move(t));
+  return out;
+}
+
+Json ReplyWriter::Usage() const {
+  int64_t prompt = 0, cached = 0, generated = 0;
+  for (const ReplyStats& s : stats_) {
+    prompt += s.prompt_tokens;
+    cached += s.cached_tokens;
+    generated += s.generated_tokens;
+  }
+  Json details;
+  details.Set("cached_tokens", Int(cached));
+  Json out;
+  out.Set("prompt_tokens", Int(prompt));
+  out.Set("completion_tokens", Int(generated));
+  out.Set("total_tokens", Int(prompt + generated));
+  out.Set("prompt_tokens_details", std::move(details));
+  return out;
 }
 
 }  // namespace litenpu::server

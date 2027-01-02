@@ -1,6 +1,7 @@
 #include "server/scheduler.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <new>
 
 namespace litenpu::server {
@@ -101,13 +102,24 @@ xpcom::Result Scheduler::Init(IModel* model, std::string& error) {
   return eval_->SeqRemove(0, -1, -1);
 }
 
+void Scheduler::DropUnwanted() {
+  // Those that are not wanted any more must not keep others out.
+  waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(), [](const Job& j) { return j.channel->IsCancelled(); }),
+                 waiting_.end());
+}
+
+bool Scheduler::IsFull() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (active_ + waiting_.size() < Capacity()) return false;
+  DropUnwanted();
+  return active_ + waiting_.size() >= Capacity();
+}
+
 Scheduler::SubmitResult Scheduler::Submit(std::vector<Job> jobs) {
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_) return SubmitResult::Stopped;
-    // Those that are not wanted any more must not keep others out.
-    waiting_.erase(std::remove_if(waiting_.begin(), waiting_.end(), [](const Job& j) { return j.channel->IsCancelled(); }),
-                   waiting_.end());
+    DropUnwanted();
     if (active_ + waiting_.size() + jobs.size() > Capacity()) return SubmitResult::Full;
     const size_t before = waiting_.size();
     try {
@@ -256,54 +268,95 @@ void Scheduler::Step() {
   }
 }
 
-xpcom::Result Scheduler::PickToken(Slot& slot, int32_t& out_id) {
-  XPCOM_TRY(eval_->GetBatchLogits(static_cast<uint32_t>(slot.output), MutableFloatSlice(logits_.data(), logits_.size())));
-  for (size_t i = 0; i < logits_.size(); ++i) candidates_[i] = {static_cast<int32_t>(i), logits_[i], 0.0f};
-  TokenCandidates c{};
-  c.data = candidates_.data();
-  c.size = candidates_.size();
+xpcom::Result Scheduler::ApplySampler(Slot& slot, TokenCandidates& c, int32_t& out_id) {
   XPCOM_TRY(slot.job.sampler->Apply(&c));
   if (c.selected < 0 || static_cast<size_t>(c.selected) >= c.size) return xpcom::Result::ErrNotFound;
   out_id = c.data[c.selected].id;
-  if (out_id < 0 || static_cast<size_t>(out_id) >= token_flags_.size()) return xpcom::Result::ErrOutOfRange;
-  return slot.job.sampler->Accept(out_id);
+  return out_id < 0 || static_cast<size_t>(out_id) >= token_flags_.size() ? xpcom::Result::ErrOutOfRange : xpcom::Result::Ok;
+}
+
+xpcom::Result Scheduler::PickToken(Slot& slot, TokenInfo& out) {
+  XPCOM_TRY(eval_->GetBatchLogits(static_cast<uint32_t>(slot.output), MutableFloatSlice(logits_.data(), logits_.size())));
+  const auto all = [&] {
+    for (size_t i = 0; i < logits_.size(); ++i) candidates_[i] = {static_cast<int32_t>(i), logits_[i], 0.0f};
+    TokenCandidates c{};
+    c.data = candidates_.data();
+    c.size = candidates_.size();
+    return c;
+  };
+  TokenCandidates c = all();
+  XPCOM_TRY(ApplySampler(slot, c, out.id));
+  if (ISampler* grammar = slot.job.grammar.Get()) {
+    // As in GenerateEx: a grammar is slow for a whole vocabulary, so first it only checks the token that was picked.
+    static constexpr float kNever = -std::numeric_limits<float>::infinity();
+    TokenCandidate picked{out.id, 0.0f, 0.0f};
+    TokenCandidates one{};
+    one.data = &picked;
+    one.size = 1;
+    XPCOM_TRY(grammar->Apply(&one));
+    if (one.size == 0u || !(picked.logit > kNever)) {
+      c = all();
+      XPCOM_TRY(grammar->Apply(&c));
+      c.size = static_cast<size_t>(std::remove_if(c.data, c.data + c.size, [](const TokenCandidate& t) { return !(t.logit > kNever); }) -
+                                   c.data);
+      if (c.size == 0u) return xpcom::Result::ErrNotFound;
+      XPCOM_TRY(ApplySampler(slot, c, out.id));
+    }
+    XPCOM_TRY(grammar->Accept(out.id));
+  }
+  if (slot.job.top_logprobs >= 0) AddLogprobs(out, slot.job.top_logprobs);
+  return slot.job.sampler->Accept(out.id);
+}
+
+void Scheduler::AddLogprobs(TokenInfo& token, int n_top) {
+  const float highest = *std::max_element(logits_.begin(), logits_.end());
+  double sum = 0.0;
+  for (const float logit : logits_) sum += std::exp(static_cast<double>(logit - highest));
+  const auto logprob = [&](size_t id) {
+    return static_cast<float>(static_cast<double>(logits_[id] - highest) - std::log(sum));
+  };
+  token.logprob = logprob(static_cast<size_t>(token.id));
+  for (size_t i = 0; i < logits_.size(); ++i) candidates_[i] = {static_cast<int32_t>(i), logits_[i], 0.0f};
+  const auto n = static_cast<std::ptrdiff_t>(std::min(static_cast<size_t>(n_top), candidates_.size()));
+  std::partial_sort(candidates_.begin(), candidates_.begin() + n, candidates_.end(),
+                    [](const TokenCandidate& a, const TokenCandidate& b) { return a.logit > b.logit; });
+  for (std::ptrdiff_t i = 0; i < n; ++i) {
+    const int32_t id = candidates_[static_cast<size_t>(i)].id;
+    token.top.emplace_back(id, logprob(static_cast<size_t>(id)));
+  }
 }
 
 void Scheduler::SampleToken(Slot& slot) {
   if (!slot.generating) slot.first_token = Clock::now();
-  if (slot.job.max_tokens == 0u) return Finish(slot, {}, FinishReason::Length);
-  int32_t id = 0;
-  const xpcom::Result hr = PickToken(slot, id);
+  ReplyEvent event;
+  event.choice = slot.job.choice;
+  if (slot.job.max_tokens == 0u) return Finish(slot, std::move(event), FinishReason::Length);
+  TokenInfo token;
+  const xpcom::Result hr = PickToken(slot, token);
   if (xpcom::Failed(hr)) {  // the others can go on
     slot.job.channel->Abort("cannot choose a token", xpcom::ResultToString(hr));
     return Release(slot);
   }
+  const int32_t id = token.id;
   const uint32_t flags = token_flags_[static_cast<size_t>(id)];
-  if ((flags & kTokenEndsReply) != 0u) return Finish(slot, {}, FinishReason::Stop);
+  if ((flags & kTokenEndsReply) != 0u) return Finish(slot, std::move(event), FinishReason::Stop);
   ++slot.generated;
-  std::string text;
   if ((flags & kTokenHidden) == 0u) {
     xpcom::ComPtr<xpcom::IBuffer> piece;
-    if (xpcom::Succeeded(model_->TokenToPiece(id, piece.Put()))) text = slot.text.Append(piece->ToString());
+    if (xpcom::Succeeded(model_->TokenToPiece(id, piece.Put()))) event.text = slot.text.Append(piece->ToString());
   }
-  if (slot.text.Stopped()) return Finish(slot, std::move(text), FinishReason::Stop);
+  if (slot.job.with_tokens) event.tokens.push_back(std::move(token));
+  if (slot.text.Stopped()) return Finish(slot, std::move(event), FinishReason::Stop);
   // The last token can be picked without room to evaluate it.
   if (slot.generated >= slot.job.max_tokens || slot.cached.size() >= options_.slot_tokens) {
-    return Finish(slot, std::move(text), FinishReason::Length);
+    return Finish(slot, std::move(event), FinishReason::Length);
   }
   slot.next = id;
   slot.generating = true;
-  if (text.empty()) return;
-  ReplyEvent event;
-  event.choice = slot.job.choice;
-  event.text = std::move(text);
-  slot.job.channel->Push(std::move(event));
+  if (!event.text.empty() || !event.tokens.empty()) slot.job.channel->Push(std::move(event));
 }
 
-void Scheduler::Finish(Slot& slot, std::string text, FinishReason reason) {
-  ReplyEvent event;
-  event.choice = slot.job.choice;
-  event.text = std::move(text);
+void Scheduler::Finish(Slot& slot, ReplyEvent event, FinishReason reason) {
   event.text += slot.text.Finish();
   event.finish = reason;
   event.stats.prompt_tokens = static_cast<uint32_t>(slot.job.prompt.size());

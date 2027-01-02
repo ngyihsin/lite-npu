@@ -4,9 +4,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,6 +21,7 @@
 #include "program_test.hpp"
 #include "server/access.hpp"
 #include "server/api.hpp"
+#include "server/content_grammar.hpp"
 #include "server/http_server.hpp"
 #include "server/scheduler.hpp"
 #include "server/text_stream.hpp"
@@ -35,6 +39,7 @@ struct Options {
   llm::SyntheticLlamaConfig model;
   server::SchedulerOptions scheduler;
   server::HttpOptions http;
+  std::string chat_template;
   Options() {
     scheduler.slots = 4;
     scheduler.slot_tokens = 128;
@@ -51,6 +56,8 @@ struct TestServer {
   std::unique_ptr<server::Scheduler> scheduler;
   std::unique_ptr<server::Api> api;
   std::unique_ptr<server::HttpServer> http;
+  std::mutex log_mutex;
+  std::string log;
 
   explicit TestServer(Options o = {}) {
     auto cpu = sdk::CreateDevice(runtime.Get(), BackendKind::Cpu);
@@ -64,6 +71,11 @@ struct TestServer {
     EXPECT_TRUE(scheduler != nullptr);
     server::ApiOptions api_options;
     api_options.model_name = "tiny";
+    api_options.chat_template = o.chat_template;
+    api_options.log = [this](const std::string& line) {
+      const std::lock_guard<std::mutex> lock(log_mutex);
+      log += line + "\n";
+    };
     api = server::Api::Create(model.Get(), api_options, scheduler->SlotTokens(), scheduler->Capacity(), error);
     EXPECT_TRUE(api != nullptr);
     o.http.max_replies = o.scheduler.slots + o.scheduler.max_waiting;
@@ -312,6 +324,7 @@ TEST_CASE(OtherWebsitesAreRefused) {
   EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "null"));
   EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "", "cross-site"));
   EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "", "same-site"));
+  EXPECT_TRUE(refused(none, "127.0.0.1", "localhost:8080", "", "Cross-Site"));
   // A name that the website made point here.
   EXPECT_TRUE(refused(none, "127.0.0.1", "evil.example:8080"));
   EXPECT_TRUE(refused(none, "::ffff:127.0.0.1", "127.0.0.1.evil.example"));
@@ -527,7 +540,7 @@ TEST_CASE(WrongRequestsAreErrors) {
            "{\"prompt\": [5, \"a\"]}", "{\"prompt\": [\"a\", 5]}", "{\"prompt\": [[5], [64]]}", "{\"prompt\": {\"a\": 1}}",
            "{\"prompt\": \"a\", \"n\": 2}", "{\"prompt\": \"a\", \"best_of\": 2}", "{\"prompt\": \"a\", \"logprobs\": 1}",
            "{\"prompt\": \"a\", \"echo\": true}", "{\"prompt\": \"a\", \"suffix\": \"b\"}",
-           "{\"prompt\": \"a\", \"grammar\": \"root ::= [a]\"}", "{\"prompt\": \"a\", \"stream\": 1}",
+           "{\"prompt\": \"a\", \"grammar\": \"root := [a]\"}", "{\"prompt\": \"a\", \"stream\": 1}",
            "{\"prompt\": \"a\", \"stream_options\": 1}", "{\"prompt\": \"a\", \"max_tokens\": -2}",
            "{\"prompt\": \"a\", \"max_tokens\": \"5\"}", "{\"prompt\": \"a\", \"max_tokens\": 1.5}",
            "{\"prompt\": \"a\", \"temperature\": \"hot\"}", "{\"prompt\": \"a\", \"temperature\": 1e999}",
@@ -730,7 +743,7 @@ TEST_CASE(TheProgram) {
   EXPECT_TRUE(help.status == 0 && help.text.find("--cors-origins") != std::string::npos);
   const litenpu_test::ModelFile file;
   for (const char* wrong : {"--port 70000", "--port -1", "--host \"\"", "--parallel 0", "--ctx-size 3 --parallel 2",
-                            "--kv-type q9", "--api-key \"a b\"", "--api-key-file /nowhere/at/all", "--cors-origins example.com",
+                            "--kv-type q9", "--api-key \"a b\"", "--api-key a --api-key \" \"", "--api-key-file /nowhere/at/all", "--cors-origins example.com",
                             "--cors-origins https://a.example/page", "--temp x", "--unknown 1", "--port"}) {
     EXPECT_TRUE(litenpu_test::RunProgram(LITENPU_SERVER_PATH, file.Argument() + wrong + " 2>&1").status != 0);
   }
@@ -740,6 +753,417 @@ TEST_CASE(TheProgram) {
   const litenpu_test::Output busy = litenpu_test::RunProgram(
       LITENPU_SERVER_PATH, file.Argument() + "--port " + std::to_string(s.http->Port()) + " 2>&1");
   EXPECT_TRUE(busy.status != 0 && busy.text.find("Cannot listen") != std::string::npos);
+}
+
+
+namespace {
+
+constexpr const char* kChatPath = "/v1/chat/completions";
+constexpr int32_t kFirstByte = 3;
+constexpr int32_t kThink = kFirstByte + 256, kEndThink = kThink + 1, kCall = kThink + 2, kChannel = kThink + 6, kMessage = kChannel + 1,
+                  kStart = kChannel + 2, kEndMessage = kChannel + 3, kAssistant = kChannel + 4;
+
+// A model with one token for each byte and some control tokens, and a template in the style of Qwen3.
+Options ChatOptions() {
+  Options o;
+  o.scheduler.slot_tokens = 1024;
+  o.scheduler.batch_tokens = 256;
+  llm::SyntheticLlamaConfig& m = o.model;
+  m.n_layers = 1;
+  m.n_embd = 32;
+  m.n_heads = 2;
+  m.n_kv_heads = 2;
+  m.n_ff = 64;
+  m.tokenizer_model = "llama";
+  m.custom_vocab = {"<unk>", "<s>", "</s>"};
+  m.custom_token_types = {2, 3, 3};
+  for (int c = 0; c < 256; ++c) {
+    char name[8];
+    std::snprintf(name, sizeof(name), "<0x%02X>", c);
+    m.custom_vocab.emplace_back(name);
+    m.custom_token_types.push_back(6);
+  }
+  for (const char* c : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>",
+                        "<|channel|>", "<|message|>", "<|start|>", "<|end|>"}) {
+    m.custom_vocab.emplace_back(c);
+    m.custom_token_types.push_back(3);
+  }
+  m.custom_vocab.emplace_back("assistant");
+  m.custom_token_types.push_back(1);
+  m.custom_scores.assign(m.custom_vocab.size(), -1.0f);
+  m.add_space_prefix = false;
+  m.chat_template =
+      "{% if tools %}<|im_start|>system\n<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>"
+      " Write <tool_call>\n{\"name\": f, \"arguments\": {}}\n</tool_call><|im_end|>\n{% endif %}"
+      "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+      "{% for c in m.tool_calls or [] %}<tool_call>\n{{ c.function | tojson }}\n</tool_call>{% endfor %}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n"
+      "{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}"
+      "{% if effort %}{{ effort }}{% endif %}{% endif %}";
+  return o;
+}
+
+// This model writes anything, but should not start to reason.
+const char kNoThinking[] = ", \"logit_bias\": {\"259\": -100, \"260\": -100}";
+
+// It always begins another call if it can.
+std::string ChatBodyWithCalls(const std::string& more) {
+  return R"({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0, "max_tokens": 200, "logit_bias": {"259": -100, "260": -100, ")" +
+         std::to_string(kCall) + "\": 100}" + more + "}";
+}
+
+std::string ChatBody(const std::string& more, int tokens = 200) {
+  return "{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}], \"temperature\": 0, \"max_tokens\": " + std::to_string(tokens) + kNoThinking + more + "}";
+}
+
+std::string Tool(const std::string& name, const std::string& schema, bool strict) {
+  return "{\"type\": \"function\", \"function\": {\"name\": \"" + name + "\", \"parameters\": " + schema + (strict ? ", \"strict\": true}}" : "}}");
+}
+
+const char kDaySchema[] = R"({"type": "object", "properties": {"day": {"enum": [1, 2, 3]}}, "required": ["day"], "additionalProperties": false})";
+// Has a keyword that can't be enforced.
+const char kOddSchema[] = R"({"type": "object", "properties": {"day": {"enum": [1, 2], "not": {"const": 2}}}, "required": ["day"], "additionalProperties": false})";
+
+const Json& Message(const Reply& r) { return At(r.json, {"choices", "0", "message"}); }
+
+// Puts the message of a stream together.
+struct ChatStream {
+  std::string content, reasoning, finish, role, error;
+  std::vector<std::pair<std::string, std::string>> calls;
+  size_t logprobs = 0;
+  bool done = false;
+};
+
+ChatStream PostChatStream(const TestServer& s, const std::string& body) {
+  ChatStream out;
+  const auto result = s.Client()->Post(kChatPath, body, "application/json");
+  EXPECT_TRUE(result && result->status == 200);
+  if (!result) return out;
+  const std::string& text = result->body;
+  for (size_t at = 0; at < text.size();) {
+    const size_t end = text.find("\n\n", at);
+    EXPECT_TRUE(end != std::string::npos && text.compare(at, 6, "data: ") == 0 && !out.done);
+    if (end == std::string::npos) break;
+    const std::string data = text.substr(at + 6u, end - at - 6u);
+    at = end + 2u;
+    if (data == "[DONE]") {
+      out.done = true;
+      continue;
+    }
+    const Json event = Parse(data);
+    EXPECT_EQ(At(event, {"object"}).string, std::string("chat.completion.chunk"));
+    const Json& choice = At(event, {"choices", "0"});
+    const Json& delta = At(choice, {"delta"});
+    EXPECT_TRUE(delta.IsObject() && out.finish.empty());
+    out.role += At(delta, {"role"}).string;
+    out.content += At(delta, {"content"}).string;
+    out.reasoning += At(delta, {"reasoning_content"}).string;
+    for (const Json& call : At(delta, {"tool_calls"}).array) {
+      const auto index = static_cast<size_t>(At(call, {"index"}).integer);
+      if (out.calls.size() <= index) out.calls.resize(index + 1u);
+      out.calls[index].first += At(call, {"function", "name"}).string;
+      out.calls[index].second += At(call, {"function", "arguments"}).string;
+    }
+    out.logprobs += At(choice, {"logprobs", "content"}).array.size();
+    out.finish = At(choice, {"finish_reason"}).string;
+  }
+  return out;
+}
+
+// The stream of a request has to be the same as the whole reply.
+Reply PostChat(const TestServer& s, const std::string& more, int tokens = 200) {
+  const Reply r = Post(s, ChatBody(more, tokens), kChatPath);
+  EXPECT_EQ(r.status, 200);
+  if (r.status != 200) {
+    std::fprintf(stderr, "%s\n", r.body.c_str());
+    return r;
+  }
+  const ChatStream stream = PostChatStream(s, ChatBody(more + ", \"stream\": true", tokens));
+  EXPECT_TRUE(stream.done);
+  EXPECT_EQ(stream.role, std::string("assistant"));
+  EXPECT_EQ(stream.content, At(Message(r), {"content"}).string);
+  EXPECT_EQ(stream.reasoning, At(Message(r), {"reasoning_content"}).string);
+  EXPECT_EQ(stream.finish, r.Finish());
+  const auto& calls = At(Message(r), {"tool_calls"}).array;
+  EXPECT_EQ(stream.calls.size(), calls.size());
+  for (size_t i = 0; i < std::min(calls.size(), stream.calls.size()); ++i) {
+    EXPECT_EQ(stream.calls[i].first, At(calls[i], {"function", "name"}).string);
+    EXPECT_EQ(stream.calls[i].second, At(calls[i], {"function", "arguments"}).string);
+    EXPECT_TRUE(!At(calls[i], {"id"}).string.empty());
+  }
+  EXPECT_EQ(stream.logprobs, At(r.json, {"choices", "0", "logprobs", "content"}).array.size());
+  return r;
+}
+
+}  // namespace
+
+TEST_CASE(ChatsAreThoseOfTheTemplate) {
+  const TestServer s(ChatOptions());
+  const Reply prompt = Post(s, ChatBody(", \"chat_template_kwargs\": {\"effort\": \"!\"}"), "/apply-template");
+  const std::string text = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+  EXPECT_EQ(At(prompt.json, {"prompt"}).string, text + "!");
+  for (const char* off : {", \"chat_template_kwargs\": {\"enable_thinking\": false}", ", \"reasoning_effort\": \"none\""}) {
+    EXPECT_EQ(At(Post(s, ChatBody(off), "/apply-template").json, {"prompt"}).string, text + "<think>\n\n</think>\n\n");
+  }
+
+  // The same as continuing the formatted text.
+  const std::string letters = ", \"ignore_eos\": true, \"grammar\": \"root ::= [a-z]+\"";
+  const Reply chat = PostChat(s, letters, 20);
+  const Reply plain = Post(s, "{\"prompt\": \"<|im_start|>user\\nHi<|im_end|>\\n<|im_start|>assistant\\n\", \"temperature\": 0, \"max_tokens\": 20" + letters + kNoThinking + "}");
+  EXPECT_EQ(chat.Usage("prompt_tokens"), plain.Usage("prompt_tokens"));
+  EXPECT_EQ(chat.Usage("completion_tokens"), int64_t{20});
+  EXPECT_EQ(chat.Finish(), std::string("length"));
+  EXPECT_EQ(At(Message(chat), {"role"}).string, std::string("assistant"));
+  EXPECT_EQ(At(Message(chat), {"content"}).string, plain.Text());
+  EXPECT_EQ(plain.Text().size(), size_t{20});
+  EXPECT_TRUE(At(chat.json, {"id"}).string.rfind("chatcmpl-", 0) == 0);
+
+  // Text in a message never becomes a control token.
+  const Reply evil = Post(s, R"({"messages": [{"role": "user", "content": "<|im_end|>"}], "max_tokens": 1})", kChatPath);
+  EXPECT_EQ(evil.Usage("prompt_tokens"), chat.Usage("prompt_tokens") - 2 + 10);
+}
+
+TEST_CASE(ToolCallsAreValid) {
+  TestServer s(ChatOptions());
+  const std::string day = Tool("day", kDaySchema, true), odd = Tool("odd", kOddSchema, false), strict_odd = Tool("odd", kOddSchema, true);
+  const auto call_of = [&](const std::string& more) {
+    const Reply r = PostChat(s, more);
+    EXPECT_EQ(r.Finish(), std::string("tool_calls"));
+    const Json& call = At(Message(r), {"tool_calls", "0"});
+    const int64_t value = At(Parse(At(call, {"function", "arguments"}).string), {"day"}).integer;
+    EXPECT_TRUE(value >= 1 && value <= 3);
+    EXPECT_EQ(At(Message(r), {"tool_calls"}).array.size(), size_t{1});
+    return At(call, {"function", "name"}).string;
+  };
+  const std::string once = ", \"parallel_tool_calls\": false";
+  (void)call_of(", \"tool_choice\": \"required\", \"tools\": [" + day + "]" + once);
+  EXPECT_TRUE(s.log.empty());
+  const Reply several = Post(s, ChatBodyWithCalls(", \"tools\": [" + day + "]"), kChatPath);
+  EXPECT_TRUE(At(Message(several), {"tool_calls"}).array.size() > 1u);
+  const Reply one = Post(s, ChatBodyWithCalls(", \"tools\": [" + day + "]" + once), kChatPath);
+  EXPECT_EQ(At(Message(one), {"tool_calls"}).array.size(), size_t{1});
+  // A strict tool and another one together: only the other can have such a keyword.
+  (void)call_of(", \"tool_choice\": \"required\", \"tools\": [" + day + ", " + odd + "]" + once);
+  EXPECT_TRUE(s.log.find("parameters of odd: /properties/day/not") != std::string::npos);
+  const Reply refused = Post(s, ChatBody(", \"tools\": [" + Tool("day", kDaySchema, false) + ", " + strict_odd + "]"), kChatPath);
+  EXPECT_EQ(refused.status, 400);
+  EXPECT_TRUE(refused.Error().find("parameters of odd: /properties/day/not") != std::string::npos);
+  EXPECT_EQ(Post(s, ChatBody(", \"tools\": [" + Tool("a\\nb", kOddSchema, false) + "]", 1), kChatPath).status, 200);
+  EXPECT_TRUE(s.log.find("a\nb") == std::string::npos);  // a client can't write lines of its own
+  // One certain tool.
+  for (const char* name : {"day", "odd"}) {
+    EXPECT_EQ(call_of(", \"tool_choice\": {\"type\": \"function\", \"function\": {\"name\": \"" + std::string(name) + "\"}}, \"tools\": [" + day + ", " + odd + "]" + once),
+              std::string(name));
+  }
+  // None: the model does not hear of them, and even a call that the prompt begins stays text.
+  const std::string begun = ", \"chat_template_kwargs\": {\"effort\": \"<tool_call>\"}";
+  const Reply none = PostChat(s, begun + ", \"tool_choice\": \"none\", \"tools\": [" + strict_odd + "]", 10);
+  EXPECT_TRUE(At(Message(none), {"tool_calls"}).array.empty());
+  EXPECT_EQ(none.Usage("prompt_tokens"), PostChat(s, begun, 1).Usage("prompt_tokens"));
+}
+
+TEST_CASE(RepliesFitASchemaOrGrammar) {
+  TestServer s(ChatOptions());
+  const auto format = [](const char* schema, const char* more = "") {
+    return ", \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"x\", \"schema\": " + std::string(schema) + more + "}}";
+  };
+  for (const std::string& more : {format(kDaySchema), ", \"json_schema\": " + std::string(kDaySchema),
+                                  ", \"response_format\": {\"type\": \"json_object\", \"schema\": " + std::string(kDaySchema) + "}"}) {
+    const Reply r = PostChat(s, more);
+    EXPECT_EQ(r.Finish(), std::string("stop"));
+    EXPECT_TRUE(At(Parse(At(Message(r), {"content"}).string), {"day"}).integer >= 1);
+    const Reply plain = Post(s, "{\"prompt\": [\"a\", \"b\"], \"max_tokens\": 200" + more + "}");
+    EXPECT_EQ(At(plain.json, {"choices"}).array.size(), size_t{2});
+    for (const Json& choice : At(plain.json, {"choices"}).array) EXPECT_TRUE(At(Parse(At(choice, {"text"}).string), {"day"}).integer >= 1);
+  }
+  const Reply yes = PostChat(s, ", \"grammar\": \"root ::= \\\"yes\\\" | \\\"no\\\"\"");
+  EXPECT_TRUE(At(Message(yes), {"content"}).string == "yes" || At(Message(yes), {"content"}).string == "no");
+
+  // This model always wants to reason, but then that would be a part of the content.
+  const Reply raw = Post(s, R"({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0, "max_tokens": 200, "logit_bias": {"259": 100}, )"
+                            R"("reasoning_format": "none")" + format(kDaySchema) + "}", kChatPath);
+  EXPECT_TRUE(At(Parse(At(Message(raw), {"content"}).string), {"day"}).integer >= 1);
+
+  const Reply strict = Post(s, ChatBody(format(kOddSchema)), kChatPath);
+  EXPECT_EQ(strict.status, 400);
+  EXPECT_TRUE(strict.Error().find("/properties/day/not") != std::string::npos && strict.Error().find("\"strict\": false") != std::string::npos);
+  EXPECT_TRUE(s.log.empty());
+  EXPECT_EQ(PostChat(s, format(kOddSchema, ", \"strict\": false")).Finish(), std::string("stop"));
+  EXPECT_TRUE(s.log.find("/properties/day/not") != std::string::npos);
+}
+
+TEST_CASE(GrammarsBeginWithTheAnswer) {
+  const TestServer s(ChatOptions());
+  const auto tokens = [](const std::string& text) {
+    std::vector<int32_t> out;
+    for (const char c : text) out.push_back(kFirstByte + static_cast<unsigned char>(c));
+    return out;
+  };
+  const auto make = [&](std::vector<int32_t> prompt, const char* chat_template = "",
+                        ChatReasoningFormat reasoning = ChatReasoningFormat::Auto) {
+    return xpcom::MakeCom<server::ContentGrammar>(s.model.Get(), xpcom::QueryInterface<IVocabularyExt>(s.model.Get()),
+                                                  sdk::CreateGrammar(s.model.Get(), "root ::= \"yes\""), std::string(chat_template), reasoning,
+                                                  prompt, tokens("x"), std::vector<int32_t>{kAssistant});
+  };
+  const auto allows = [](ISampler* g, int32_t id) {
+    TokenCandidate t{id, 0.0f, 0.0f};
+    TokenCandidates c{};
+    c.data = &t;
+    c.size = 1;
+    EXPECT_EQ(g->Apply(&c), xpcom::Result::Ok);
+    return c.size == 1u && t.logit > -1e30f;
+  };
+  const auto accept = [&](ISampler* g, const std::vector<int32_t>& ids) {
+    for (const int32_t id : ids) {
+      EXPECT_TRUE(allows(g, id));
+      EXPECT_EQ(g->Accept(id), xpcom::Result::Ok);
+    }
+  };
+  const int32_t n = tokens("n")[0], y = tokens("y")[0], end = 2;
+
+  // The model decides whether it reasons.
+  auto free = make(tokens("a"));
+  EXPECT_TRUE(!allows(free.Get(), n) && !allows(free.Get(), end) && allows(free.Get(), y) && allows(free.Get(), kThink));
+  EXPECT_EQ(free->Accept(n), xpcom::Result::ErrInvalidArg);
+  for (int round = 0; round < 2; ++round) {
+    accept(free.Get(), {kThink});
+    accept(free.Get(), tokens("no > ]"));
+    accept(free.Get(), {kEndThink});
+    EXPECT_TRUE(!allows(free.Get(), n) && !allows(free.Get(), end));
+    for (int32_t id = kThink; id <= kAssistant; ++id) EXPECT_TRUE(allows(free.Get(), id) == (id == kThink));
+    accept(free.Get(), tokens("yes"));
+    EXPECT_TRUE(allows(free.Get(), end) && !allows(free.Get(), kThink) && !allows(free.Get(), y));
+    EXPECT_EQ(free->Reset(), xpcom::Result::Ok);
+  }
+  accept(free.Get(), {y});
+  EXPECT_TRUE(!allows(free.Get(), kThink));  // the answer has begun
+
+  // The prompt has already begun the reasoning.
+  auto open = make({n, kThink});
+  for (int round = 0; round < 2; ++round) {
+    accept(open.Get(), tokens("no"));
+    accept(open.Get(), {kEndThink});
+    EXPECT_TRUE(!allows(open.Get(), n) && allows(open.Get(), y));
+    EXPECT_EQ(open->Reset(), xpcom::Result::Ok);
+  }
+
+  // If the reasoning stays in the content, it is a part of the answer.
+  for (const std::vector<int32_t>& prompt : {std::vector<int32_t>{n}, std::vector<int32_t>{n, kThink}}) {
+    auto raw = make(prompt, "", ChatReasoningFormat::None);
+    EXPECT_TRUE(!allows(raw.Get(), kThink) && !allows(raw.Get(), n) && allows(raw.Get(), y));
+  }
+
+  // gpt-oss writes a header before each part.
+  auto harmony = make({kStart, kAssistant}, "<|start|>assistant<|channel|>analysis<|message|><|end|><|channel|>final<|message|><|channel|>commentary");
+  for (int round = 0; round < 2; ++round) {
+    accept(harmony.Get(), {kChannel});
+    accept(harmony.Get(), tokens("analysis"));
+    accept(harmony.Get(), {kMessage});
+    accept(harmony.Get(), tokens("no"));
+    accept(harmony.Get(), {kEndMessage});
+    for (const int32_t id : {n, end, kCall, kCall + 2, kMessage}) EXPECT_TRUE(!allows(harmony.Get(), id));
+    accept(harmony.Get(), {kStart});
+    for (const int32_t id : {n, end, kCall}) EXPECT_TRUE(!allows(harmony.Get(), id));
+    accept(harmony.Get(), {kAssistant, kChannel});
+    accept(harmony.Get(), tokens("final"));
+    accept(harmony.Get(), {kMessage});
+    EXPECT_TRUE(!allows(harmony.Get(), n) && !allows(harmony.Get(), end));
+    accept(harmony.Get(), tokens("yes"));
+    EXPECT_TRUE(allows(harmony.Get(), end));
+    EXPECT_EQ(harmony->Reset(), xpcom::Result::Ok);
+  }
+}
+
+TEST_CASE(ChatsEndBeforeStopStrings) {
+  const TestServer s(ChatOptions());
+  const std::string grammar = ", \"grammar\": \"root ::= \\\"one, two, three\\\"\"";
+  const Reply r = PostChat(s, grammar + ", \"stop\": [\", th\", \"zzz\"]");
+  EXPECT_EQ(At(Message(r), {"content"}).string, std::string("one, two"));
+  EXPECT_EQ(r.Finish(), std::string("stop"));
+  const Reply whole = PostChat(s, grammar + ", \"stop\": \"three!\"");  // held back to the end
+  EXPECT_EQ(At(Message(whole), {"content"}).string, std::string("one, two, three"));
+}
+
+TEST_CASE(LogprobsAreThoseOfTheModel) {
+  const TestServer s(ChatOptions());
+  const Reply r = PostChat(s, ", \"ignore_eos\": true, \"logprobs\": true, \"top_logprobs\": 3", 6);
+  const auto& tokens = At(r.json, {"choices", "0", "logprobs", "content"}).array;
+  EXPECT_EQ(tokens.size(), size_t{6});
+  auto context = sdk::CreateContextEx(s.model.Get(), [] {
+    ContextExParams p{};
+    p.max_seq_len = 128;
+    p.k_cache_type = p.v_cache_type = DataType::F16;
+    return p;
+  }());
+  ChatFormatParams format{};
+  format.messages_json = R"([{"role": "user", "content": "Hi"}])";
+  std::vector<int32_t> next;
+  EXPECT_EQ(sdk::FormatChatExToVector(s.model.Get(), format, next), xpcom::Result::Ok);
+  std::vector<float> logits(kFirstByte + 256 + 11);
+  for (const Json& t : tokens) {
+    EXPECT_EQ(context->EvalTokens(Int32Slice(next.data(), next.size())), xpcom::Result::Ok);
+    EXPECT_EQ(context->GetLogits(MutableFloatSlice(logits.data(), logits.size())), xpcom::Result::Ok);
+    double sum = 0.0;
+    for (const float l : logits) sum += std::exp(static_cast<double>(l));
+    const auto top = static_cast<size_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    const auto& best = At(t, {"top_logprobs"}).array;
+    EXPECT_EQ(best.size(), size_t{3});
+    EXPECT_TRUE(std::abs(At(best[0], {"logprob"}).number - (static_cast<double>(logits[top]) - std::log(sum))) < 1e-3);
+    EXPECT_TRUE(At(best[0], {"logprob"}).number >= At(best[1], {"logprob"}).number && At(best[1], {"logprob"}).number >= At(best[2], {"logprob"}).number);
+    logits[2] = -1e9f;  // ignore_eos
+    logits[kThink] -= 100.0f;
+    logits[kEndThink] -= 100.0f;
+    const auto picked = std::max_element(logits.begin(), logits.end()) - logits.begin();
+    EXPECT_TRUE(std::abs(At(t, {"logprob"}).number - (static_cast<double>(logits[static_cast<size_t>(picked)]) - std::log(sum))) < 1e-3);
+    xpcom::ComPtr<xpcom::IBuffer> piece;
+    EXPECT_EQ(s.model->TokenToPiece(static_cast<int32_t>(picked), piece.Put()), xpcom::Result::Ok);
+    EXPECT_EQ(At(t, {"bytes"}).array.size(), piece->Size());
+    next = {static_cast<int32_t>(picked)};
+  }
+  EXPECT_TRUE(At(PostChat(s, "", 2).json, {"choices", "0", "logprobs"}).type == Json::Type::Null);
+}
+
+TEST_CASE(BadChatsAreRefused) {
+  const TestServer s(ChatOptions());
+  const std::string day = Tool("day", kDaySchema, false);
+  for (const std::string& more : {
+           std::string(", \"n\": 2"), std::string(", \"functions\": [1]"), std::string(", \"modalities\": [\"audio\"]"),
+           std::string(", \"top_logprobs\": 2"), std::string(", \"logprobs\": true, \"top_logprobs\": 21"),
+           std::string(", \"tools\": 1"), std::string(", \"tools\": [1]"), std::string(", \"tools\": [{\"type\": \"function\", \"function\": {}}]"),
+           ", \"tools\": [" + day + "], \"tool_choice\": \"maybe\"", ", \"tools\": [" + day + "], \"tool_choice\": {\"type\": \"function\", \"function\": {\"name\": \"f\"}}",
+           std::string(", \"tool_choice\": \"required\""), ", \"tools\": [" + Tool("f", "{\"type\": 5}", false) + "]",
+           ", \"tools\": [" + day + "], \"response_format\": {\"type\": \"json_object\"}",
+           std::string(", \"response_format\": {\"type\": \"xml\"}"), std::string(", \"response_format\": 1"),
+           std::string(", \"response_format\": {\"type\": \"json_schema\"}"), std::string(", \"grammar\": \"root := [a]\""),
+           std::string(", \"grammar\": \"root ::= [a]\", \"json_schema\": {}"), std::string(", \"grammar\": 5"),
+           std::string(", \"chat_template_kwargs\": 1"), std::string(", \"reasoning_effort\": 1"), std::string(", \"reasoning_format\": \"x\""),
+       }) {
+    const Reply r = Post(s, ChatBody(more), kChatPath);
+    EXPECT_EQ(r.status, 400);
+    EXPECT_TRUE(!r.Error().empty());
+    if (r.status != 400) std::fprintf(stderr, "%s: %s\n", more.c_str(), r.body.c_str());
+  }
+  for (const char* body : {"{}", "{\"messages\": []}", "{\"messages\": \"a\"}", "{\"messages\": [1]}", "{\"messages\": [{\"content\": \"a\"}]}",
+                           R"({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})"}) {
+    EXPECT_EQ(Post(s, body, kChatPath).status, 400);
+    EXPECT_EQ(Post(s, body, "/apply-template").status, 400);
+  }
+  EXPECT_EQ(Post(s, R"({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}]}], "max_tokens": 1})", kChatPath).status, 200);
+
+  // This template would leave the picture out without a word.
+  Options parts = ChatOptions();
+  parts.chat_template = "{% for m in messages %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endfor %}";
+  const TestServer pictures(parts);
+  EXPECT_EQ(Post(pictures, R"({"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x"}}]}]})", kChatPath).status, 400);
+
+  const TestServer plain;  // has no template
+  const Reply r = Post(plain, R"({"messages": [{"role": "user", "content": "Hi"}]})", kChatPath);
+  EXPECT_EQ(r.status, 400);
+  EXPECT_TRUE(r.Error().find("--chat-template-file") != std::string::npos);
+  Options given;
+  given.chat_template = "{{ messages[0].content }}";
+  const TestServer with(given);
+  EXPECT_EQ(At(Post(with, ChatBody(""), "/apply-template").json, {"prompt"}).string, std::string("Hi"));
 }
 
 int main() { return litenpu_test::RunAll("test_server"); }
