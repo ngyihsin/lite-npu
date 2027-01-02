@@ -22,7 +22,7 @@ struct MemoryUse {
 // block. An operation never gets the memory of its own inputs for its result, because last_use is included.
 // Throws std::bad_alloc if the block would be too large.
 inline size_t PlaceMemory(std::vector<MemoryUse>& uses) {
-  constexpr size_t kAlignment = 64, kLimit = static_cast<size_t>(PTRDIFF_MAX) - kAlignment;
+  static constexpr size_t kAlignment = 64, kLimit = static_cast<size_t>(PTRDIFF_MAX) - kAlignment;
   const auto rounded = [](size_t size) { return (size + kAlignment - 1u) / kAlignment * kAlignment; };
   std::vector<size_t> starts(uses.size()), ends(uses.size());
   for (size_t i = 0; i < uses.size(); ++i) {
