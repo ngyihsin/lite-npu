@@ -469,7 +469,7 @@ TEST_CASE(WrongOptionsAreErrors) {
         file + "-ctk q5_0", file + "--nonsense", file + "-t 65", std::string("-f no_such_file"), std::string("--kl-divergence"),
         std::string("--kl-divergence --kl-divergence-base no_such_file"), file + "-c 32 --kl-divergence --kl-divergence-base x",
         file + "-c 32 --ppl-stride 8 --kl-divergence-base x", file + "--hellaswag", file + "--winogrande", file + "--tasks 3",
-        file + "--hellaswag --winogrande", file + "--hellaswag --chunks 3"}) {
+        file + "--hellaswag --winogrande", file + "--hellaswag --chunks 3", file + "--winogrande -c 64"}) {
     const Output out = Run(model.Argument() + wrong);
     if (out.status == 0) std::fprintf(stderr, "  accepted '%s'\n", wrong.c_str());
     EXPECT_TRUE(out.status != 0);

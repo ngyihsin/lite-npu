@@ -32,6 +32,7 @@ struct Options {
   std::string model, file, reference;
   bool compare = false;  // with the reference, instead of writing it
   uint32_t n_ctx = 512;
+  bool has_n_ctx = false;
   uint32_t n_chunks = 0;  // 0 = all
   uint32_t stride = 0;
   uint32_t n_ubatch = 512;
@@ -105,6 +106,7 @@ int ParseOptions(int argc, char** argv, Options& o) {
       o.file = value;
     } else if (is("-c", "--ctx-size")) {
       number(o.n_ctx, 4, 1u << 24u);
+      o.has_n_ctx = true;
     } else if (arg == "--chunks") {
       number(o.n_chunks, 1, INT32_MAX);
     } else if (arg == "--tasks") {
@@ -154,8 +156,8 @@ int ParseOptions(int argc, char** argv, Options& o) {
     error = "--ppl-stride can not be used with a reference";
   } else if (o.mode == Mode::Text && o.n_tasks != 0u) {
     error = "--tasks needs --hellaswag or --winogrande";
-  } else if (o.mode != Mode::Text && (!o.reference.empty() || o.compare || o.stride != 0u || o.n_chunks != 0u)) {
-    error = "multiple-choice tests can not be used with chunks, strides or a reference";
+  } else if (o.mode != Mode::Text && (!o.reference.empty() || o.compare || o.stride != 0u || o.n_chunks != 0u || o.has_n_ctx)) {
+    error = "multiple-choice tests can not be used with -c, chunks, strides or a reference";
   } else if (o.stride >= o.n_ctx) {
     error = "--ppl-stride has to be less than -c";
   }
@@ -173,7 +175,10 @@ int Fail(const std::string& message) {
 
 int Fail(const std::string& message, xpcom::Result hr) { return Fail(message + ": " + xpcom::ResultToString(hr)); }
 
-constexpr const char* kContextError = "cannot create the context. Does the head size fit the KV cache types?";
+int FailContext(xpcom::Result hr) {
+  return Fail(hr == xpcom::Result::ErrInvalidArg ? "cannot create the context. Does the head size fit the KV cache types?"
+                                                 : "cannot create the context", hr);
+}
 
 // The text of a file, without its last line break, as llama.cpp reads it.
 bool ReadText(const std::string& path, std::string& out) {
@@ -252,7 +257,7 @@ int RunChoices(const Options& o, IModel* model, const ModelInfo& info, const cha
   params.max_sequences = kMaxSequences;
   auto ctx = sdk::CreateContextEx(model, params, &hr);
   auto batches = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
-  if (!ctx || !batches) return Fail(kContextError, hr);
+  if (!ctx || !batches) return FailContext(hr);
 
   // A token whose probability belongs to the score of an answer.
   struct Scored {
@@ -439,7 +444,7 @@ int Run(const Options& o) {
   params.v_cache_type = o.v_type;
   auto ctx = sdk::CreateContextEx(model.Get(), params, &hr);
   auto batches = xpcom::QueryInterface<IBatchEvalExt>(ctx.Get());
-  if (!ctx || !batches) return Fail(kContextError, hr);
+  if (!ctx || !batches) return FailContext(hr);
 
   // After everything that can fail before, because it empties a file that exists.
   if (!o.compare && !o.reference.empty()) {

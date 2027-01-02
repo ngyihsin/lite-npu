@@ -71,6 +71,12 @@ jobs:
         env:
           LITENPU_DISABLE_INT8_ACT: "1"
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      # Results in a graph share memory. NaN in the unused parts shows one that is given up too early.
+      - name: Test with NaN in unused memory
+        if: matrix.test_scalar
+        env:
+          LITENPU_FILL_UNUSED_MEMORY: "1"
+        run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Run CLI demos
         run: |
           ./build/litenpu_cli --demo --backend hexagon
@@ -884,7 +890,7 @@ jobs:
           first = max(abs(float(row[0]) - ours[2 * i]) for i, row in enumerate(rows))
           others = [i for i, row in enumerate(rows) if abs(float(row[1]) - ours[2 * i + 1]) > 0.01]
           print("largest difference of a first answer:", first, "- second answers that differ:", others)
-          assert first < 0.01 and len(others) == 3
+          assert first < 0.01 and others == [44, 142, 144]
           EOF
 
           # The perplexity itself. Only Stories starts each chunk with a start token.

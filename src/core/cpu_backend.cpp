@@ -1,13 +1,20 @@
 #include "core/internal_factories.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <unordered_map>
 #include <vector>
 
 #include "core/cpu_kernels.hpp"
 #include "core/biased_attention_graph.hpp"
+#include "core/graph_memory.hpp"
 #include "core/recurrent_graph.hpp"
 #include "core/thread_pool.hpp"
 #include "qnn/qnn_engine.hpp"
@@ -27,14 +34,22 @@ void CopyCString(char* dst, size_t dst_size, const char* src) noexcept {
   dst[n] = '\0';
 }
 
+// The number of references to an object.
+uint32_t CountReferences(xpcom::ISupports* object) noexcept {
+  object->AddRef();
+  return object->Release();
+}
+
 class CpuBuffer final : public xpcom::Implements<CpuBuffer, IDeviceBuffer> {
  public:
-  CpuBuffer(size_t byte_size, uint32_t flags)
-      : data_(byte_size, 0), flags_(flags | kBufferHostVisible) {}
+  struct Later {};  // allocates the memory when it is needed
+
+  CpuBuffer(size_t byte_size, uint32_t flags) : CpuBuffer(byte_size, flags, Later{}) { (void)Memory(); }
+  CpuBuffer(size_t byte_size, uint32_t flags, Later) : size_(byte_size), flags_(flags | kBufferHostVisible) {}
 
   XPCOM_METHOD_IMPL(xpcom::Result) GetByteSize(size_t* out_value) const override {
     XPCOM_ENSURE_ARG_POINTER(out_value);
-    *out_value = data_.size();
+    *out_value = size_;
     return xpcom::Result::Ok;
   }
 
@@ -51,49 +66,77 @@ class CpuBuffer final : public xpcom::Implements<CpuBuffer, IDeviceBuffer> {
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Write(size_t offset, xpcom::ByteSlice data) override {
-    if (offset > data_.size() || data.length > data_.size() - offset) {
+    if (offset > size_ || data.length > size_ - offset) {
       return xpcom::Result::ErrOutOfRange;
     }
     if (data.length > 0 && data.data == nullptr) {
       return xpcom::Result::ErrInvalidArg;
     }
+    void* memory = nullptr;
+    XPCOM_TRY(Map(&memory));
     if (data.length > 0) {
-      std::memcpy(data_.data() + offset, data.data, data.length);
+      std::memcpy(static_cast<uint8_t*>(memory) + offset, data.data, data.length);
     }
     return xpcom::Result::Ok;
   }
 
   XPCOM_METHOD_IMPL(xpcom::Result) Read(size_t offset,
                                         xpcom::MutableByteSlice out_data) const override {
-    if (offset > data_.size() || out_data.length > data_.size() - offset) {
+    if (offset > size_ || out_data.length > size_ - offset) {
       return xpcom::Result::ErrOutOfRange;
     }
     if (out_data.length > 0 && out_data.data == nullptr) {
       return xpcom::Result::ErrInvalidArg;
     }
     if (out_data.length > 0) {
-      std::memcpy(out_data.data, data_.data() + offset, out_data.length);
+      const uint8_t* memory = memory_.load(std::memory_order_acquire);
+      if (memory != nullptr) {
+        std::memcpy(out_data.data, memory + offset, out_data.length);
+      } else {
+        std::memset(out_data.data, 0, out_data.length);
+      }
     }
     return xpcom::Result::Ok;
   }
 
-  XPCOM_METHOD_IMPL(xpcom::Result) MapReadOnly(void** out_ptr) const override {
-    XPCOM_ENSURE_ARG_POINTER(out_ptr);
-    *out_ptr = data_.empty() ? nullptr : const_cast<uint8_t*>(data_.data());
-    return xpcom::Result::Ok;
+  XPCOM_METHOD_IMPL(xpcom::Result) MapReadOnly(void** out_ptr) const override { return Map(out_ptr); }
+  XPCOM_METHOD_IMPL(xpcom::Result) MapMutable(void** out_ptr) override { return Map(out_ptr); }
+
+  // For the graph. The memory of this buffer, which starts as zeros. Throws std::bad_alloc.
+  uint8_t* Memory() const {
+    uint8_t* memory = memory_.load(std::memory_order_acquire);
+    if (memory != nullptr || size_ == 0u) return memory;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (data_.empty()) {
+      if (size_ > data_.max_size()) throw std::bad_alloc();
+      data_.assign(size_, 0);
+      memory_.store(data_.data(), std::memory_order_release);
+    }
+    return data_.data();
   }
 
-  XPCOM_METHOD_IMPL(xpcom::Result) MapMutable(void** out_ptr) override {
-    XPCOM_ENSURE_ARG_POINTER(out_ptr);
-    *out_ptr = data_.empty() ? nullptr : data_.data();
-    return xpcom::Result::Ok;
-  }
-
-  uint8_t* RawPtr() noexcept { return data_.empty() ? nullptr : data_.data(); }
+  // For the graph. True if someone may have a pointer to the memory, or has written to it.
+  bool IsExposed() const noexcept { return exposed_.load(std::memory_order_acquire); }
 
  private:
-  std::vector<uint8_t> data_;
+  xpcom::Result Map(void** out_ptr) const {
+    XPCOM_ENSURE_ARG_POINTER(out_ptr);
+    *out_ptr = nullptr;
+    try {
+      *out_ptr = Memory();
+    } catch (const std::bad_alloc&) {
+      return xpcom::Result::ErrOutOfMemory;
+    }
+    exposed_.store(true, std::memory_order_release);
+    return xpcom::Result::Ok;
+  }
+
+  size_t size_;
   uint32_t flags_;
+  mutable std::mutex mutex_;  // for data_ until memory_ is set
+  mutable std::vector<uint8_t> data_;
+  mutable std::atomic<uint8_t*> memory_{nullptr};
+  mutable std::atomic<bool> exposed_{false};
 };
 
 // Part of someone else's memory, such as a mapped model file. Read-only.
@@ -207,6 +250,25 @@ class CpuComputeGraph final
     return device_->CreateTensor(desc, buf.Get(), out_tensor);
   }
 
+  // Also for recurrent_graph.hpp and biased_attention_graph.hpp. A tensor that the next operation computes. It gets its
+  // memory in Compute, which can use the same memory for several results.
+  xpcom::Result CreateResult(TensorDesc desc, ITensor** out_tensor) {
+    XPCOM_ENSURE_ARG_POINTER(out_tensor);
+    *out_tensor = nullptr;
+    const uint64_t byte_size = desc.ByteSize();
+    if (byte_size > static_cast<uint64_t>(PTRDIFF_MAX)) return xpcom::Result::ErrOutOfMemory;
+    try {
+      auto buffer = xpcom::MakeCom<CpuBuffer>(static_cast<size_t>(byte_size), kBufferNone, CpuBuffer::Later{});
+      XPCOM_TRY(device_->CreateTensor(desc, buffer.Get(), out_tensor));
+      results_.push_back(std::move(buffer));
+    } catch (const std::bad_alloc&) {
+      if (*out_tensor != nullptr) (*out_tensor)->Release();
+      *out_tensor = nullptr;
+      return xpcom::Result::ErrOutOfMemory;
+    }
+    return xpcom::Result::Ok;
+  }
+
   XPCOM_METHOD_IMPL(xpcom::Result) GetRows(ITensor* weights,
                                            ITensor* indices,
                                            ITensor** out_tensor) override {
@@ -217,7 +279,7 @@ class CpuComputeGraph final
     XPCOM_TRY(weights->GetDesc(&wd));
     XPCOM_TRY(indices->GetDesc(&id));
     TensorDesc od = TensorDesc::Make2D(DataType::F32, wd.ne[0], id.ne[0]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_GET_ROWS, {weights, indices}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -241,7 +303,7 @@ class CpuComputeGraph final
     TensorDesc ad{};
     XPCOM_TRY(a->GetDesc(&ad));
     TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_ADD, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -253,7 +315,7 @@ class CpuComputeGraph final
     TensorDesc ad{};
     XPCOM_TRY(a->GetDesc(&ad));
     TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_MUL, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -264,7 +326,7 @@ class CpuComputeGraph final
     TensorDesc ad{};
     XPCOM_TRY(a->GetDesc(&ad));
     TensorDesc od = TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SCALE;
     desc.params[0] = PackFloatParam(factor);
@@ -278,7 +340,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_RMS_NORM;
     desc.params[0] = PackFloatParam(eps);
@@ -292,7 +354,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_LAYER_NORM;
     desc.params[0] = PackFloatParam(eps);
@@ -306,7 +368,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_UNARY_GELU;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
@@ -331,7 +393,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOpWithDesc(desc, {x}, {*out_tensor});
     return xpcom::Result::Ok;
   }
@@ -363,8 +425,8 @@ class CpuComputeGraph final
     }
     xpcom::ComPtr<ITensor> ids;
     xpcom::ComPtr<ITensor> weights;
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::I32, p.n_selected, sd.ne[1]), ids.Put()));
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, p.n_selected, sd.ne[1]), weights.Put()));
+    XPCOM_TRY(CreateResult(TensorDesc::Make2D(DataType::I32, p.n_selected, sd.ne[1]), ids.Put()));
+    XPCOM_TRY(CreateResult(TensorDesc::Make2D(DataType::F32, p.n_selected, sd.ne[1]), weights.Put()));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SELECT_EXPERTS;
     desc.params[0] = static_cast<int32_t>(p.gating);
@@ -395,7 +457,7 @@ class CpuComputeGraph final
     if (wd.ne[0] != xd.ne[0] || (xd.ne[1] != 1u && xd.ne[1] != id.ne[0]) || xd.ne[2] != id.ne[1]) {
       return xpcom::Result::ErrInvalidArg;
     }
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, 3, wd.ne[1], id.ne[0], id.ne[1], 1), out_tensor));
+    XPCOM_TRY(CreateResult(TensorDesc::Make(DataType::F32, 3, wd.ne[1], id.ne[0], id.ne[1], 1), out_tensor));
     RecordOp(HTP_OP_MUL_MAT_ID, {weights, x, ids}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -408,7 +470,7 @@ class CpuComputeGraph final
     XPCOM_TRY(x->GetDesc(&xd));
     XPCOM_TRY(weights->GetDesc(&wd));
     if (wd.ne[0] != xd.ne[1] || wd.ne[1] != xd.ne[2]) return xpcom::Result::ErrInvalidArg;
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[2]), out_tensor));
+    XPCOM_TRY(CreateResult(TensorDesc::Make2D(DataType::F32, xd.ne[0], xd.ne[2]), out_tensor));
     RecordOp(HTP_OP_SUM_EXPERTS, {x, weights}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -422,7 +484,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     if (xd.dtype != DataType::F32 || count == 0u || uint64_t{first} + count > xd.ne[0]) return xpcom::Result::ErrInvalidArg;
-    XPCOM_TRY(CreateNodeTensor(TensorDesc::Make(DataType::F32, xd.rank, count, xd.ne[1], xd.ne[2], xd.ne[3]), out_tensor));
+    XPCOM_TRY(CreateResult(TensorDesc::Make(DataType::F32, xd.rank, count, xd.ne[1], xd.ne[2], xd.ne[3]), out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_SLICE_ROWS;
     desc.params[0] = static_cast<int32_t>(first);
@@ -441,7 +503,7 @@ class CpuComputeGraph final
     for (int i = 1; i < 4; ++i) {
       if (ad.ne[i] != bd.ne[i]) return xpcom::Result::ErrInvalidArg;
     }
-    XPCOM_TRY(CreateNodeTensor(
+    XPCOM_TRY(CreateResult(
         TensorDesc::Make(DataType::F32, ad.rank, ad.ne[0] + bd.ne[0], ad.ne[1], ad.ne[2], ad.ne[3]), out_tensor));
     RecordOp(HTP_OP_JOIN_ROWS, {a, b}, {*out_tensor}, {});
     return xpcom::Result::Ok;
@@ -486,7 +548,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_CLAMP;
     desc.params[0] = PackFloatParam(lowest);
@@ -501,7 +563,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_UNARY_TANH;
     RecordOpWithDesc(desc, {x}, {*out_tensor});
@@ -514,7 +576,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_UNARY_SILU, {x}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -528,7 +590,7 @@ class CpuComputeGraph final
     TensorDesc gd{};
     XPCOM_TRY(gate->GetDesc(&gd));
     TensorDesc od = TensorDesc::Make(DataType::F32, gd.rank, gd.ne[0], gd.ne[1], gd.ne[2], gd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_GLU_SWIGLU, {gate, up}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -546,7 +608,7 @@ class CpuComputeGraph final
       return xpcom::Result::ErrInvalidArg;
     }
     TensorDesc od = TensorDesc::Make2D(DataType::F32, wd.ne[1], ad.ne[1] * ad.ne[2] * ad.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_MUL_MAT, {weights, activations}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -566,7 +628,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_ROPE;
     desc.params[0] = params.start_pos;
@@ -593,7 +655,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_ROPE_POS;
     desc.params[1] = PackFloatParam(params.freq_base);
@@ -614,7 +676,7 @@ class CpuComputeGraph final
     TensorDesc xd{};
     XPCOM_TRY(x->GetDesc(&xd));
     TensorDesc od = TensorDesc::Make(DataType::F32, xd.rank, xd.ne[0], xd.ne[1], xd.ne[2], xd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     RecordOp(HTP_OP_SOFTMAX, {x}, {*out_tensor}, {});
     return xpcom::Result::Ok;
   }
@@ -649,7 +711,7 @@ class CpuComputeGraph final
     XPCOM_TRY(q->GetDesc(&qd));
     XPCOM_TRY(v_cache->GetDesc(&vd));
     TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, vd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN;
     desc.params[0] = p.start_pos;
@@ -695,7 +757,7 @@ class CpuComputeGraph final
     XPCOM_TRY(q->GetDesc(&qd));
     XPCOM_TRY(v_cache->GetDesc(&vd));
     TensorDesc od = TensorDesc::Make(DataType::F32, qd.rank, vd.ne[0], qd.ne[1], qd.ne[2], qd.ne[3]);
-    XPCOM_TRY(CreateNodeTensor(od, out_tensor));
+    XPCOM_TRY(CreateResult(od, out_tensor));
     HtpOpDesc desc{};
     desc.opcode = HTP_OP_FLASH_ATTN_RUNS;
     desc.params[0] = PackFloatParam(p.scale);
@@ -733,19 +795,23 @@ class CpuComputeGraph final
     }
     const auto t0 = std::chrono::steady_clock::now();
 
-    for (const auto& node : nodes_) {
+    // All memory is there before the first operation changes a cache or the state of a sequence.
+    XPCOM_TRY(AssignMemory());
+    for (size_t n = 0, operand = 0; n < nodes_.size(); ++n) {
+      const Node& node = nodes_[n];
       KernelTensorView src_views[HTP_MAX_OP_INPUTS]{};
       KernelTensorView dst_views[HTP_MAX_OP_OUTPUTS]{};
 
       for (size_t i = 0; i < node.srcs.size(); ++i) {
         // SetRows writes to its first input.
         const bool writable = node.desc.opcode == HTP_OP_SET_ROWS && i == 0u;
-        XPCOM_TRY(MakeView(node.srcs[i].Get(), writable, src_views[i]));
+        XPCOM_TRY(MakeView(node.srcs[i].Get(), writable, operand_memory_[operand++], src_views[i]));
       }
       for (size_t i = 0; i < node.dsts.size(); ++i) {
-        XPCOM_TRY(MakeView(node.dsts[i].Get(), true, dst_views[i]));
+        XPCOM_TRY(MakeView(node.dsts[i].Get(), true, operand_memory_[operand++], dst_views[i]));
       }
 
+      FillUnused(n, &MemoryUse::first_use);
       const HtpStatus st = ExecuteHtpOp(node.desc,
                                         src_views,
                                         static_cast<uint32_t>(node.srcs.size()),
@@ -755,6 +821,7 @@ class CpuComputeGraph final
       if (st != HTP_STATUS_OK) {
         return xpcom::Result::ErrFailure;
       }
+      FillUnused(n, &MemoryUse::last_use);
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -804,21 +871,132 @@ class CpuComputeGraph final
     compiled_ = false;
   }
 
-  static xpcom::Result MakeView(ITensor* t, bool writable, KernelTensorView& out) {
+  // memory is that of the buffer, if the graph knows it.
+  static xpcom::Result MakeView(ITensor* t, bool writable, uint8_t* memory, KernelTensorView& out) {
     TensorDesc desc{};
     XPCOM_TRY(t->GetDesc(&desc));
-    xpcom::ComPtr<IDeviceBuffer> buf;
-    XPCOM_TRY(t->GetBuffer(buf.Put()));
-    void* ptr = nullptr;
-    XPCOM_TRY(writable ? buf->MapMutable(&ptr) : buf->MapReadOnly(&ptr));
-    auto* base = static_cast<uint8_t*>(ptr);
-    out = KernelTensorView::FromDesc(base != nullptr ? (base + desc.byte_offset) : nullptr, desc);
+    if (memory == nullptr) {
+      xpcom::ComPtr<IDeviceBuffer> buf;
+      XPCOM_TRY(t->GetBuffer(buf.Put()));
+      void* ptr = nullptr;
+      XPCOM_TRY(writable ? buf->MapMutable(&ptr) : buf->MapReadOnly(&ptr));
+      memory = static_cast<uint8_t*>(ptr);
+    }
+    out = KernelTensorView::FromDesc(memory != nullptr ? (memory + desc.byte_offset) : nullptr, desc);
     return xpcom::Result::Ok;
+  }
+
+  // Sets operand_memory_. Results that only this graph can read share memory, and the others get their own.
+  xpcom::Result AssignMemory() noexcept {
+    try {
+      return PlanMemory();
+    } catch (const std::exception&) {
+      return xpcom::Result::ErrOutOfMemory;
+    }
+  }
+
+  xpcom::Result PlanMemory() {
+    constexpr size_t kNone = SIZE_MAX;
+    struct Place {
+      MemoryUse use;
+      uint32_t n_tensors = 0;  // of the graph, on this buffer
+      bool used = false;
+      bool shared = true;
+      uint8_t* memory = nullptr;
+    };
+    struct TensorUse {
+      uint32_t n_references = 0;  // from the operations
+      size_t result = SIZE_MAX;
+    };
+    std::vector<Place> results(results_.size());
+    std::unordered_map<const IDeviceBuffer*, size_t> index_of;
+    index_of.reserve(results_.size());
+    for (size_t r = 0; r < results_.size(); ++r) {
+      size_t byte_size = 0;
+      XPCOM_TRY(results_[r]->GetByteSize(&byte_size));
+      results[r].use.byte_size = byte_size;
+      index_of.emplace(results_[r].Get(), r);
+    }
+
+    std::unordered_map<ITensor*, TensorUse> tensors;
+    tensors.reserve(results_.size() * 2u);
+    std::vector<size_t> operand_results;
+    for (size_t n = 0; n < nodes_.size(); ++n) {
+      for (const auto* list : {&nodes_[n].srcs, &nodes_[n].dsts}) {
+        for (const auto& tensor : *list) {
+          const auto [at, is_new] = tensors.try_emplace(tensor.Get());
+          TensorUse& t = at->second;
+          ++t.n_references;
+          if (is_new) {
+            xpcom::ComPtr<IDeviceBuffer> buffer;
+            XPCOM_TRY(tensor->GetBuffer(buffer.Put()));
+            if (const auto found = index_of.find(buffer.Get()); found != index_of.end()) {
+              t.result = found->second;
+              ++results[t.result].n_tensors;
+            }
+          }
+          operand_results.push_back(t.result);
+          if (t.result == kNone) continue;
+          Place& r = results[t.result];
+          if (!r.used) r.use.first_use = n;
+          r.used = true;
+          r.use.last_use = n;
+        }
+      }
+    }
+    // Nobody can get a tensor from a graph, so nobody can gain a reference after this.
+    for (const auto& [tensor, t] : tensors) {
+      if (t.result != kNone && CountReferences(tensor) != t.n_references) results[t.result].shared = false;
+    }
+    shared_.clear();
+    std::vector<size_t> shared_results;
+    for (size_t r = 0; r < results.size(); ++r) {
+      if (!results[r].used) continue;
+      if (results[r].shared && !results_[r]->IsExposed() &&
+          CountReferences(results_[r].Get()) == results[r].n_tensors + 1u) {
+        shared_.push_back(results[r].use);
+        shared_results.push_back(r);
+      } else {
+        results[r].memory = results_[r]->Memory();
+      }
+    }
+    const size_t byte_size = PlaceMemory(shared_);
+    if (byte_size > arena_size_) {
+      arena_.reset();
+      arena_size_ = 0;
+      arena_.reset(new uint8_t[byte_size]);
+      arena_size_ = byte_size;
+    }
+    for (size_t i = 0; i < shared_.size(); ++i) results[shared_results[i]].memory = arena_.get() + shared_[i].offset;
+    operand_memory_.resize(operand_results.size());
+    for (size_t i = 0; i < operand_results.size(); ++i) {
+      operand_memory_[i] = operand_results[i] != kNone ? results[operand_results[i]].memory : nullptr;
+    }
+    return xpcom::Result::Ok;
+  }
+
+  // For tests: fills shared memory with NaN before its first and after its last use. Errors in the plan, and operations
+  // that do not write all of their result, then change what the graph computes.
+  void FillUnused(size_t node, size_t MemoryUse::*when) noexcept {
+    static const bool enabled = [] {
+      const char* env = std::getenv("LITENPU_FILL_UNUSED_MEMORY");
+      return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    if (!enabled) return;
+    for (const MemoryUse& use : shared_) {
+      if (use.*when == node && use.byte_size != 0u) std::memset(arena_.get() + use.offset, 0xff, use.byte_size);
+    }
   }
 
   xpcom::ComPtr<INpuDevice> device_;
   ThreadPool* pool_ = nullptr;
   std::vector<Node> nodes_;
+  std::vector<xpcom::ComPtr<CpuBuffer>> results_;  // the buffers from CreateResult
+  // From AssignMemory:
+  std::vector<MemoryUse> shared_;        // the places in the arena
+  std::vector<uint8_t*> operand_memory_;  // for each input and output of each operation, or null for the buffer's own
+  std::unique_ptr<uint8_t[]> arena_;
+  size_t arena_size_ = 0;
   bool compiled_ = false;
   GraphProfileStats stats_{};
 };

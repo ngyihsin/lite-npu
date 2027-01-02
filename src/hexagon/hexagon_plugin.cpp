@@ -299,6 +299,9 @@ class HexagonComputeGraph final
     return device_->CreateTensor(desc, buf.Get(), out_tensor);
   }
 
+  // For recurrent_graph.hpp and biased_attention_graph.hpp. A tensor that the next operation computes.
+  xpcom::Result CreateResult(TensorDesc desc, ITensor** out_tensor) { return CreateNodeTensor(desc, out_tensor); }
+
   XPCOM_METHOD_IMPL(xpcom::Result) GetRows(ITensor* weights,
                                            ITensor* indices,
                                            ITensor** out_tensor) override {

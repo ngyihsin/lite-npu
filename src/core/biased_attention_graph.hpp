@@ -16,7 +16,7 @@ inline bool IsCacheType(DataType type, uint64_t row_dim) noexcept {
          row_dim % DataTypeBlockSize(type) == 0u;
 }
 
-// The method of IBiasedAttentionExt, for both backends. Graph has CreateNodeTensor and RecordOp.
+// The method of IBiasedAttentionExt, for both backends. Graph has CreateResult and RecordOp.
 template <typename Graph>
 xpcom::Result AddFlashAttentionAlibi(Graph& graph, ITensor* q, ITensor* k_cache, ITensor* v_cache, ITensor* runs,
                                      ITensor* rows, ITensor* positions, const AlibiParams* params, ITensor** out) {
@@ -41,7 +41,7 @@ xpcom::Result AddFlashAttentionAlibi(Graph& graph, ITensor* q, ITensor* k_cache,
       !IsShape(d[5], DataType::I32, n_rows, 1u)) {
     return xpcom::Result::ErrInvalidArg;
   }
-  XPCOM_TRY(graph.CreateNodeTensor(TensorDesc::Make3D(DataType::F32, vd.ne[0], qd.ne[1], n_tokens), out));
+  XPCOM_TRY(graph.CreateResult(TensorDesc::Make3D(DataType::F32, vd.ne[0], qd.ne[1], n_tokens), out));
   graph.RecordOp(HTP_OP_FLASH_ATTN_ALIBI, {q, k_cache, v_cache, runs, rows, positions}, {*out},
                  {PackFloatParam(p.scale), PackFloatParam(p.max_bias)});
   return xpcom::Result::Ok;
